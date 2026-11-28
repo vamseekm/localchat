@@ -1,7 +1,7 @@
 use protocol::{
-    Conversation, ConversationSummary, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, EngineStatus,
-    HealthResponse, Role, SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
-    WeightDownloadState, WeightRecord, WeightsResponse,
+    Conversation, ConversationSummary, DEFAULT_ENABLE_THINKING, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+    EngineStatus, HealthResponse, Role, SendConversationMessageRequest, Settings, SettingsPatch,
+    StreamEvent, WeightDownloadState, WeightRecord, WeightsResponse,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -17,6 +17,111 @@ pub struct DisplayMessage {
     pub role: Role,
     pub content: String,
     pub weights_name: Option<String>,
+    pub thinking_expanded: bool,
+}
+
+/// Tail preview of an assistant thinking block capped to the last few visual lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkingPreview {
+    /// Preview text to display (prefixed with `"… "` when earlier lines were omitted).
+    pub text: String,
+    /// `true` when earlier lines were omitted so expanding reveals the full thinking text.
+    pub truncated: bool,
+}
+
+/// Returns at most the last `max_lines` soft-wrapped lines of `thinking` using `max_chars_per_line`
+/// as the per-line character budget, prefixing `"… "` when earlier lines are omitted.
+pub fn thinking_tail_preview(
+    thinking: &str,
+    max_lines: usize,
+    max_chars_per_line: usize,
+) -> ThinkingPreview {
+    let trimmed = thinking.trim();
+    if trimmed.is_empty() || max_lines == 0 || max_chars_per_line == 0 {
+        return ThinkingPreview {
+            text: trimmed.to_string(),
+            truncated: false,
+        };
+    }
+
+    // Wrap each explicit line into `(paragraph_index, wrapped_line)` segments using Unicode char counts.
+    let mut wrapped: Vec<(usize, String)> = Vec::new();
+    for (para_idx, raw_line) in trimmed.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_len = 0usize;
+
+        for word in line.split_whitespace() {
+            let word_len = word.chars().count();
+            if word_len > max_chars_per_line {
+                if !current.is_empty() {
+                    wrapped.push((para_idx, std::mem::take(&mut current)));
+                    current_len = 0;
+                }
+                let mut chunk = String::new();
+                let mut chunk_len = 0usize;
+                for ch in word.chars() {
+                    if chunk_len == max_chars_per_line {
+                        wrapped.push((para_idx, std::mem::take(&mut chunk)));
+                        chunk_len = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_len += 1;
+                }
+                if !chunk.is_empty() {
+                    current = chunk;
+                    current_len = chunk_len;
+                }
+                continue;
+            }
+
+            if current.is_empty() {
+                current.push_str(word);
+                current_len = word_len;
+            } else if current_len + 1 + word_len <= max_chars_per_line {
+                current.push(' ');
+                current.push_str(word);
+                current_len += 1 + word_len;
+            } else {
+                wrapped.push((para_idx, std::mem::take(&mut current)));
+                current.push_str(word);
+                current_len = word_len;
+            }
+        }
+        if !current.is_empty() {
+            wrapped.push((para_idx, current));
+        }
+    }
+
+    if wrapped.len() <= max_lines {
+        return ThinkingPreview {
+            text: trimmed.to_string(),
+            truncated: false,
+        };
+    }
+
+    // Keep only the trailing `max_lines` wrapped segments, joining same-paragraph lines with spaces
+    // so GPUI soft-wraps smoothly and preserving explicit paragraph breaks with `\n`.
+    let tail = &wrapped[wrapped.len() - max_lines..];
+    let mut out = String::from("… ");
+    for (idx, (para_idx, segment)) in tail.iter().enumerate() {
+        if idx > 0 {
+            if tail[idx - 1].0 == *para_idx {
+                out.push(' ');
+            } else {
+                out.push('\n');
+            }
+        }
+        out.push_str(segment);
+    }
+
+    ThinkingPreview {
+        text: out,
+        truncated: true,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -190,10 +295,18 @@ impl ChatState {
                 role: msg.role.clone(),
                 content: msg.content.clone(),
                 weights_name: msg.weights_name.clone(),
+                thinking_expanded: false,
             })
             .collect();
         self.streaming = false;
         self.error = None;
+    }
+
+    /// Toggles between the compact tail preview and the full thinking text for message `index`.
+    pub fn toggle_message_thinking(&mut self, index: usize) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.thinking_expanded = !msg.thinking_expanded;
+        }
     }
 
     /// Validates `prompt`, appends the user message and an empty assistant placeholder carrying
@@ -223,11 +336,13 @@ impl ChatState {
             role: Role::User,
             content: trimmed.to_string(),
             weights_name: None,
+            thinking_expanded: false,
         });
         self.messages.push(DisplayMessage {
             role: Role::Assistant,
             content: String::new(),
             weights_name: active_weights,
+            thinking_expanded: false,
         });
         self.streaming = true;
         Some(SendConversationMessageRequest {
@@ -253,6 +368,7 @@ impl ChatState {
                         role: Role::Assistant,
                         content: chunk,
                         weights_name: None,
+                        thinking_expanded: false,
                     });
                 }
             }
@@ -448,6 +564,7 @@ pub struct SettingsState {
     pub auto_load_last_weights: bool,
     pub temperature: f32,
     pub top_p: f32,
+    pub enable_thinking: bool,
     pub dirty: bool,
     pub saving: bool,
     pub just_saved: bool,
@@ -464,6 +581,7 @@ impl Default for SettingsState {
             auto_load_last_weights: true,
             temperature: DEFAULT_TEMPERATURE,
             top_p: DEFAULT_TOP_P,
+            enable_thinking: DEFAULT_ENABLE_THINKING,
             dirty: false,
             saving: false,
             just_saved: false,
@@ -481,6 +599,7 @@ impl SettingsState {
                 self.auto_load_last_weights = settings.auto_load_last_weights;
                 self.temperature = round_two_decimals(settings.temperature);
                 self.top_p = round_two_decimals(settings.top_p);
+                self.enable_thinking = settings.enable_thinking;
                 self.saved = Some(settings);
                 self.loaded = true;
                 self.dirty = false;
@@ -501,6 +620,13 @@ impl SettingsState {
         self.just_saved = false;
     }
 
+    /// Toggles `enable_thinking` in the editable draft and clears the saved indicator.
+    pub fn toggle_enable_thinking(&mut self) {
+        self.enable_thinking = !self.enable_thinking;
+        self.dirty = true;
+        self.just_saved = false;
+    }
+
     /// Adjusts `temperature` by `delta`, clamping to `0.0..=2.0` rounded to two decimal places.
     pub fn step_temperature(&mut self, delta: f32) {
         self.temperature = round_two_decimals((self.temperature + delta).clamp(0.0, 2.0));
@@ -515,12 +641,13 @@ impl SettingsState {
         self.just_saved = false;
     }
 
-    /// Resets editable generation defaults back to `temperature = 0.70`, `top_p = 0.90`, and
-    /// `auto_load_last_weights = true`.
+    /// Resets editable generation defaults back to `temperature = 0.70`, `top_p = 0.90`,
+    /// `enable_thinking = true`, and `auto_load_last_weights = true`.
     pub fn reset_defaults(&mut self) {
         self.auto_load_last_weights = true;
         self.temperature = DEFAULT_TEMPERATURE;
         self.top_p = DEFAULT_TOP_P;
+        self.enable_thinking = DEFAULT_ENABLE_THINKING;
         self.dirty = true;
         self.just_saved = false;
     }
@@ -538,6 +665,7 @@ impl SettingsState {
             system_prompt,
             temperature: Some(self.temperature),
             top_p: Some(self.top_p),
+            enable_thinking: Some(self.enable_thinking),
             ..Default::default()
         }
     }

@@ -7,13 +7,15 @@
 mod chat;
 pub mod sse;
 mod storage;
+mod thinking;
 mod validate;
 mod weights;
 
 pub use chat::{ChatMessage, ChatRequest, EngineStatus, HealthResponse, Role, StreamEvent};
 pub use storage::{
-    Conversation, ConversationSummary, CreateConversationRequest, DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_P, GenerationParams, SendConversationMessageRequest, Settings, SettingsPatch,
-    StoredMessage, UpdateConversationRequest,
+    Conversation, ConversationSummary, CreateConversationRequest, DEFAULT_ENABLE_THINKING,
+    DEFAULT_TEMPERATURE, DEFAULT_TOP_P, GenerationParams, SendConversationMessageRequest, Settings,
+    SettingsPatch, StoredMessage, UpdateConversationRequest,
 };
+pub use thinking::ParsedMessage;
 pub use weights::{WeightDownloadState, WeightRecord, WeightsFormat, WeightsResponse};

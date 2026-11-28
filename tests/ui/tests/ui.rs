@@ -8,7 +8,7 @@ use ui::{
     input::prompt_key_bindings,
     state::{
         ChatState, ConnectionState, ConversationsState, SettingsState, WeightsState,
-        download_progress_percent, format_bytes, format_speed,
+        download_progress_percent, format_bytes, format_speed, thinking_tail_preview,
     },
 };
 
@@ -186,6 +186,7 @@ fn conversations_state_groups_by_day_upserts_and_removes() {
 #[test]
 fn settings_state_steps_clamps_resets_and_builds_patch() {
     let mut settings = SettingsState::default();
+    assert!(settings.enable_thinking);
     settings.apply_response(
         Ok(Settings {
             active_weight_id: Some("qwen3.5-0.8b-gguf-q4_k_m".to_string()),
@@ -194,6 +195,7 @@ fn settings_state_steps_clamps_resets_and_builds_patch() {
             system_prompt: Some("Be direct.".to_string()),
             temperature: 0.7,
             top_p: 0.9,
+            enable_thinking: true,
             storage_path: "/tmp/lchat.db".to_string(),
             conversation_count: 3,
             message_count: 12,
@@ -202,6 +204,7 @@ fn settings_state_steps_clamps_resets_and_builds_patch() {
     );
     assert!(settings.loaded);
     assert!(!settings.dirty);
+    assert!(settings.enable_thinking);
 
     settings.step_temperature(5.0);
     assert!((settings.temperature - 2.0).abs() < 1e-6);
@@ -209,6 +212,8 @@ fn settings_state_steps_clamps_resets_and_builds_patch() {
     assert!((settings.top_p - 0.1).abs() < 1e-6);
     settings.toggle_auto_load();
     assert!(!settings.auto_load_last_weights);
+    settings.toggle_enable_thinking();
+    assert!(!settings.enable_thinking);
     assert!(settings.dirty);
 
     let patch = settings.build_patch("   ");
@@ -216,11 +221,58 @@ fn settings_state_steps_clamps_resets_and_builds_patch() {
     assert_eq!(patch.system_prompt, Some(None));
     assert_eq!(patch.temperature, Some(2.0));
     assert_eq!(patch.top_p, Some(0.1));
+    assert_eq!(patch.enable_thinking, Some(false));
 
     settings.reset_defaults();
     assert!(settings.auto_load_last_weights);
+    assert!(settings.enable_thinking);
     assert!((settings.temperature - DEFAULT_TEMPERATURE).abs() < 1e-6);
     assert!((settings.top_p - DEFAULT_TOP_P).abs() < 1e-6);
+}
+
+#[test]
+fn chat_state_defaults_thinking_to_tail_preview_and_toggles_full_view() {
+    let mut state = ChatState::default();
+    state.begin_send("who are you ?");
+    state.apply_stream_event(StreamEvent::Token("<think>\nThinking live...".to_string()));
+    assert!(!state.messages[1].thinking_expanded);
+
+    // User can expand to full thinking during streaming and collapse back to tail preview.
+    state.toggle_message_thinking(1);
+    assert!(state.messages[1].thinking_expanded);
+    state.toggle_message_thinking(1);
+    assert!(!state.messages[1].thinking_expanded);
+
+    state.apply_stream_event(StreamEvent::Token("\n</think>\n\nHello!".to_string()));
+    state.apply_stream_event(StreamEvent::Done);
+    assert!(!state.messages[1].thinking_expanded);
+
+    state.toggle_message_thinking(1);
+    assert!(state.messages[1].thinking_expanded);
+}
+
+#[test]
+fn thinking_tail_preview_keeps_last_few_lines_for_multiline_and_wrapped_paragraphs() {
+    let short = thinking_tail_preview("Short thought.", 3, 48);
+    assert!(!short.truncated);
+    assert_eq!(short.text, "Short thought.");
+
+    let multiline = thinking_tail_preview("line 1\nline 2\nline 3\nline 4\nline 5", 3, 48);
+    assert!(multiline.truncated);
+    assert_eq!(multiline.text, "… line 3\nline 4\nline 5");
+
+    let long_paragraph = "Okay, the user is asking who I am. They want a clear answer. \
+        I am Qwen3.5 developed by Tongyi Lab. Let me keep the explanation friendly and direct. \
+        Make sure not to add extra information unless necessary. Keep it concise and polite.";
+    let wrapped = thinking_tail_preview(long_paragraph, 3, 46);
+    assert!(wrapped.truncated);
+    assert!(wrapped.text.starts_with("… "));
+    assert!(wrapped.text.ends_with("Keep it concise and polite."));
+    assert!(!wrapped.text.contains("Okay, the user is asking"));
+
+    let unicode = thinking_tail_preview("思考ステップ一二三四五六七八九十思考ステップ一二三四五六七八九十", 2, 8);
+    assert!(unicode.truncated);
+    assert!(unicode.text.starts_with("… "));
 }
 
 #[test]

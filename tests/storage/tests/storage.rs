@@ -15,6 +15,7 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
         assert_eq!(initial.system_prompt, None);
         assert!((initial.temperature - DEFAULT_TEMPERATURE).abs() < 1e-6);
         assert!((initial.top_p - DEFAULT_TOP_P).abs() < 1e-6);
+        assert!(initial.enable_thinking);
         assert_eq!(initial.conversation_count, 0);
         assert_eq!(initial.message_count, 0);
         assert_eq!(initial.storage_path, db_path.display().to_string());
@@ -26,6 +27,7 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
                 system_prompt: Some(Some("Be concise.".to_string())),
                 temperature: Some(0.35),
                 top_p: Some(0.85),
+                enable_thinking: Some(false),
                 ..Default::default()
             })
             .await
@@ -38,6 +40,7 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
         assert_eq!(updated.system_prompt.as_deref(), Some("Be concise."));
         assert!((updated.temperature - 0.35).abs() < 1e-6);
         assert!((updated.top_p - 0.85).abs() < 1e-6);
+        assert!(!updated.enable_thinking);
 
         // Partial patch preserves omitted fields and clears explicit null fields.
         let cleared = store
@@ -53,6 +56,7 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
             Some("qwen3.5-0.8b-gguf-q4_k_m")
         );
         assert!(!cleared.auto_load_last_weights);
+        assert!(!cleared.enable_thinking);
 
         // Invalid ranges are rejected without mutating saved state.
         assert!(matches!(
@@ -86,6 +90,7 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
     assert_eq!(persisted.system_prompt, None);
     assert!((persisted.temperature - 0.35).abs() < 1e-6);
     assert!((persisted.top_p - 0.85).abs() < 1e-6);
+    assert!(!persisted.enable_thinking);
 
     reopened
         .clear_active_weight_if_matches("other-weight")

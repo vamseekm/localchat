@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use oxinfer::engine::{Engine, EngineOptions, Flow, Message, SamplingParams};
 use protocol::{
-    ChatMessage, EngineStatus, GenerationParams, HealthResponse, Role, StreamEvent, WeightsFormat,
+    ChatMessage, DEFAULT_ENABLE_THINKING, EngineStatus, GenerationParams, HealthResponse,
+    ParsedMessage, Role, StreamEvent, WeightsFormat,
 };
 
 use crate::interface::{BoxFuture, InferenceEngine, WeightsTarget};
@@ -144,7 +145,7 @@ impl InferenceEngine for OxinferEngine {
                     ..SamplingParams::default()
                 };
                 engine.set_sampling(sampling);
-                engine.config_mut().think = false;
+                engine.config_mut().think = DEFAULT_ENABLE_THINKING;
                 Ok::<LoadedMlx, anyhow::Error>(LoadedMlx {
                     name: name_for_load,
                     engine: Mutex::new(engine),
@@ -240,30 +241,54 @@ fn run_generation(
     }
     ox_messages.extend(messages.iter().map(|msg| match msg.role {
         Role::User => Message::user(msg.content.clone()),
-        Role::Assistant => Message::assistant(msg.content.clone()),
+        Role::Assistant => Message::assistant(ParsedMessage::strip_thinking(&msg.content)),
     }));
 
-    // Apply current persisted sampling settings under the engine lock and stream token deltas.
+    // Apply current persisted sampling and thinking settings under the engine lock and stream deltas.
     let mut engine = loaded
         .engine
         .lock()
         .map_err(|_| anyhow::anyhow!("MLX engine lock poisoned"))?;
+    engine.config_mut().think = params.enable_thinking;
     engine.set_sampling(SamplingParams {
         temperature: params.temperature,
         top_p: params.top_p,
         ..SamplingParams::default()
     });
     let mut disconnected = false;
+    let mut in_thinking = false;
     engine
         .chat(&ox_messages, &mut |delta| {
             if tx.is_closed() {
                 disconnected = true;
                 return Flow::Stop;
             }
-            if !delta.text.is_empty()
-                && tx
-                    .unbounded_send(StreamEvent::Token(delta.text.to_string()))
+            if delta.text.is_empty() {
+                return Flow::Continue;
+            }
+
+            // Re-wrap oxinfer's separated thinking deltas in `<think>...</think>` so MLX and GGUF
+            // produce one consistent stream and persistence format.
+            if delta.thinking && !in_thinking {
+                in_thinking = true;
+                if tx.unbounded_send(StreamEvent::Token("<think>\n".to_string())).is_err() {
+                    disconnected = true;
+                    return Flow::Stop;
+                }
+            } else if !delta.thinking && in_thinking {
+                in_thinking = false;
+                if tx
+                    .unbounded_send(StreamEvent::Token("\n</think>\n\n".to_string()))
                     .is_err()
+                {
+                    disconnected = true;
+                    return Flow::Stop;
+                }
+            }
+
+            if tx
+                .unbounded_send(StreamEvent::Token(delta.text.to_string()))
+                .is_err()
             {
                 disconnected = true;
                 return Flow::Stop;
@@ -272,8 +297,11 @@ fn run_generation(
         })
         .context("MLX generation failed")?;
 
-    // Emit Done only when generation completed without client cancellation.
+    // Close an open thinking block and emit Done when generation completed without cancellation.
     if !disconnected {
+        if in_thinking {
+            let _ = tx.unbounded_send(StreamEvent::Token("\n</think>".to_string()));
+        }
         let _ = tx.unbounded_send(StreamEvent::Done);
     }
     Ok(())

@@ -1,0 +1,1 @@
+ALTER TABLE settings ADD COLUMN enable_thinking INTEGER NOT NULL DEFAULT 1;

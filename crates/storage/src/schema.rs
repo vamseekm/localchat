@@ -33,6 +33,7 @@ diesel::table! {
         temperature -> Float,
         top_p -> Float,
         updated_at -> BigInt,
+        enable_thinking -> Bool,
     }
 }
 

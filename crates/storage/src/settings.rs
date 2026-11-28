@@ -49,6 +49,7 @@ pub(crate) async fn get_settings(
         system_prompt: row.system_prompt,
         temperature: row.temperature,
         top_p: row.top_p,
+        enable_thinking: row.enable_thinking,
         storage_path: storage_path.to_string(),
         conversation_count: u64::try_from(conversation_count).unwrap_or(0),
         message_count: u64::try_from(message_count).unwrap_or(0),
@@ -91,6 +92,7 @@ pub(crate) async fn patch_settings(
     };
     let temperature = patch.temperature.unwrap_or(current.temperature);
     let top_p = patch.top_p.unwrap_or(current.top_p);
+    let enable_thinking = patch.enable_thinking.unwrap_or(current.enable_thinking);
 
     // Reject unknown or soft-deleted conversation IDs cleanly as 400 InvalidInput.
     if let Some(conv_id) = active_conversation_id.as_deref() {
@@ -121,6 +123,7 @@ pub(crate) async fn patch_settings(
         temperature,
         top_p,
         updated_at: now_millis(),
+        enable_thinking,
     };
     diesel::update(settings::table.find(SETTINGS_ROW_ID))
         .set(&updated)

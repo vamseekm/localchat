@@ -9,22 +9,32 @@ pub const DEFAULT_TEMPERATURE: f32 = 0.7;
 /// Default nucleus sampling cutoff (`top_p`) applied when no custom value is saved.
 pub const DEFAULT_TOP_P: f32 = 0.9;
 
+/// Default thinking mode applied to local inference when no custom value is saved.
+pub const DEFAULT_ENABLE_THINKING: bool = true;
+
+fn default_enable_thinking() -> bool {
+    DEFAULT_ENABLE_THINKING
+}
+
 /// Generation parameters forwarded from persisted settings into local inference engines.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerationParams {
     pub temperature: f32,
     pub top_p: f32,
     pub system_prompt: Option<String>,
+    #[serde(default = "default_enable_thinking")]
+    pub enable_thinking: bool,
 }
 
 impl Default for GenerationParams {
-    /// Returns default local generation parameters (`temperature = 0.7`, `top_p = 0.9`, no system
-    /// prompt).
+    /// Returns default local generation parameters (`temperature = 0.7`, `top_p = 0.9`,
+    /// `enable_thinking = true`, no system prompt).
     fn default() -> Self {
         Self {
             temperature: DEFAULT_TEMPERATURE,
             top_p: DEFAULT_TOP_P,
             system_prompt: None,
+            enable_thinking: DEFAULT_ENABLE_THINKING,
         }
     }
 }
@@ -39,6 +49,8 @@ pub struct Settings {
     pub system_prompt: Option<String>,
     pub temperature: f32,
     pub top_p: f32,
+    #[serde(default = "default_enable_thinking")]
+    pub enable_thinking: bool,
     pub storage_path: String,
     pub conversation_count: u64,
     pub message_count: u64,
@@ -51,6 +63,7 @@ impl Settings {
             temperature: self.temperature,
             top_p: self.top_p,
             system_prompt: self.system_prompt.clone(),
+            enable_thinking: self.enable_thinking,
         }
     }
 }
@@ -91,6 +104,9 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(custom(validate::optional_top_p))]
     pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub enable_thinking: Option<bool>,
 }
 
 /// Deserializes a JSON key that is present as either `null` (`Some(None)`) or a string

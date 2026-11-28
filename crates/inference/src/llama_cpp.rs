@@ -246,9 +246,14 @@ fn run_generation(
 ) -> Result<()> {
     // Format the conversation history and tokenize it against the loaded vocabulary.
     let backend = global_llama_backend()?;
-    let prompt = format_prompt(weights, messages, params.system_prompt.as_deref());
+    let formatted = format_prompt(
+        weights,
+        messages,
+        params.system_prompt.as_deref(),
+        params.enable_thinking,
+    );
     let vocab = weights.vocab();
-    let prompt_tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+    let prompt_tokens = vocab.tokenize(formatted.prompt.as_bytes(), true, true);
     if prompt_tokens.is_empty() {
         anyhow::bail!("prompt produced zero tokens");
     }
@@ -294,14 +299,25 @@ fn run_generation(
     }
 
     // Configure greedy or temperature/top-p sampling from persisted generation settings.
+    // Small thinking models (such as Qwen3.5 0.8B) need presence penalty + top-k to avoid
+    // repetition loops inside `<think>` blocks.
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(42);
     let mut sampler = if params.temperature <= 0.0 {
         LlamaSampler::greedy()
+    } else if formatted.thinking_prefilled {
+        LlamaSampler::chain_simple([
+            LlamaSampler::penalties(vocab.n_tokens(), 256, 1.0, 0.0, 1.5),
+            LlamaSampler::top_k(20),
+            LlamaSampler::top_p(params.top_p, 1),
+            LlamaSampler::temp(params.temperature),
+            LlamaSampler::dist(seed),
+        ])
     } else {
         LlamaSampler::chain_simple([
+            LlamaSampler::top_k(20),
             LlamaSampler::top_p(params.top_p, 1),
             LlamaSampler::temp(params.temperature),
             LlamaSampler::dist(seed),
@@ -310,6 +326,7 @@ fn run_generation(
 
     // Sample and stream UTF-8-safe token pieces until end-of-generation, context limit, or cancel.
     let mut utf8 = Utf8StreamDecoder::default();
+    let mut emitted_think_open = false;
     let mut last_idx = batch.n_tokens() - 1;
     let max_pos = target_ctx as i32;
 
@@ -327,9 +344,18 @@ fn run_generation(
         let bytes = vocab.token_to_piece(token, false, None);
         if let Some(text) = utf8.push(&bytes)
             && !text.is_empty()
-            && tx.unbounded_send(StreamEvent::Token(text)).is_err()
         {
-            return Ok(());
+            // Mirror the prompt-prefilled `<think>\n` opener into the stream before the first chunk
+            // so callers and persisted messages see balanced `<think>...</think>` blocks.
+            if formatted.thinking_prefilled && !emitted_think_open {
+                emitted_think_open = true;
+                if tx.unbounded_send(StreamEvent::Token("<think>\n".to_string())).is_err() {
+                    return Ok(());
+                }
+            }
+            if tx.unbounded_send(StreamEvent::Token(text)).is_err() {
+                return Ok(());
+            }
         }
 
         batch.clear();

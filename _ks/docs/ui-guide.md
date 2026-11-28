@@ -22,8 +22,17 @@ Used by `crates/ui/src/views/` (`ChatView`):
   3. **Weights page** (`crates/ui/src/views/weights.rs`): Single-column scrollable catalog (`id("weights-scroll")`, centered `max-width: 720 px`, `20 px` horizontal inset, `28 px` vertical padding) with `#181818` cards (`#2e2e2e` border, `10 px` radius, `16 px` padding).
   4. **Settings page** (`crates/ui/src/views/settings.rs`): Single-column scrollable settings view (`id("settings-scroll")`, centered `max-width: 720 px`, matching the Weights card system) with three `#181818` cards:
      - **Startup weights**: Auto-load last active weights toggle + saved active weights status row.
-     - **Generation defaults**: Optional `System prompt` (`PromptInput`), wrapping `Temperature` (`0.0–2.0`, `±0.10` stepper) and `Top-p` (`0.1–1.0`, `±0.05` stepper) controls, `Save changes`, `Reset defaults`, and inline `Saved` / `Unsaved changes` indicator.
+     - **Generation defaults**: `Enable thinking` toggle (default on, synced with the chat composer `Think` pill), optional `System prompt` (`PromptInput`), wrapping `Temperature` (`0.0–2.0`, `±0.10` stepper) and `Top-p` (`0.1–1.0`, `±0.05` stepper) controls, `Save changes`, `Reset defaults`, and inline `Saved` / `Unsaved changes` indicator.
      - **Local storage**: Read-only SQLite database file path and saved conversation/message counts.
+
+## Pattern: Minimal Left-Rail Thinking Disclosure + Composer `Think` Pill (Option A)
+Used by `crates/ui/src/views/chat.rs` and `crates/ui/src/state.rs`:
+- **When to use**: Displaying optional model reasoning (`<think>...</think>`) on assistant replies without adding heavy boxed chrome to the chat thread, while allowing one-click per-turn thinking control.
+- **How it works**:
+  - `protocol::ParsedMessage::parse` separates thinking text from the final answer and hides empty `<think></think>` blocks completely (including legacy saved turns).
+  - Non-empty thinking blocks (both live streaming and saved) show only the last 3 visual lines by default (`thinking_tail_preview`, prefixed with `… ` when earlier lines are omitted) beside a `2 px` left rail (`#2e2e2e`, or `#404040` while live streaming, `12 px` left padding, `12.5 px` `#949494` text).
+  - When earlier lines are omitted, clicking the header (`+ Thinking · N words · Show full`) or the truncated preview expands to the full thinking text (`− Thinking · N words · Show less`); clicking again returns to the compact 3-line tail view.
+  - A compact `Think` pill (`30 px` height, `#6ee7b7` dot when active) sits left of `Send` / `Stop` in the composer and persists immediately via `PATCH /api/settings`.
 - **Keyboard & interaction**:
   - `PromptInput` receives focus on startup, on click, after creating or selecting a conversation, and when switching back to `Chat`.
   - `Enter` submits non-blank prompts (auto-creating a saved conversation when none exists), saves inline conversation renames, or saves Settings when focused in the system prompt field; `Escape` cancels inline rename.

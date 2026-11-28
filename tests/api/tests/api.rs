@@ -787,6 +787,7 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
             system_prompt: Some(Some("Answer concisely.".to_string())),
             temperature: Some(0.4),
             top_p: Some(0.85),
+            enable_thinking: Some(false),
             ..Default::default()
         })
         .send()
@@ -798,6 +799,7 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
     assert_eq!(updated.system_prompt.as_deref(), Some("Answer concisely."));
     assert!((updated.temperature - 0.4).abs() < 1e-6);
     assert!((updated.top_p - 0.85).abs() < 1e-6);
+    assert!(!updated.enable_thinking);
 
     // Create conversation, send a streamed turn, and verify persisted history + forwarded params.
     let create_resp = client
@@ -836,6 +838,7 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
     let forwarded = captured_params.lock().unwrap().clone().unwrap();
     assert_eq!(forwarded.system_prompt.as_deref(), Some("Answer concisely."));
     assert!((forwarded.temperature - 0.4).abs() < 1e-6);
+    assert!(!forwarded.enable_thinking);
 
     let loaded: Conversation = client
         .get(format!("{api_url}/api/conversations/{}", created.id))

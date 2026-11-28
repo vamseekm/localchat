@@ -52,42 +52,55 @@ impl ChatView {
             );
         }
 
+        // Shared pill switch helper used by Startup weights and Enable thinking toggles.
+        let pill_switch = |id: &'static str,
+                           enabled: bool,
+                           on_toggle: Box<dyn Fn(&mut ChatView, &mut Context<ChatView>)>,
+                           cx: &mut Context<Self>|
+         -> gpui::Stateful<Div> {
+            div()
+                .id(id)
+                .w(px(40.0))
+                .h(px(22.0))
+                .p(px(2.0))
+                .rounded_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .when(enabled, |el| {
+                    el.bg(rgb(theme::PRIMARY_BUTTON_BG)).justify_end()
+                })
+                .when(!enabled, |el| {
+                    el.bg(rgb(theme::BG_STOP))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_STRONG))
+                        .justify_start()
+                })
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| on_toggle(this, cx)),
+                )
+                .child(
+                    div()
+                        .size(px(18.0))
+                        .rounded_full()
+                        .bg(rgb(if enabled {
+                            theme::PRIMARY_BUTTON_TEXT
+                        } else {
+                            theme::TEXT_MUTED
+                        })),
+                )
+        };
+
         // Card 1: Startup weights auto-load toggle and cached status of the last active weights.
-        let auto_load = self.settings.auto_load_last_weights;
-        let toggle = div()
-            .id("settings-auto-load-toggle")
-            .w(px(40.0))
-            .h(px(22.0))
-            .p(px(2.0))
-            .rounded_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_shrink_0()
-            .cursor_pointer()
-            .when(auto_load, |el| {
-                el.bg(rgb(theme::PRIMARY_BUTTON_BG)).justify_end()
-            })
-            .when(!auto_load, |el| {
-                el.bg(rgb(theme::BG_STOP))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .justify_start()
-            })
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.toggle_auto_load_setting(cx)),
-            )
-            .child(
-                div()
-                    .size(px(18.0))
-                    .rounded_full()
-                    .bg(rgb(if auto_load {
-                        theme::PRIMARY_BUTTON_TEXT
-                    } else {
-                        theme::TEXT_MUTED
-                    })),
-            );
+        let toggle = pill_switch(
+            "settings-auto-load-toggle",
+            self.settings.auto_load_last_weights,
+            Box::new(|this, cx| this.toggle_auto_load_setting(cx)),
+            cx,
+        );
 
         let saved_weight_id = self
             .settings
@@ -356,6 +369,13 @@ impl ChatView {
             div()
         };
 
+        let thinking_toggle = pill_switch(
+            "settings-enable-thinking-toggle",
+            self.settings.enable_thinking,
+            Box::new(|this, cx| this.toggle_enable_thinking_setting(cx)),
+            cx,
+        );
+
         let generation_card = div()
             .w_full()
             .bg(rgb(theme::BG_SURFACE))
@@ -384,6 +404,43 @@ impl ChatView {
                             .text_color(rgb(theme::TEXT_MUTED))
                             .child("Applied to new replies for both GGUF and MLX inference engines."),
                     ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(theme::BG_CANVAS))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Enable thinking"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child("Show step-by-step reasoning before replies on models that support thinking."),
+                            ),
+                    )
+                    .child(thinking_toggle),
             )
             .child(
                 div()

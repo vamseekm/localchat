@@ -487,17 +487,43 @@ impl ChatView {
         }));
     }
 
+    /// Toggles the expanded/collapsed state of the thinking block on message `index`.
+    pub(super) fn toggle_message_thinking(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.state.toggle_message_thinking(index);
+        cx.notify();
+    }
+
     /// Toggles `auto_load_last_weights` and immediately persists the toggle via `PATCH /api/settings`.
     pub(super) fn toggle_auto_load_setting(&mut self, cx: &mut Context<Self>) {
         self.settings.toggle_auto_load();
+        self.patch_setting_toggle(
+            SettingsPatch {
+                auto_load_last_weights: Some(self.settings.auto_load_last_weights),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Toggles `enable_thinking` from the Chat composer pill or Settings switch and persists it
+    /// immediately via `PATCH /api/settings`.
+    pub(super) fn toggle_enable_thinking_setting(&mut self, cx: &mut Context<Self>) {
+        self.settings.toggle_enable_thinking();
+        self.patch_setting_toggle(
+            SettingsPatch {
+                enable_thinking: Some(self.settings.enable_thinking),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Persists an immediate boolean toggle patch via `PATCH /api/settings` and refreshes state.
+    fn patch_setting_toggle(&mut self, patch: SettingsPatch, cx: &mut Context<Self>) {
         self.settings.saving = true;
         cx.notify();
 
         let base_url = self.api_base_url.clone();
-        let patch = SettingsPatch {
-            auto_load_last_weights: Some(self.settings.auto_load_last_weights),
-            ..Default::default()
-        };
         self._settings_task = Some(cx.spawn(async move |this, cx| {
             let result = client::patch_settings(&base_url, patch).await;
             let _ = this.update(cx, |view, cx| {

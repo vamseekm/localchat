@@ -1,9 +1,10 @@
 use garde::Validate;
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    EngineStatus, GenerationParams, HealthResponse, Role, SendConversationMessageRequest, Settings,
-    SettingsPatch, StoredMessage, StreamEvent, UpdateConversationRequest, WeightDownloadState,
-    WeightRecord, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    DEFAULT_ENABLE_THINKING, EngineStatus, GenerationParams, HealthResponse, ParsedMessage, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
+    UpdateConversationRequest, WeightDownloadState, WeightRecord, WeightsFormat, WeightsResponse,
+    sse::decode_sse_data_line,
 };
 
 #[test]
@@ -121,16 +122,20 @@ fn settings_and_conversations_round_trip_json() {
         system_prompt: Some("Be concise.".to_string()),
         temperature: 0.7,
         top_p: 0.9,
+        enable_thinking: false,
         storage_path: "/tmp/lchat.db".to_string(),
         conversation_count: 1,
         message_count: 2,
     };
+    assert!(DEFAULT_ENABLE_THINKING);
+    assert!(GenerationParams::default().enable_thinking);
     assert_eq!(
         settings.generation_params(),
         GenerationParams {
             temperature: 0.7,
             top_p: 0.9,
             system_prompt: Some("Be concise.".to_string()),
+            enable_thinking: false,
         }
     );
     let encoded_settings = serde_json::to_string(&settings).unwrap();
@@ -256,9 +261,67 @@ fn garde_validates_all_inbound_io_request_payloads() {
         SettingsPatch {
             temperature: Some(0.7),
             top_p: Some(0.9),
+            enable_thinking: Some(false),
             ..Default::default()
         }
         .validate()
         .is_ok()
+    );
+}
+
+#[test]
+fn parsed_message_splits_hides_empty_and_handles_streaming_think_blocks() {
+    let plain = ParsedMessage::parse("Hello there!");
+    assert_eq!(plain.thinking, None);
+    assert_eq!(plain.answer, "Hello there!");
+    assert!(!plain.thinking_open);
+    assert_eq!(plain.thinking_word_count(), 0);
+
+    let empty_think = ParsedMessage::parse("<think>\n\n</think>\n\nHello! How can I help?");
+    assert_eq!(empty_think.thinking, None);
+    assert_eq!(empty_think.answer, "Hello! How can I help?");
+    assert!(!empty_think.thinking_open);
+
+    let full = ParsedMessage::parse(
+        "<think>\nCheck the user question carefully.\n</think>\n\nHere is the answer.",
+    );
+    assert_eq!(
+        full.thinking.as_deref(),
+        Some("Check the user question carefully.")
+    );
+    assert_eq!(full.answer, "Here is the answer.");
+    assert!(!full.thinking_open);
+    assert_eq!(full.thinking_word_count(), 5);
+
+    let streaming_open = ParsedMessage::parse("<think>\nWorking through steps...");
+    assert_eq!(
+        streaming_open.thinking.as_deref(),
+        Some("Working through steps...")
+    );
+    assert_eq!(streaming_open.answer, "");
+    assert!(streaming_open.thinking_open);
+
+    let partial_open_tag = ParsedMessage::parse("<thi");
+    assert_eq!(partial_open_tag.thinking, None);
+    assert_eq!(partial_open_tag.answer, "");
+    assert!(partial_open_tag.thinking_open);
+
+    let partial_close_tag = ParsedMessage::parse("<think>\nStep one</thi");
+    assert_eq!(partial_close_tag.thinking.as_deref(), Some("Step one"));
+    assert_eq!(partial_close_tag.answer, "");
+    assert!(partial_close_tag.thinking_open);
+
+    let orphaned_close = ParsedMessage::parse("Step one\n</think>\n\nFinal answer");
+    assert_eq!(orphaned_close.thinking.as_deref(), Some("Step one"));
+    assert_eq!(orphaned_close.answer, "Final answer");
+    assert!(!orphaned_close.thinking_open);
+
+    assert_eq!(
+        ParsedMessage::strip_thinking("<think>\nSecret\n</think>\n\nVisible reply"),
+        "Visible reply"
+    );
+    assert_eq!(
+        ParsedMessage::strip_thinking("<think>\n\n</think>\n\nPlain"),
+        "Plain"
     );
 }

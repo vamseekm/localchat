@@ -18,6 +18,7 @@ pub(crate) struct SettingsRow {
     pub(crate) temperature: f32,
     pub(crate) top_p: f32,
     pub(crate) updated_at: i64,
+    pub(crate) enable_thinking: bool,
 }
 
 /// Database row for the `conversations` table.

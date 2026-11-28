@@ -1,10 +1,14 @@
 use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
-use protocol::Role;
+use protocol::{ParsedMessage, Role};
 
 use crate::{
-    state::{ActivePage, ConnectionState},
+    state::{ActivePage, ConnectionState, thinking_tail_preview},
     theme,
 };
+
+const THINKING_PREVIEW_LINES: usize = 3;
+const THINKING_PREVIEW_CHARS_DESKTOP: usize = 112;
+const THINKING_PREVIEW_CHARS_NARROW: usize = 52;
 
 use super::ChatView;
 
@@ -110,7 +114,11 @@ impl ChatView {
                                 .child(msg.content.clone()),
                         ),
                     Role::Assistant => {
-                        let meta = if streaming && is_last {
+                        let is_streaming_last = streaming && is_last;
+                        let parsed = ParsedMessage::parse(&msg.content);
+                        let is_live_thinking = is_streaming_last && parsed.thinking_open;
+                        let has_thinking = parsed.thinking.is_some() || is_live_thinking;
+                        let meta = if is_streaming_last {
                             Some("Streaming reply...".to_string())
                         } else {
                             msg.weights_name.clone().or_else(|| weights_label.clone())
@@ -132,25 +140,193 @@ impl ChatView {
                                 .child(div().text_color(rgb(theme::TEXT_MUTED)).child("·"))
                                 .child(div().text_color(rgb(theme::TEXT_MUTED)).child(meta_text));
                         }
-                        let body_text = if msg.content.is_empty() && streaming && is_last {
-                            "...".to_string()
-                        } else {
-                            msg.content.clone()
-                        };
-                        div()
+
+                        let mut turn = div()
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
-                            .child(header)
-                            .child(
+                            .child(header);
+
+                        // Render the Option A minimal left-rail thinking block showing only the
+                        // last few lines by default, with click-to-expand for the full reasoning.
+                        if has_thinking {
+                            let preview_chars = if narrow {
+                                THINKING_PREVIEW_CHARS_NARROW
+                            } else {
+                                THINKING_PREVIEW_CHARS_DESKTOP
+                            };
+                            let preview = parsed.thinking.as_deref().map(|thought| {
+                                thinking_tail_preview(thought, THINKING_PREVIEW_LINES, preview_chars)
+                            });
+                            let can_expand = preview.as_ref().is_some_and(|p| p.truncated);
+                            let expanded = msg.thinking_expanded && can_expand;
+                            let word_count = parsed.thinking_word_count();
+
+                            let indicator = if is_live_thinking {
+                                div()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgb(theme::STATUS_READY))
+                            } else if can_expand {
+                                div()
+                                    .w(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if expanded {
+                                        theme::TEXT_SECONDARY
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }))
+                                    .child(if expanded { "−" } else { "+" })
+                            } else {
+                                div()
+                                    .size(px(5.0))
+                                    .rounded_full()
+                                    .bg(rgb(theme::TEXT_MUTED))
+                            };
+
+                            let mut trigger = div()
+                                .id(("thinking-toggle", idx))
+                                .h(px(24.0))
+                                .px(px(4.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(can_expand, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::BG_SURFACE)))
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.toggle_message_thinking(idx, cx)
+                                            }),
+                                        )
+                                })
+                                .child(indicator)
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if expanded || is_live_thinking {
+                                            theme::TEXT_SECONDARY
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        }))
+                                        .child(if is_live_thinking {
+                                            "Thinking..."
+                                        } else {
+                                            "Thinking"
+                                        }),
+                                );
+
+                            if !is_live_thinking && word_count > 0 {
+                                let words_label = if word_count == 1 {
+                                    "1 word".to_string()
+                                } else {
+                                    format!("{word_count} words")
+                                };
+                                trigger = trigger
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(words_label),
+                                    );
+                            }
+
+                            if can_expand {
+                                trigger = trigger
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child(if expanded { "Show less" } else { "Show full" }),
+                                    );
+                            }
+
+                            let mut rail_wrap = div()
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .gap(px(6.0))
+                                .child(trigger);
+
+                            if let (Some(full_thought), Some(preview)) = (&parsed.thinking, preview)
+                            {
+                                let shown_text = if expanded {
+                                    full_thought.clone()
+                                } else {
+                                    preview.text
+                                };
+                                let mut body = div()
+                                    .id(("thinking-body", idx))
+                                    .w_full()
+                                    .ml(px(6.0))
+                                    .pl(px(12.0))
+                                    .py(px(2.0))
+                                    .border_l_2()
+                                    .border_color(rgb(if is_live_thinking {
+                                        theme::BORDER_STRONG
+                                    } else {
+                                        theme::BORDER_SUBTLE
+                                    }))
+                                    .text_size(px(12.5))
+                                    .line_height(px(19.0))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(shown_text);
+                                if can_expand && !expanded {
+                                    body = body.cursor_pointer().on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_message_thinking(idx, cx)
+                                        }),
+                                    );
+                                }
+                                rail_wrap = rail_wrap.child(body);
+                            }
+                            turn = turn.child(rail_wrap);
+                        }
+
+                        if !parsed.answer.is_empty() {
+                            turn = turn.child(
                                 div()
                                     .w_full()
                                     .px(px(2.0))
                                     .text_size(px(14.0))
                                     .line_height(px(22.0))
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(body_text),
-                            )
+                                    .child(parsed.answer),
+                            );
+                        } else if is_streaming_last && !has_thinking {
+                            turn = turn.child(
+                                div()
+                                    .w_full()
+                                    .px(px(2.0))
+                                    .text_size(px(14.0))
+                                    .line_height(px(22.0))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("..."),
+                            );
+                        }
+
+                        turn
                     }
                 };
                 messages_col = messages_col.child(item);
@@ -231,6 +407,53 @@ impl ChatView {
                 .child("Send")
         };
 
+        // Build the Option A composer Think pill alongside Send or Stop.
+        let think_on = self.settings.enable_thinking;
+        let think_pill = div()
+            .id("composer-think-toggle")
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .border_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .when(think_on, |el| {
+                el.bg(rgb(theme::BG_ELEVATED))
+                    .border_color(rgb(theme::BORDER_STRONG))
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .hover(|style| style.bg(rgb(theme::BG_STOP)))
+            })
+            .when(!think_on, |el| {
+                el.border_color(rgb(theme::BORDER_SUBTLE))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .hover(|style| {
+                        style
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                    })
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.toggle_enable_thinking_setting(cx)),
+            )
+            .child(
+                div()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(rgb(if think_on {
+                        theme::STATUS_READY
+                    } else {
+                        theme::STATUS_OFFLINE
+                    })),
+            )
+            .child("Think");
+
         let composer_hint = if narrow {
             "Enter to send"
         } else {
@@ -265,8 +488,9 @@ impl ChatView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(8.0))
                             .child(self.input.clone())
+                            .child(think_pill)
                             .child(action_button),
                     )
                     .child(
