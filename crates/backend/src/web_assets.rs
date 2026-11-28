@@ -1,0 +1,73 @@
+use axum::{
+    Router,
+    http::{StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
+use tower_http::compression::CompressionLayer;
+
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
+
+/// Attaches compiled-in GPUI WebAssembly static assets onto an API router.
+pub struct WebAssets;
+
+impl WebAssets {
+    /// Returns `true` when compiled GPUI WebAssembly assets were embedded into this binary.
+    pub fn has_embedded() -> bool {
+        !EMBEDDED_WEB_ASSETS.is_empty()
+    }
+
+    /// Attaches compiled-in GPUI WebAssembly assets onto `router` when present, returning the
+    /// unmodified router if the binary was built without a web bundle.
+    pub fn attach(router: Router) -> Router {
+        if EMBEDDED_WEB_ASSETS.is_empty() {
+            return router;
+        }
+        Self::attach_embedded(router, EMBEDDED_WEB_ASSETS)
+    }
+
+    /// Attaches an explicit static asset slice onto `router` with SPA `index.html` fallback and
+    /// gzip compression, leaving `/api/*` routes uncompressed so SSE streams flush immediately.
+    pub fn attach_embedded(
+        router: Router,
+        assets: &'static [(&'static str, &'static [u8])],
+    ) -> Router {
+        let static_router = Router::new()
+            .fallback(move |uri: Uri| async move { serve_embedded_asset(assets, uri.path()) })
+            .layer(CompressionLayer::new());
+        router.merge(static_router)
+    }
+}
+
+/// Resolves `raw_path` against `assets`, falling back to `index.html` for SPA client routes.
+///
+/// Returns `404 Not Found` if neither the requested asset nor `index.html` exists in `assets`.
+fn serve_embedded_asset(
+    assets: &'static [(&'static str, &'static [u8])],
+    raw_path: &str,
+) -> Response {
+    let trimmed = raw_path.trim_start_matches('/');
+    let lookup = if trimmed.is_empty() {
+        "index.html"
+    } else {
+        trimmed
+    };
+
+    let selected = assets
+        .iter()
+        .find(|(path, _)| *path == lookup)
+        .or_else(|| assets.iter().find(|(path, _)| *path == "index.html"));
+
+    let Some((path, bytes)) = selected else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let content_type = mime_guess::from_path(path)
+        .first_or_octet_stream()
+        .to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        *bytes,
+    )
+        .into_response()
+}

@@ -34,7 +34,9 @@ pub enum PromptInputEvent {
     Submit,
 }
 
-fn prompt_key_bindings() -> Vec<KeyBinding> {
+/// Returns the keyboard shortcut table bound under the `"PromptInput"` key context (navigation,
+/// selection, clipboard, and `Enter` submit).
+pub fn prompt_key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("backspace", Backspace, Some("PromptInput")),
         KeyBinding::new("delete", Delete, Some("PromptInput")),
@@ -56,6 +58,7 @@ fn prompt_key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+/// Registers [`prompt_key_bindings`] on the GPUI application instance `cx`.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(prompt_key_bindings());
 }
@@ -75,6 +78,7 @@ pub struct PromptInput {
 impl EventEmitter<PromptInputEvent> for PromptInput {}
 
 impl PromptInput {
+    /// Creates an empty single-line [`PromptInput`] showing `placeholder` until text is entered.
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
@@ -89,10 +93,13 @@ impl PromptInput {
         }
     }
 
+    /// Returns a copy of the current input text content.
     pub fn text(&self) -> String {
         self.content.to_string()
     }
 
+    /// Clears the input text, selection, IME composition state, and cached layout, then notifies
+    /// platform text input services.
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.content = "".into();
         self.selected_range = 0..0;
@@ -105,10 +112,12 @@ impl PromptInput {
         cx.notify();
     }
 
+    /// Emits [`PromptInputEvent::Submit`] when the user presses `Enter`.
     fn submit(&mut self, _: &Submit, _window: &mut Window, cx: &mut Context<Self>) {
         cx.emit(PromptInputEvent::Submit);
     }
 
+    /// Moves the caret one grapheme left, or collapses an active selection to its start.
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);
@@ -117,6 +126,7 @@ impl PromptInput {
         }
     }
 
+    /// Moves the caret one grapheme right, or collapses an active selection to its end.
     fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             self.move_to(self.next_boundary(self.selected_range.end), window, cx);
@@ -125,27 +135,33 @@ impl PromptInput {
         }
     }
 
+    /// Extends or shrinks the active text selection one grapheme to the left.
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
         self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
     }
 
+    /// Extends or shrinks the active text selection one grapheme to the right.
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
         self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
     }
 
+    /// Selects the entire input text range from byte `0` to `self.content.len()`.
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, window, cx);
         self.select_to(self.content.len(), window, cx);
     }
 
+    /// Moves the caret to the start of the input line.
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, window, cx);
     }
 
+    /// Moves the caret to the end of the input line.
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(self.content.len(), window, cx);
     }
 
+    /// Deletes the active selection or the grapheme immediately before the caret; no-op at offset `0`.
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             let prev = self.previous_boundary(self.cursor_offset());
@@ -157,6 +173,7 @@ impl PromptInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
+    /// Deletes the active selection or the grapheme immediately after the caret; no-op at end of text.
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             let next = self.next_boundary(self.cursor_offset());
@@ -168,12 +185,15 @@ impl PromptInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
+    /// Inserts clipboard text at the active selection, flattening newlines to spaces; ignores empty
+    /// or non-text clipboard contents.
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
         }
     }
 
+    /// Copies the currently selected substring to the system clipboard when non-empty.
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -182,6 +202,7 @@ impl PromptInput {
         }
     }
 
+    /// Copies the currently selected substring to the clipboard and deletes it when non-empty.
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -191,6 +212,8 @@ impl PromptInput {
         }
     }
 
+    /// Focuses the input, requests the virtual keyboard on touch/web hosts, and places or
+    /// shift-extends the selection to the clicked character offset.
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -207,10 +230,12 @@ impl PromptInput {
         }
     }
 
+    /// Ends drag-selection tracking when the primary mouse button is released.
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
     }
 
+    /// Extends the text selection while dragging the mouse across the input line.
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -222,6 +247,7 @@ impl PromptInput {
         }
     }
 
+    /// Collapses the selection to `offset`, notifies platform selection observers, and triggers repaint.
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
@@ -229,6 +255,7 @@ impl PromptInput {
         cx.notify();
     }
 
+    /// Returns the UTF-8 byte offset of the active caret edge of `self.selected_range`.
     fn cursor_offset(&self) -> usize {
         if self.selection_reversed {
             self.selected_range.start
@@ -237,6 +264,8 @@ impl PromptInput {
         }
     }
 
+    /// Maps a window-space pointer `position` to the nearest UTF-8 byte offset using the last
+    /// shaped text line, returning `0` if content or layout is empty.
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
         if self.content.is_empty() {
             return 0;
@@ -254,6 +283,8 @@ impl PromptInput {
         line.closest_index_for_x(position.x - bounds.left())
     }
 
+    /// Updates the moving end of `self.selected_range` to `offset`, flipping `selection_reversed`
+    /// if the selection crosses its anchor, and notifies platform selection observers.
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         if self.selection_reversed {
             self.selected_range.start = offset;
@@ -268,6 +299,8 @@ impl PromptInput {
         cx.notify();
     }
 
+    /// Converts a UTF-16 code-unit `offset` into the corresponding UTF-8 byte offset in `content`,
+    /// clamping past-the-end values to `self.content.len()`.
     fn offset_from_utf16(&self, offset: usize) -> usize {
         let mut utf8_offset = 0;
         let mut utf16_count = 0;
@@ -281,6 +314,7 @@ impl PromptInput {
         utf8_offset
     }
 
+    /// Converts a UTF-8 byte `offset` in `content` into a UTF-16 code-unit offset for platform IMEs.
     fn offset_to_utf16(&self, offset: usize) -> usize {
         let mut utf16_offset = 0;
         let mut utf8_count = 0;
@@ -294,14 +328,18 @@ impl PromptInput {
         utf16_offset
     }
 
+    /// Converts a UTF-8 byte range into a UTF-16 code-unit range.
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
         self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
     }
 
+    /// Converts a UTF-16 code-unit range into a UTF-8 byte range.
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
     }
 
+    /// Finds the start byte offset of the Unicode grapheme cluster immediately preceding `offset`,
+    /// or `0` when already at the beginning.
     fn previous_boundary(&self, offset: usize) -> usize {
         self.content
             .grapheme_indices(true)
@@ -310,6 +348,8 @@ impl PromptInput {
             .unwrap_or(0)
     }
 
+    /// Finds the start byte offset of the Unicode grapheme cluster immediately following `offset`,
+    /// or `self.content.len()` when at the end.
     fn next_boundary(&self, offset: usize) -> usize {
         self.content
             .grapheme_indices(true)
@@ -319,6 +359,8 @@ impl PromptInput {
 }
 
 impl EntityInputHandler for PromptInput {
+    /// Returns the text slice covering `range_utf16` and writes the clamped UTF-16 range to
+    /// `actual_range`.
     fn text_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -331,6 +373,7 @@ impl EntityInputHandler for PromptInput {
         Some(self.content[range].to_string())
     }
 
+    /// Returns the current text selection in UTF-16 code units along with its direction flag.
     fn selected_text_range(
         &mut self,
         _ignore_disabled_input: bool,
@@ -343,6 +386,7 @@ impl EntityInputHandler for PromptInput {
         })
     }
 
+    /// Replaces the current text selection from a platform-supplied UTF-16 range.
     fn set_selected_text_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -355,6 +399,7 @@ impl EntityInputHandler for PromptInput {
         cx.notify();
     }
 
+    /// Returns the total length of `self.content` measured in UTF-16 code units.
     fn text_length_utf16(
         &mut self,
         _window: &mut Window,
@@ -363,6 +408,7 @@ impl EntityInputHandler for PromptInput {
         Some(self.content.encode_utf16().count())
     }
 
+    /// Returns the active IME composition range in UTF-16 code units, or `None` when unmarked.
     fn marked_text_range(
         &self,
         _window: &mut Window,
@@ -373,12 +419,15 @@ impl EntityInputHandler for PromptInput {
             .map(|range| self.range_to_utf16(range))
     }
 
+    /// Commits and clears any active IME marked composition range.
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
 
+    /// Replaces `range_utf16` (or the marked range, or the active selection) with `new_text` and
+    /// moves the caret to the end of the inserted text.
     fn replace_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -402,6 +451,8 @@ impl EntityInputHandler for PromptInput {
         cx.notify();
     }
 
+    /// Replaces text in `range_utf16` (or marked/selected range) with `new_text`, marks the
+    /// inserted span for IME composition, and updates the selection within the inserted range.
     fn replace_and_mark_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -435,6 +486,9 @@ impl EntityInputHandler for PromptInput {
         cx.notify();
     }
 
+    /// Computes window-space bounding rectangle for `range_utf16` to position IME candidate popups.
+    ///
+    /// Returns `None` if no shaped layout exists or the cached layout is stale.
     fn bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -459,6 +513,8 @@ impl EntityInputHandler for PromptInput {
         ))
     }
 
+    /// Returns single-line selection bounding boxes for `range_utf16`, or an empty `Vec` if layout
+    /// is unavailable or stale.
     fn selection_bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -471,6 +527,8 @@ impl EntityInputHandler for PromptInput {
             .collect()
     }
 
+    /// Hit-tests `point` against the last painted line and returns its UTF-16 character offset, or
+    /// `None` if `point` is outside the input bounds or the layout is stale.
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
@@ -501,14 +559,17 @@ impl Element for PromptTextElement {
     type RequestLayoutState = ();
     type PrepaintState = PromptPrepaintState;
 
+    /// Returns `None` because this element does not require persistent GPUI element state.
     fn id(&self) -> Option<ElementId> {
         None
     }
 
+    /// Returns `None` because caller source locations are not tracked for this element.
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
     }
 
+    /// Requests full parent width and one line-height row for the single-line prompt text.
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -522,6 +583,8 @@ impl Element for PromptTextElement {
         (window.request_layout(style, [], cx), ())
     }
 
+    /// Shapes the prompt or placeholder text with IME underline styling and computes the selection
+    /// highlight or caret quad geometry for painting.
     fn prepaint(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -621,6 +684,12 @@ impl Element for PromptTextElement {
         }
     }
 
+    /// Registers the GPUI text input handler, paints selection highlight, shaped text line, and
+    /// focused caret, then caches the layout and bounds for mouse and IME hit-testing.
+    ///
+    /// # Panics
+    /// Panics if `prepaint` did not populate `line` or if GPUI's `ShapedLine::paint` returns an
+    /// error.
     fn paint(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -665,6 +734,7 @@ impl Element for PromptTextElement {
 }
 
 impl Render for PromptInput {
+    /// Renders the focusable, mouse-interactive prompt input container hosting `PromptTextElement`.
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -701,17 +771,8 @@ impl Render for PromptInput {
 }
 
 impl Focusable for PromptInput {
+    /// Returns the input's GPUI [`FocusHandle`] so parent views and window actions can focus it.
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn all_prompt_keybindings_parse_cleanly() {
-        assert_eq!(prompt_key_bindings().len(), 17);
     }
 }

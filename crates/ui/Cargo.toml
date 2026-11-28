@@ -9,7 +9,7 @@ futures.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 protocol = { path = "../protocol" }
-serde_json.workspace = true
+serde.workspace = true
 unicode-segmentation = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -17,10 +17,11 @@ gpui_platform = { workspace = true, features = ["runtime_shaders"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys = "0.3"
+serde_json.workspace = true
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [

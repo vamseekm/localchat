@@ -1,0 +1,19 @@
+//! Local GGUF and MLX weights domain crate backed by `hf-hub` (with Xet chunk-deduplicated
+//! transfers) and the standard shared Hugging Face Hub cache (`HF_HUB_CACHE` / `$HF_HOME/hub` /
+//! `~/.cache/huggingface/hub`).
+//!
+//! Exports [`CatalogWeight`], [`ResolvedWeights`], [`WeightStore`], and [`WeightError`] with zero
+//! HTTP-server or UI dependencies.
+
+mod catalog;
+mod download_job;
+mod downloader;
+mod error;
+mod progress;
+mod resolved;
+mod store;
+
+pub use catalog::CatalogWeight;
+pub use error::WeightError;
+pub use resolved::ResolvedWeights;
+pub use store::WeightStore;

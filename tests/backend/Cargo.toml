@@ -1,0 +1,17 @@
+[package]
+name = "backend-tests"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[test]]
+name = "web_assets"
+path = "tests/web_assets.rs"
+
+[dev-dependencies]
+api = { path = "../../crates/api" }
+axum = "0.8"
+backend = { path = "../../crates/backend" }
+reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

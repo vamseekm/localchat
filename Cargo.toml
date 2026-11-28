@@ -2,8 +2,17 @@
 resolver = "2"
 members = [
     "crates/protocol",
+    "crates/weights",
+    "crates/inference",
+    "crates/api",
     "crates/backend",
     "crates/ui",
+    "tests/protocol",
+    "tests/weights",
+    "tests/inference",
+    "tests/api",
+    "tests/backend",
+    "tests/ui",
 ]
 
 [workspace.package]

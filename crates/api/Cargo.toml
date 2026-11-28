@@ -1,0 +1,13 @@
+[package]
+name = "api"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8"
+futures.workspace = true
+inference = { path = "../inference" }
+protocol = { path = "../protocol" }
+serde_json.workspace = true
+weights = { path = "../weights" }

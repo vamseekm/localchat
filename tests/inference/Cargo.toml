@@ -1,0 +1,16 @@
+[package]
+name = "inference-tests"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[test]]
+name = "inference"
+path = "tests/inference.rs"
+
+[dev-dependencies]
+inference = { path = "../../crates/inference" }
+protocol = { path = "../../crates/protocol" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
