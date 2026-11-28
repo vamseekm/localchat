@@ -1,11 +1,20 @@
-use protocol::{Conversation, ConversationSummary};
+use protocol::{Conversation, ConversationSummary, DEFAULT_CONVERSATION_TITLE};
+
+use super::navigation::LoadStatus;
+
+/// One date-grouped section of saved conversations rendered in the history sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationGroup<'a> {
+    pub label: &'static str,
+    pub items: Vec<&'a ConversationSummary>,
+}
 
 /// Target-independent state for the collapsible conversation history sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationsState {
     pub items: Vec<ConversationSummary>,
     pub active_id: Option<String>,
-    pub loaded: bool,
+    pub load_status: LoadStatus,
     pub sidebar_open: bool,
     pub renaming_id: Option<String>,
     pub error: Option<String>,
@@ -17,7 +26,7 @@ impl Default for ConversationsState {
         Self {
             items: Vec::new(),
             active_id: None,
-            loaded: false,
+            load_status: LoadStatus::Loading,
             sidebar_open: true,
             renaming_id: None,
             error: None,
@@ -26,12 +35,13 @@ impl Default for ConversationsState {
 }
 
 impl ConversationsState {
-    /// Applies a `GET /api/conversations` result, preserving existing items on error.
+    /// Applies a `GET /api/conversations` result, preserving existing items on refresh error and
+    /// transitioning an initial load failure to [`LoadStatus::Failed`].
     pub fn apply_list(&mut self, result: Result<Vec<ConversationSummary>, String>) {
         match result {
             Ok(items) => {
                 self.items = items;
-                self.loaded = true;
+                self.load_status = LoadStatus::Loaded;
                 self.error = None;
                 if let Some(active) = &self.active_id
                     && !self.items.iter().any(|item| &item.id == active)
@@ -40,6 +50,9 @@ impl ConversationsState {
                 }
             }
             Err(err) => {
+                if self.load_status == LoadStatus::Loading {
+                    self.load_status = LoadStatus::Failed;
+                }
                 self.error = Some(err);
             }
         }
@@ -62,7 +75,7 @@ impl ConversationsState {
             self.items.push(summary);
         }
         self.items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        self.loaded = true;
+        self.load_status = LoadStatus::Loaded;
     }
 
     /// Removes conversation `id` from the cached sidebar list and clears `active_id` /
@@ -77,18 +90,19 @@ impl ConversationsState {
         }
     }
 
-    /// Returns the active conversation's display title, or `"New chat"` when none is active.
+    /// Returns the active conversation's display title, or [`DEFAULT_CONVERSATION_TITLE`] when
+    /// none is active.
     pub fn active_title(&self) -> String {
         self.active_id
             .as_deref()
             .and_then(|id| self.items.iter().find(|item| item.id == id))
             .map(|item| item.title.clone())
-            .unwrap_or_else(|| "New chat".to_string())
+            .unwrap_or_else(|| DEFAULT_CONVERSATION_TITLE.to_string())
     }
 
     /// Groups saved conversations into `"Today"`, `"Yesterday"`, and `"Earlier"` buckets relative
     /// to `now_ms` (Unix epoch milliseconds), omitting empty buckets.
-    pub fn grouped_items(&self, now_ms: i64) -> Vec<(&'static str, Vec<&ConversationSummary>)> {
+    pub fn grouped_items(&self, now_ms: i64) -> Vec<ConversationGroup<'_>> {
         // Compute UTC midnight boundaries for Today and Yesterday relative to now_ms.
         const DAY_MS: i64 = 86_400_000;
         let today_start = now_ms - now_ms.rem_euclid(DAY_MS);
@@ -112,13 +126,22 @@ impl ConversationsState {
         // Return only non-empty buckets in display order.
         let mut groups = Vec::new();
         if !today.is_empty() {
-            groups.push(("Today", today));
+            groups.push(ConversationGroup {
+                label: "Today",
+                items: today,
+            });
         }
         if !yesterday.is_empty() {
-            groups.push(("Yesterday", yesterday));
+            groups.push(ConversationGroup {
+                label: "Yesterday",
+                items: yesterday,
+            });
         }
         if !earlier.is_empty() {
-            groups.push(("Earlier", earlier));
+            groups.push(ConversationGroup {
+                label: "Earlier",
+                items: earlier,
+            });
         }
         groups
     }

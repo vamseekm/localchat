@@ -1,13 +1,41 @@
+use std::str::FromStr;
+
 use garde::Validate;
 use serde::{Deserialize, Serialize};
 
 use crate::validate;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
     Assistant,
+}
+
+impl Role {
+    /// Returns the canonical lowercase string label (`"user"` or `"assistant"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+impl FromStr for Role {
+    type Err = String;
+
+    /// Parses `"user"` or `"assistant"` into a [`Role`].
+    ///
+    /// # Errors
+    /// Returns an error message when `value` is not a supported role string.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "user" => Ok(Self::User),
+            "assistant" => Ok(Self::Assistant),
+            other => Err(format!("unknown message role `{other}`")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
@@ -24,7 +52,22 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
 }
 
-/// Lifecycle state of the in-process inference engine reported by `GET /api/health`.
+/// Server liveness payload returned by `GET /api/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+}
+
+impl HealthResponse {
+    /// Returns the standard healthy response (`{"status": "ok"}`).
+    pub fn ok() -> Self {
+        Self {
+            status: "ok".to_string(),
+        }
+    }
+}
+
+/// Lifecycle state of the in-process inference engine reported by `GET /api/weights/status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineStatus {
@@ -34,8 +77,9 @@ pub enum EngineStatus {
     Failed,
 }
 
+/// Loaded-weights readiness payload returned by `GET /api/weights/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthResponse {
+pub struct WeightHealthResponse {
     pub status: EngineStatus,
     pub weights_name: String,
     pub error: Option<String>,

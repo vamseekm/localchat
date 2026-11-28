@@ -193,9 +193,21 @@ pub(super) fn stream_json_sse<B: Serialize + Send + 'static>(
 
         if !resp.ok() {
             let status = resp.status();
-            let _ = tx.unbounded_send(StreamEvent::Error(format!(
-                "backend returned HTTP {status}"
-            )));
+            let detail = match resp.text() {
+                Ok(promise) => JsFuture::from(promise)
+                    .await
+                    .ok()
+                    .and_then(|val| val.as_string())
+                    .unwrap_or_default(),
+                Err(_) => String::new(),
+            };
+            let trimmed = detail.trim();
+            let message = if trimmed.is_empty() {
+                format!("backend returned HTTP {status}")
+            } else {
+                format!("backend returned HTTP {status}: {trimmed}")
+            };
+            let _ = tx.unbounded_send(StreamEvent::Error(message));
             return;
         }
 

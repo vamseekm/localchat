@@ -1,12 +1,32 @@
+use std::collections::HashMap;
+
 use protocol::{WeightDownloadState, WeightRecord, WeightsResponse};
+
+use super::navigation::LoadStatus;
+
+/// Display name and local cache readiness for one catalog weights entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightSummary {
+    pub name: String,
+    pub cached: bool,
+}
+
+/// Pending mutation currently in flight for a specific weights catalog entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeightAction {
+    Downloading,
+    Cancelling,
+    Deleting,
+    Loading,
+}
 
 /// Target-independent state for the Hugging Face weights catalog and download progress.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WeightsState {
     pub weights_dir: String,
     pub weights: Vec<WeightRecord>,
-    pub loaded: bool,
-    pub switching_weight_id: Option<String>,
+    pub load_status: LoadStatus,
+    pending_actions: HashMap<String, WeightAction>,
     pub error: Option<String>,
 }
 
@@ -18,13 +38,47 @@ impl WeightsState {
             Ok(resp) => {
                 self.weights_dir = resp.weights_dir;
                 self.weights = resp.weights;
-                self.loaded = true;
+                self.load_status = LoadStatus::Loaded;
                 self.error = None;
             }
             Err(err) => {
+                if self.load_status == LoadStatus::Loading {
+                    self.load_status = LoadStatus::Failed;
+                }
                 self.error = Some(err);
             }
         }
+    }
+
+    /// Registers an in-flight `action` for `weight_id`, returning `false` when `weight_id` already
+    /// has a pending mutation or when another engine load is already running.
+    pub fn begin_action(&mut self, weight_id: &str, action: WeightAction) -> bool {
+        if self.pending_actions.contains_key(weight_id) {
+            return false;
+        }
+        if action == WeightAction::Loading && self.is_loading_any() {
+            return false;
+        }
+        self.error = None;
+        self.pending_actions.insert(weight_id.to_string(), action);
+        true
+    }
+
+    /// Clears any pending mutation guard recorded for `weight_id`.
+    pub fn finish_action(&mut self, weight_id: &str) {
+        self.pending_actions.remove(weight_id);
+    }
+
+    /// Returns the currently pending [`WeightAction`] for `weight_id`, if any.
+    pub fn pending_action(&self, weight_id: &str) -> Option<WeightAction> {
+        self.pending_actions.get(weight_id).copied()
+    }
+
+    /// Returns `true` if any catalog weights entry currently has a `load` request in flight.
+    pub fn is_loading_any(&self) -> bool {
+        self.pending_actions
+            .values()
+            .any(|action| *action == WeightAction::Loading)
     }
 
     /// Returns `true` if at least one weights entry in the catalog is currently downloading.
@@ -35,10 +89,13 @@ impl WeightsState {
     }
 
     /// Finds the display name and cached status for `weight_id` from the loaded catalog.
-    pub fn describe_weight(&self, weight_id: &str) -> Option<(String, bool)> {
+    pub fn describe_weight(&self, weight_id: &str) -> Option<WeightSummary> {
         self.weights.iter().find(|w| w.id == weight_id).map(|w| {
             let cached = matches!(w.download, WeightDownloadState::Downloaded { .. });
-            (w.name.clone(), cached)
+            WeightSummary {
+                name: w.name.clone(),
+                cached,
+            }
         })
     }
 }

@@ -4,28 +4,25 @@ use anyhow::{Context, Result};
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use oxinfer::engine::{Engine, EngineOptions, Flow, Message, SamplingParams};
 use protocol::{
-    ChatMessage, DEFAULT_ENABLE_THINKING, EngineStatus, GenerationParams, HealthResponse,
-    ParsedMessage, Role, StreamEvent, WeightsFormat,
+    ChatMessage, DEFAULT_ENABLE_THINKING, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, GenerationParams,
+    WeightHealthResponse, ParsedMessage, Role, StreamEvent, THINK_CLOSE_TAG, THINK_OPEN_TAG,
+    WeightsFormat,
 };
 
-use crate::interface::{BoxFuture, InferenceEngine, WeightsTarget};
+use crate::{
+    interface::{BoxFuture, InferenceEngine, WeightsTarget},
+    state::{WeightsLifecycle, validate_target},
+};
 
 struct LoadedMlx {
     name: String,
     engine: Mutex<Engine>,
 }
 
-enum EngineState {
-    Unloaded,
-    Loading { weights_name: String },
-    Ready(Arc<LoadedMlx>),
-    Failed { weights_name: String, error: String },
-}
-
 /// In-process MLX safetensors inference engine powered by `oxinfer` (with runtime Metal GPU
 /// acceleration on macOS).
 pub struct OxinferEngine {
-    state: Arc<Mutex<EngineState>>,
+    lifecycle: WeightsLifecycle<LoadedMlx>,
     switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -40,7 +37,7 @@ impl OxinferEngine {
     /// Creates a new in-process [`OxinferEngine`] starting in the unloaded state.
     pub fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(EngineState::Unloaded)),
+            lifecycle: WeightsLifecycle::new(),
             switch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -50,8 +47,7 @@ impl OxinferEngine {
     /// # Panics
     /// Panics if the internal engine state mutex is poisoned.
     pub(crate) fn unload(&self) {
-        let mut state = self.state.lock().expect("inference state lock poisoned");
-        *state = EngineState::Unloaded;
+        self.lifecycle.unload();
     }
 }
 
@@ -61,33 +57,8 @@ impl InferenceEngine for OxinferEngine {
     ///
     /// # Panics
     /// Panics if the internal engine state mutex is poisoned.
-    fn status(&self) -> HealthResponse {
-        let state = self.state.lock().expect("inference state lock poisoned");
-        match &*state {
-            EngineState::Unloaded => HealthResponse {
-                status: EngineStatus::Unloaded,
-                weights_name: "No weights loaded".to_string(),
-                error: Some("Download weights on the Weights page to run locally.".to_string()),
-            },
-            EngineState::Loading { weights_name } => HealthResponse {
-                status: EngineStatus::Loading,
-                weights_name: weights_name.clone(),
-                error: Some("Loading weights...".to_string()),
-            },
-            EngineState::Ready(loaded) => HealthResponse {
-                status: EngineStatus::Ready,
-                weights_name: loaded.name.clone(),
-                error: None,
-            },
-            EngineState::Failed {
-                weights_name,
-                error,
-            } => HealthResponse {
-                status: EngineStatus::Failed,
-                weights_name: weights_name.clone(),
-                error: Some(error.clone()),
-            },
-        }
+    fn status(&self) -> WeightHealthResponse {
+        self.lifecycle.status(|loaded| &loaded.name)
     }
 
     /// Serializes weights switches, releases any previously loaded MLX checkpoint, and loads the
@@ -106,29 +77,14 @@ impl InferenceEngine for OxinferEngine {
                 target.format == WeightsFormat::Mlx,
                 "OxinferEngine only supports MLX weights"
             );
+            let _guard = self.switch_lock.lock().await;
+            validate_target(&target)?;
             let WeightsTarget {
                 name, path: dir, ..
             } = target;
 
-            let _guard = self.switch_lock.lock().await;
-            anyhow::ensure!(
-                dir.is_dir(),
-                "MLX weights directory does not exist: {}",
-                dir.display()
-            );
-            anyhow::ensure!(
-                dir.join("config.json").is_file(),
-                "MLX weights directory is missing config.json: {}",
-                dir.display()
-            );
-
             // Release any previously loaded MLX checkpoint before loading the next directory.
-            {
-                let mut state = self.state.lock().expect("inference state lock poisoned");
-                *state = EngineState::Loading {
-                    weights_name: name.clone(),
-                };
-            }
+            self.lifecycle.begin_loading(name.clone());
 
             // Load the MLX safetensors checkpoint and set baseline sampling on a blocking thread.
             let dir_for_load = dir.clone();
@@ -140,8 +96,8 @@ impl InferenceEngine for OxinferEngine {
                         format!("failed to load MLX weights `{}`", dir_for_load.display())
                     })?;
                 let sampling = SamplingParams {
-                    temperature: 0.7,
-                    top_p: 0.95,
+                    temperature: DEFAULT_TEMPERATURE,
+                    top_p: DEFAULT_TOP_P,
                     ..SamplingParams::default()
                 };
                 engine.set_sampling(sampling);
@@ -154,21 +110,8 @@ impl InferenceEngine for OxinferEngine {
             .await
             .context("MLX weights load worker panicked")?;
 
-            // Commit the Ready or Failed engine state visible to /api/health and chat requests.
-            let mut state = self.state.lock().expect("inference state lock poisoned");
-            match loaded {
-                Ok(weights) => {
-                    *state = EngineState::Ready(Arc::new(weights));
-                    Ok(name)
-                }
-                Err(err) => {
-                    *state = EngineState::Failed {
-                        weights_name: name,
-                        error: err.to_string(),
-                    };
-                    Err(err)
-                }
-            }
+            // Commit the Ready or Failed engine state visible to /api/weights/status and chat requests.
+            self.lifecycle.finish_loading(name, loaded)
         })
     }
 
@@ -188,24 +131,7 @@ impl InferenceEngine for OxinferEngine {
         messages: Vec<ChatMessage>,
         params: GenerationParams,
     ) -> Result<UnboundedReceiver<StreamEvent>, String> {
-        // Clone the loaded MLX handle under the state lock so decoding runs without holding it.
-        let loaded = {
-            let state = self.state.lock().expect("inference state lock poisoned");
-            match &*state {
-                EngineState::Ready(loaded) => Arc::clone(loaded),
-                EngineState::Loading { .. } => {
-                    return Err("Weights are still loading. Try again in a moment.".to_string());
-                }
-                EngineState::Failed { error, .. } => {
-                    return Err(format!("Weights failed to load: {error}"));
-                }
-                EngineState::Unloaded => {
-                    return Err(
-                        "No weights loaded. Download weights on the Weights page.".to_string(),
-                    );
-                }
-            }
-        };
+        let loaded = self.lifecycle.ready_handle()?;
 
         // Run MLX generation on a blocking worker thread and stream deltas over the channel.
         let (tx, rx) = mpsc::unbounded();
@@ -271,14 +197,17 @@ fn run_generation(
             // produce one consistent stream and persistence format.
             if delta.thinking && !in_thinking {
                 in_thinking = true;
-                if tx.unbounded_send(StreamEvent::Token("<think>\n".to_string())).is_err() {
+                if tx
+                    .unbounded_send(StreamEvent::Token(format!("{THINK_OPEN_TAG}\n")))
+                    .is_err()
+                {
                     disconnected = true;
                     return Flow::Stop;
                 }
             } else if !delta.thinking && in_thinking {
                 in_thinking = false;
                 if tx
-                    .unbounded_send(StreamEvent::Token("\n</think>\n\n".to_string()))
+                    .unbounded_send(StreamEvent::Token(format!("\n{THINK_CLOSE_TAG}\n\n")))
                     .is_err()
                 {
                     disconnected = true;
@@ -300,7 +229,7 @@ fn run_generation(
     // Close an open thinking block and emit Done when generation completed without cancellation.
     if !disconnected {
         if in_thinking {
-            let _ = tx.unbounded_send(StreamEvent::Token("\n</think>".to_string()));
+            let _ = tx.unbounded_send(StreamEvent::Token(format!("\n{THINK_CLOSE_TAG}")));
         }
         let _ = tx.unbounded_send(StreamEvent::Done);
     }

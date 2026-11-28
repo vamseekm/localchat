@@ -7,6 +7,12 @@ pub struct ThinkingPreview {
     pub truncated: bool,
 }
 
+/// One soft-wrapped thinking line tagged with its source paragraph index.
+struct WrappedLine {
+    paragraph: usize,
+    text: String,
+}
+
 /// Returns at most the last `max_lines` soft-wrapped lines of `thinking` using `max_chars_per_line`
 /// as the per-line character budget, prefixing `"… "` when earlier lines are omitted.
 pub fn thinking_tail_preview(
@@ -22,9 +28,9 @@ pub fn thinking_tail_preview(
         };
     }
 
-    // Wrap each explicit line into `(paragraph_index, wrapped_line)` segments using Unicode char counts.
-    let mut wrapped: Vec<(usize, String)> = Vec::new();
-    for (para_idx, raw_line) in trimmed.lines().enumerate() {
+    // Wrap each explicit line into named WrappedLine segments using Unicode char counts.
+    let mut wrapped: Vec<WrappedLine> = Vec::new();
+    for (paragraph, raw_line) in trimmed.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -36,14 +42,20 @@ pub fn thinking_tail_preview(
             let word_len = word.chars().count();
             if word_len > max_chars_per_line {
                 if !current.is_empty() {
-                    wrapped.push((para_idx, std::mem::take(&mut current)));
+                    wrapped.push(WrappedLine {
+                        paragraph,
+                        text: std::mem::take(&mut current),
+                    });
                     current_len = 0;
                 }
                 let mut chunk = String::new();
                 let mut chunk_len = 0usize;
                 for ch in word.chars() {
                     if chunk_len == max_chars_per_line {
-                        wrapped.push((para_idx, std::mem::take(&mut chunk)));
+                        wrapped.push(WrappedLine {
+                            paragraph,
+                            text: std::mem::take(&mut chunk),
+                        });
                         chunk_len = 0;
                     }
                     chunk.push(ch);
@@ -64,13 +76,19 @@ pub fn thinking_tail_preview(
                 current.push_str(word);
                 current_len += 1 + word_len;
             } else {
-                wrapped.push((para_idx, std::mem::take(&mut current)));
+                wrapped.push(WrappedLine {
+                    paragraph,
+                    text: std::mem::take(&mut current),
+                });
                 current.push_str(word);
                 current_len = word_len;
             }
         }
         if !current.is_empty() {
-            wrapped.push((para_idx, current));
+            wrapped.push(WrappedLine {
+                paragraph,
+                text: current,
+            });
         }
     }
 
@@ -85,15 +103,15 @@ pub fn thinking_tail_preview(
     // so GPUI soft-wraps smoothly and preserving explicit paragraph breaks with `\n`.
     let tail = &wrapped[wrapped.len() - max_lines..];
     let mut out = String::from("… ");
-    for (idx, (para_idx, segment)) in tail.iter().enumerate() {
+    for (idx, line) in tail.iter().enumerate() {
         if idx > 0 {
-            if tail[idx - 1].0 == *para_idx {
+            if tail[idx - 1].paragraph == line.paragraph {
                 out.push(' ');
             } else {
                 out.push('\n');
             }
         }
-        out.push_str(segment);
+        out.push_str(&line.text);
     }
 
     ThinkingPreview {

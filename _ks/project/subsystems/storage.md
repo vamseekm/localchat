@@ -18,8 +18,8 @@ Mirror tests: `tests/storage/tests/storage.rs`.
   - `2026-11-28-000003_enable_thinking`
 
 ## Persisted Data and Domain Rules
-- **Singleton `settings` row**: stores `active_weight_id`, `auto_load_last_weights`, `active_conversation_id`, `system_prompt`, `temperature`, `top_p`, and `enable_thinking` (defaults to `true`).
+- **Singleton `settings` row**: stores `active_weight_id`, `auto_load_last_weights`, `active_conversation_id`, `system_prompt`, `temperature`, `top_p`, and `enable_thinking` (defaults to `true`). `patch_settings` reads the row, validates `active_conversation_id`, updates the row, and reads counts inside one atomic SQLite transaction.
 - **Validation**: validates inbound `protocol` DTOs via `garde`'s `.validate()` before persisting changes (see [`_ks/code/rust/rules/io-validation.md`](../../code/rust/rules/io-validation.md)).
 - **`conversations` and ordered `messages`**:
-  - Auto-titles default `"New chat"` conversations from the first user message.
+  - Uses canonical `protocol::Role` conversions and `DEFAULT_CONVERSATION_TITLE` (`"New chat"`), auto-titling default conversations from the first user message.
   - Enforces soft deletes per [`_ks/code/general/rules/soft-delete.md`](../../code/general/rules/soft-delete.md): sets `deleted_at` (Unix epoch ms) atomically on `conversations` and child `messages`, clears `settings.active_conversation_id` when the active conversation is deleted, and filters `deleted_at.is_null()` on all active queries so deleted records return `NotFound` / `InvalidInput`.

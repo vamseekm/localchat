@@ -11,11 +11,14 @@ mod thinking;
 mod validate;
 mod weights;
 
-pub use chat::{ChatMessage, ChatRequest, EngineStatus, HealthResponse, Role, StreamEvent};
-pub use storage::{
-    Conversation, ConversationSummary, CreateConversationRequest, DEFAULT_ENABLE_THINKING,
-    DEFAULT_TEMPERATURE, DEFAULT_TOP_P, GenerationParams, SendConversationMessageRequest, Settings,
-    SettingsPatch, StoredMessage, UpdateConversationRequest,
+pub use chat::{
+    ChatMessage, ChatRequest, EngineStatus, HealthResponse, Role, StreamEvent, WeightHealthResponse,
 };
-pub use thinking::ParsedMessage;
+pub use storage::{
+    Conversation, ConversationSummary, CreateConversationRequest, DEFAULT_CONVERSATION_TITLE,
+    DEFAULT_ENABLE_THINKING, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, GenerationParams,
+    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, TEMPERATURE_MAX,
+    TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest,
+};
+pub use thinking::{ParsedMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG};
 pub use weights::{WeightDownloadState, WeightRecord, WeightsFormat, WeightsResponse};

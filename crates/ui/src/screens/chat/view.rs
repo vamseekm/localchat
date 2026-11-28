@@ -2,7 +2,7 @@ use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px,
 use protocol::{ParsedMessage, Role};
 
 use crate::{
-    components::{error_banner, primary_button, secondary_button, status_dot},
+    components::{error_banner, outline_button, primary_button, secondary_button, status_dot},
     state::{ActivePage, ConnectionState, DisplayMessage, thinking_tail_preview},
     theme,
 };
@@ -128,30 +128,18 @@ impl AppShell {
 
         if !is_ready {
             empty = empty.child(
-                div()
-                    .id("empty-open-weights")
+                outline_button("empty-open-weights", "Open Weights", 12.0)
                     .mt(px(4.0))
-                    .h(px(32.0))
-                    .px(px(12.0))
-                    .rounded(px(8.0))
                     .bg(rgb(theme::BG_SURFACE))
-                    .border_1()
                     .border_color(rgb(theme::BORDER_STRONG))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::TEXT_PRIMARY))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::BG_ELEVATED)))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
                             this.set_page(ActivePage::Weights, window, cx)
                         }),
-                    )
-                    .child("Open Weights"),
+                    ),
             );
         }
         empty

@@ -28,10 +28,15 @@ impl AppShell {
 
     /// Fetches `GET /api/conversations` and triggers initial active conversation restore on startup.
     pub(in crate::screens) fn refresh_conversations(&mut self, cx: &mut Context<Self>) {
+        self.conversations_refresh_gen = self.conversations_refresh_gen.wrapping_add(1);
+        let request_gen = self.conversations_refresh_gen;
         let base_url = self.api_base_url.clone();
-        self._conversations_task = Some(cx.spawn(async move |this, cx| {
+        self._conversations_refresh_task = Some(cx.spawn(async move |this, cx| {
             let result = client::fetch_conversations(&base_url).await;
             let _ = this.update(cx, |view, cx| {
+                if view.conversations_refresh_gen != request_gen {
+                    return;
+                }
                 view.conversations.apply_list(result);
                 view.try_restore_initial_conversation(cx);
                 cx.notify();
@@ -46,8 +51,12 @@ impl AppShell {
         persist_active: bool,
         cx: &mut Context<Self>,
     ) {
-        // Abort any active stream before switching threads so old tokens never leak across chats.
+        // Abort any active stream and advance generations so stale responses cannot overwrite state.
+        self.stream_gen = self.stream_gen.wrapping_add(1);
         self.active_stream = None;
+        self.creating_conversation = false;
+        self.conversation_detail_gen = self.conversation_detail_gen.wrapping_add(1);
+        let detail_gen = self.conversation_detail_gen;
         self.conversations.active_id = Some(id.clone());
         self.conversations.renaming_id = None;
         cx.notify();
@@ -66,8 +75,11 @@ impl AppShell {
                 )
                 .await;
             }
-            // Hydrate ChatState with the loaded messages or surface any fetch error.
+            // Hydrate ChatState with the loaded messages if this request is still current.
             let _ = this.update(cx, |view, cx| {
+                if view.conversation_detail_gen != detail_gen {
+                    return;
+                }
                 match result {
                     Ok(conversation) => {
                         view.conversations.upsert_conversation(&conversation);
@@ -104,11 +116,18 @@ impl AppShell {
     /// Creates a new saved conversation via `POST /api/conversations`, switches to it, persists it
     /// as `active_conversation_id`, and focuses the composer input.
     pub(super) fn start_new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Abort any active stream, clear the visible thread, and refocus the composer immediately.
+        // Prevent rapid double-clicks from creating duplicate empty conversations.
+        if self.creating_conversation {
+            return;
+        }
+        self.creating_conversation = true;
+        self.stream_gen = self.stream_gen.wrapping_add(1);
         self.active_stream = None;
         self.narrow_drawer_open = false;
         self.conversations.renaming_id = None;
         self.state.clear();
+        self.conversation_detail_gen = self.conversation_detail_gen.wrapping_add(1);
+        let detail_gen = self.conversation_detail_gen;
 
         let focus = self.input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -130,6 +149,10 @@ impl AppShell {
             }
             // Insert the created conversation into the sidebar and refresh Settings counts.
             let _ = this.update(cx, |view, cx| {
+                view.creating_conversation = false;
+                if view.conversation_detail_gen != detail_gen {
+                    return;
+                }
                 match result {
                     Ok(conv) => {
                         view.conversations.upsert_conversation(&conv);
@@ -195,11 +218,12 @@ impl AppShell {
         }
         cx.notify();
 
-        // Persist the new title via PATCH /api/conversations/{id} and refresh the sidebar row.
+        // Persist the new title via PATCH /api/conversations/{id} in its own mutation slot.
         let base_url = self.api_base_url.clone();
-        self._conversations_task = Some(cx.spawn(async move |this, cx| {
+        self._conversation_mutation_task = Some(cx.spawn(async move |this, cx| {
             let result = client::rename_conversation(&base_url, &id, title).await;
             let _ = this.update(cx, |view, cx| {
+                view.conversations_refresh_gen = view.conversations_refresh_gen.wrapping_add(1);
                 match result {
                     Ok(conv) => view.conversations.upsert_conversation(&conv),
                     Err(err) => view.conversations.error = Some(err),
@@ -217,17 +241,26 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Ignore duplicate delete clicks for the same conversation while the request is in flight.
+        if self.deleting_conversation_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.deleting_conversation_id = Some(id.clone());
+
         // Stop streaming and clear the visible thread right away if deleting the active chat.
         let was_active = self.conversations.active_id.as_deref() == Some(id.as_str());
         if was_active {
+            self.stream_gen = self.stream_gen.wrapping_add(1);
             self.active_stream = None;
             self.state.clear();
         }
         let base_url = self.api_base_url.clone();
-        self._conversations_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self._conversation_mutation_task = Some(cx.spawn_in(window, async move |this, cx| {
             // Delete from SQLite, then switch to the next remaining chat or leave composer focused.
             let result = client::delete_conversation(&base_url, &id).await;
             let _ = this.update_in(cx, |view, window, cx| {
+                view.deleting_conversation_id = None;
+                view.conversations_refresh_gen = view.conversations_refresh_gen.wrapping_add(1);
                 match result {
                     Ok(()) => {
                         view.conversations.remove(&id);
@@ -280,6 +313,8 @@ impl AppShell {
         }
 
         // First prompt with no active conversation: create a saved conversation first, then stream.
+        self.conversation_detail_gen = self.conversation_detail_gen.wrapping_add(1);
+        let detail_gen = self.conversation_detail_gen;
         let base_url = self.api_base_url.clone();
         let create_task = cx.spawn(async move |this, cx| {
             match client::create_conversation(&base_url, None).await {
@@ -294,6 +329,9 @@ impl AppShell {
                     .await;
                     let conv_id = conv.id.clone();
                     let _ = this.update(cx, |view, cx| {
+                        if view.conversation_detail_gen != detail_gen {
+                            return;
+                        }
                         view.conversations.upsert_conversation(&conv);
                         view.conversations.active_id = Some(conv_id.clone());
                         view.begin_conversation_stream(conv_id, request, cx);
@@ -302,6 +340,9 @@ impl AppShell {
                 }
                 Err(err) => {
                     let _ = this.update(cx, |view, cx| {
+                        if view.conversation_detail_gen != detail_gen {
+                            return;
+                        }
                         view.state.apply_stream_event(StreamEvent::Error(err));
                         view.active_stream = None;
                         cx.notify();
@@ -321,7 +362,9 @@ impl AppShell {
         request: SendConversationMessageRequest,
         cx: &mut Context<Self>,
     ) {
-        // Open the SSE stream and keep its AbortGuard alive until Done, Error, or Stop.
+        // Advance stream generation so stale callbacks from a prior stream cannot touch state.
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        let stream_gen = self.stream_gen;
         let base_url = self.api_base_url.clone();
         let (mut rx, abort_guard) =
             client::stream_conversation_message(base_url, conversation_id, request);
@@ -332,22 +375,31 @@ impl AppShell {
                 if matches!(event, StreamEvent::Done | StreamEvent::Error(_)) {
                     finished = true;
                 }
-                let updated = this.update(cx, |view, cx| {
-                    view.state.apply_stream_event(event);
-                    if !view.state.streaming {
-                        view.active_stream = None;
-                        view.refresh_conversations(cx);
-                        view.refresh_settings_counts(cx);
-                    }
-                    cx.notify();
-                });
-                if updated.is_err() {
+                let keep_reading = this
+                    .update(cx, |view, cx| {
+                        if view.stream_gen != stream_gen {
+                            return false;
+                        }
+                        view.state.apply_stream_event(event);
+                        if !view.state.streaming {
+                            view.active_stream = None;
+                            view.refresh_conversations(cx);
+                            view.refresh_settings_counts(cx);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_reading {
                     return;
                 }
             }
             // Synthesize Done if the transport closed cleanly without sending a trailing Done frame.
             if !finished {
                 let _ = this.update(cx, |view, cx| {
+                    if view.stream_gen != stream_gen {
+                        return;
+                    }
                     if view.state.streaming {
                         view.state.apply_stream_event(StreamEvent::Done);
                     }
@@ -368,6 +420,7 @@ impl AppShell {
     /// Cancels any active chat stream by dropping its [`AbortGuard`](crate::client::AbortGuard),
     /// preserves received tokens, and refreshes saved conversation summaries.
     pub(super) fn stop_streaming(&mut self, cx: &mut Context<Self>) {
+        self.stream_gen = self.stream_gen.wrapping_add(1);
         self.active_stream = None;
         self.state.stop_streaming();
         self.refresh_conversations(cx);

@@ -18,17 +18,17 @@ Design and interaction reference: [`../references/ui-guide.md`](../references/ui
   - `native.rs`: `reqwest` + 2-thread Tokio runtime transport and `AbortGuard` (`LCHAT_BACKEND` / CLI URL defaulting to `http://127.0.0.1:8080`).
   - `wasm.rs`: browser `fetch` + `ReadableStream` + `AbortController` transport and `AbortGuard` against same-origin `/api/*`.
 - `src/state/` (`mod.rs` facade): target-independent UI state split by domain:
-  - `navigation.rs`: `ActivePage`.
+  - `navigation.rs`: `ActivePage`, `LoadStatus` (`Loading`, `Loaded`, `Failed`).
   - `chat.rs`: `ChatState`, `ConnectionState`, `DisplayMessage`.
   - `thinking.rs`: `ThinkingPreview`, `thinking_tail_preview`.
-  - `conversations.rs`: `ConversationsState`, `current_unix_ms`.
-  - `weights.rs`: `WeightsState`, `format_bytes`, `format_speed`, `download_progress_ratio`, `download_progress_percent`.
-  - `settings.rs`: `SettingsState`.
+  - `conversations.rs`: `ConversationsState`, `ConversationGroup`, `current_unix_ms`.
+  - `weights.rs`: `WeightsState`, `WeightAction`, `WeightSummary`, `format_bytes`, `format_speed`, `download_progress_ratio`, `download_progress_percent`.
+  - `settings.rs`: `SettingsState`, `SettingsSaveState`, `ToggleSettingField`.
 - `src/input/` (`mod.rs` facade; `editing.rs`, `ime.rs`, `element.rs`): minimal `EntityInputHandler` text input (`PromptInput`) supporting typing, `set_text`, cursor movement, selection, clipboard, `Enter` submit, and `Escape` cancel.
-- `src/components/` (`mod.rs` facade; `primitives.rs`): reusable GPUI building blocks (cards, buttons, error banners, status dots, metadata chips, pill switches, numeric steppers, and centered page scroll containers).
+- `src/components/` (`mod.rs` facade; `primitives.rs`): reusable GPUI building blocks (cards, buttons, error banners, status dots, metadata chips, pill switches, `StepperConfig` numeric steppers, and centered page scroll containers).
 - `src/screens/` (`mod.rs` facade): exports `AppShell` and groups each screen's actions and rendering together:
-  - `shell.rs`: thin `AppShell` owning shared state, inputs, page switching, startup restore, health polling, and top-level `Render`.
+  - `shell.rs`: thin `AppShell` owning shared state, inputs, page switching, startup restore, weights-status polling (`GET /api/weights/status`), separate read/mutation task slots with request generation guards, and top-level `Render`.
   - `topbar.rs`: top navigation bar, sidebar toggle, and connection status pill.
-  - `chat/` (`mod.rs`, `actions.rs`, `view.rs`, `sidebar.rs`): chat streaming, conversation CRUD, collapsible history sidebar (`< 760 px` overlay drawer), message thread, thinking disclosure, and composer.
-  - `weights/` (`mod.rs`, `actions.rs`, `view.rs`): weights catalog actions, 400 ms download polling, and catalog cards.
-  - `settings/` (`mod.rs`, `actions.rs`, `view.rs`): settings persistence actions and Startup, Generation, and Local storage cards.
+  - `chat/` (`mod.rs`, `actions.rs`, `view.rs`, `sidebar.rs`): generation-guarded chat streaming, conversation CRUD with double-submit guards, collapsible history sidebar (`< 760 px` overlay drawer), message thread, thinking disclosure, and composer.
+  - `weights/` (`mod.rs`, `actions.rs`, `view.rs`): per-weight guarded download/cancel/delete/load actions (isolated from background refreshes), 400 ms download polling, and catalog cards.
+  - `settings/` (`mod.rs`, `actions.rs`, `view.rs`): settings persistence actions (preserving unsaved form edits across immediate toggles) and Startup, Generation, and Local storage cards.

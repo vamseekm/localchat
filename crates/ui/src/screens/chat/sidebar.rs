@@ -1,7 +1,11 @@
 use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px, rgb};
 use protocol::ConversationSummary;
 
-use crate::{state::current_unix_ms, theme};
+use crate::{
+    components::error_banner,
+    state::{LoadStatus, current_unix_ms},
+    theme,
+};
 
 use super::super::AppShell;
 
@@ -38,70 +42,72 @@ impl AppShell {
         let mut list_col = div().flex().flex_col().gap(px(14.0)).w_full();
 
         if let Some(error) = &self.conversations.error {
-            list_col = list_col.child(
-                div()
-                    .w_full()
-                    .bg(rgb(theme::BG_ELEVATED))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .rounded(px(8.0))
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(error.clone()),
-            );
+            list_col = list_col.child(error_banner(error.clone()));
         }
 
-        // Group saved conversations into Today, Yesterday, and Earlier buckets with inline actions.
+        // Render explicit loading, failed-initial-load, empty, or grouped conversation lists.
         let groups = self.conversations.grouped_items(current_unix_ms());
-        if !self.conversations.loaded {
-            list_col = list_col.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .text_size(px(12.5))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Loading chats..."),
-            );
-        } else if groups.is_empty() {
-            list_col = list_col.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .text_size(px(12.5))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("No saved chats yet."),
-            );
-        } else {
-            let mut row_idx = 0usize;
-            for (label, items) in groups {
-                let mut group_el = div().flex().flex_col().gap(px(2.0)).w_full().child(
+        match self.conversations.load_status {
+            LoadStatus::Loading => {
+                list_col = list_col.child(
                     div()
                         .px(px(8.0))
-                        .pb(px(4.0))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .py(px(6.0))
+                        .text_size(px(12.5))
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child(label),
+                        .child("Loading chats..."),
                 );
+            }
+            LoadStatus::Failed => {
+                list_col = list_col.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .text_size(px(12.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Unable to load saved chats."),
+                );
+            }
+            LoadStatus::Loaded if groups.is_empty() => {
+                list_col = list_col.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .text_size(px(12.5))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("No saved chats yet."),
+                );
+            }
+            LoadStatus::Loaded => {
+                let mut row_idx = 0usize;
+                for group in groups {
+                    let mut group_el = div().flex().flex_col().gap(px(2.0)).w_full().child(
+                        div()
+                            .px(px(8.0))
+                            .pb(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(group.label),
+                    );
 
-                for item in items {
-                    let idx = row_idx;
-                    row_idx += 1;
-                    let is_active =
-                        self.conversations.active_id.as_deref() == Some(item.id.as_str());
-                    let is_renaming =
-                        self.conversations.renaming_id.as_deref() == Some(item.id.as_str());
+                    for item in group.items {
+                        let idx = row_idx;
+                        row_idx += 1;
+                        let is_active =
+                            self.conversations.active_id.as_deref() == Some(item.id.as_str());
+                        let is_renaming =
+                            self.conversations.renaming_id.as_deref() == Some(item.id.as_str());
 
-                    if is_renaming {
-                        group_el = group_el.child(self.render_rename_row(idx, cx));
-                    } else {
-                        group_el =
-                            group_el.child(self.render_conversation_row(idx, item, is_active, cx));
+                        if is_renaming {
+                            group_el = group_el.child(self.render_rename_row(idx, cx));
+                        } else {
+                            group_el = group_el
+                                .child(self.render_conversation_row(idx, item, is_active, cx));
+                        }
                     }
+                    list_col = list_col.child(group_el);
                 }
-                list_col = list_col.child(group_el);
             }
         }
 

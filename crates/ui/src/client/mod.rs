@@ -13,7 +13,7 @@ mod wasm;
 
 pub use endpoints::{
     cancel_weight_download, create_conversation, delete_conversation, delete_weight,
-    fetch_conversation, fetch_conversations, fetch_health, fetch_settings, fetch_weights,
+    fetch_conversation, fetch_conversations, fetch_settings, fetch_weights, fetch_weights_status,
     load_weight, patch_settings, rename_conversation, start_weight_download,
     stream_conversation_message,
 };

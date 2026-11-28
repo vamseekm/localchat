@@ -16,14 +16,17 @@ use crate::{
 ///
 /// # Error responses
 /// - `404 Not Found` if `id` is not in the catalog.
-/// - `409 Conflict` if the weights entry is currently active in chat or has an active download job.
-/// - `500 Internal Server Error` if deleting the on-disk GGUF file fails.
+/// - `409 Conflict` if the weights entry is currently active/loading or has an active download job.
+/// - `500 Internal Server Error` if deleting the cached GGUF or MLX files fails.
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let active_weights = state.active_weights_name();
-    if let Err(err) = state.weights.delete(&id, &active_weights) {
+    let protected_weights = state.protected_weights_name();
+    if let Err(err) = state
+        .weights
+        .delete(&id, protected_weights.as_deref().unwrap_or(""))
+    {
         return map_weight_error(err);
     }
     if let Err(err) = state.storage.clear_active_weight_if_matches(&id).await {

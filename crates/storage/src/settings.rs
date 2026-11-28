@@ -1,7 +1,7 @@
 //! Async Diesel queries and updates for the singleton `settings` table.
 
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, RunQueryDsl};
 use garde::Validate;
 use protocol::{Settings, SettingsPatch};
 
@@ -12,6 +12,19 @@ use crate::{
     schema::{conversations, messages, settings},
 };
 
+/// Loads the singleton `settings` row (`id = 1`) without running history count queries.
+///
+/// # Errors
+/// Returns [`StorageError::Internal`] if querying `settings` fails.
+async fn load_settings_row(conn: &mut AsyncSqliteConn) -> Result<SettingsRow, StorageError> {
+    settings::table
+        .find(SETTINGS_ROW_ID)
+        .select(SettingsRow::as_select())
+        .first(conn)
+        .await
+        .map_err(|err| StorageError::Internal(format!("failed to read settings: {err}")))
+}
+
 /// Reads the singleton `settings` row along with current conversation and message counts.
 ///
 /// # Errors
@@ -21,12 +34,7 @@ pub(crate) async fn get_settings(
     storage_path: &str,
 ) -> Result<Settings, StorageError> {
     // Load the singleton settings row (id = 1) seeded during database bootstrap.
-    let row = settings::table
-        .find(SETTINGS_ROW_ID)
-        .select(SettingsRow::as_select())
-        .first(conn)
-        .await
-        .map_err(|err| StorageError::Internal(format!("failed to read settings: {err}")))?;
+    let row = load_settings_row(conn).await?;
 
     // Compute live active conversation and message totals for the Settings storage summary.
     let conversation_count: i64 = conversations::table
@@ -67,71 +75,74 @@ pub(crate) async fn patch_settings(
     storage_path: &str,
     patch: SettingsPatch,
 ) -> Result<Settings, StorageError> {
-    // Enforce declarative garde rules before reading or mutating persisted state.
+    // Enforce declarative garde rules before opening a SQLite transaction.
     patch
         .validate()
         .map_err(|report| StorageError::InvalidInput(report.to_string()))?;
 
-    // Merge incoming patch fields over current settings so omitted keys remain untouched.
-    let current = get_settings(conn, storage_path).await?;
+    // Read, validate foreign-key existence, write, and snapshot inside one atomic transaction.
+    conn.transaction(async |tx| {
+        let current = load_settings_row(tx).await?;
 
-    let active_weight_id = match patch.active_weight_id {
-        Some(value) => normalize_optional_text(value),
-        None => current.active_weight_id,
-    };
-    let auto_load_last_weights = patch
-        .auto_load_last_weights
-        .unwrap_or(current.auto_load_last_weights);
-    let active_conversation_id = match patch.active_conversation_id {
-        Some(value) => normalize_optional_text(value),
-        None => current.active_conversation_id,
-    };
-    let system_prompt = match patch.system_prompt {
-        Some(value) => normalize_optional_text(value),
-        None => current.system_prompt,
-    };
-    let temperature = patch.temperature.unwrap_or(current.temperature);
-    let top_p = patch.top_p.unwrap_or(current.top_p);
-    let enable_thinking = patch.enable_thinking.unwrap_or(current.enable_thinking);
+        let active_weight_id = match patch.active_weight_id {
+            Some(value) => normalize_optional_text(value),
+            None => current.active_weight_id,
+        };
+        let auto_load_last_weights = patch
+            .auto_load_last_weights
+            .unwrap_or(current.auto_load_last_weights);
+        let active_conversation_id = match patch.active_conversation_id {
+            Some(value) => normalize_optional_text(value),
+            None => current.active_conversation_id,
+        };
+        let system_prompt = match patch.system_prompt {
+            Some(value) => normalize_optional_text(value),
+            None => current.system_prompt,
+        };
+        let temperature = patch.temperature.unwrap_or(current.temperature);
+        let top_p = patch.top_p.unwrap_or(current.top_p);
+        let enable_thinking = patch.enable_thinking.unwrap_or(current.enable_thinking);
 
-    // Reject unknown or soft-deleted conversation IDs cleanly as 400 InvalidInput.
-    if let Some(conv_id) = active_conversation_id.as_deref() {
-        let exists: bool = diesel::select(diesel::dsl::exists(
-            conversations::table
-                .filter(conversations::id.eq(conv_id))
-                .filter(conversations::deleted_at.is_null()),
-        ))
-        .get_result(conn)
-        .await
-        .map_err(|err| {
-            StorageError::Internal(format!("failed to verify active conversation: {err}"))
-        })?;
-        if !exists {
-            return Err(StorageError::InvalidInput(format!(
-                "conversation `{conv_id}` does not exist"
-            )));
+        // Reject unknown or soft-deleted conversation IDs cleanly as 400 InvalidInput.
+        if let Some(conv_id) = active_conversation_id.as_deref() {
+            let exists: bool = diesel::select(diesel::dsl::exists(
+                conversations::table
+                    .filter(conversations::id.eq(conv_id))
+                    .filter(conversations::deleted_at.is_null()),
+            ))
+            .get_result(tx)
+            .await
+            .map_err(|err| {
+                StorageError::Internal(format!("failed to verify active conversation: {err}"))
+            })?;
+            if !exists {
+                return Err(StorageError::InvalidInput(format!(
+                    "conversation `{conv_id}` does not exist"
+                )));
+            }
         }
-    }
 
-    // Persist the merged singleton settings row and return a fresh snapshot with counts.
-    let updated = SettingsRow {
-        id: SETTINGS_ROW_ID,
-        active_weight_id,
-        auto_load_last_weights,
-        active_conversation_id,
-        system_prompt,
-        temperature,
-        top_p,
-        updated_at: now_millis(),
-        enable_thinking,
-    };
-    diesel::update(settings::table.find(SETTINGS_ROW_ID))
-        .set(&updated)
-        .execute(conn)
-        .await
-        .map_err(|err| StorageError::Internal(format!("failed to update settings: {err}")))?;
+        // Persist the merged singleton settings row and return one fresh snapshot with counts.
+        let updated = SettingsRow {
+            id: SETTINGS_ROW_ID,
+            active_weight_id,
+            auto_load_last_weights,
+            active_conversation_id,
+            system_prompt,
+            temperature,
+            top_p,
+            updated_at: now_millis(),
+            enable_thinking,
+        };
+        diesel::update(settings::table.find(SETTINGS_ROW_ID))
+            .set(&updated)
+            .execute(tx)
+            .await
+            .map_err(|err| StorageError::Internal(format!("failed to update settings: {err}")))?;
 
-    get_settings(conn, storage_path).await
+        get_settings(tx, storage_path).await
+    })
+    .await
 }
 
 /// Persists `weight_id` as the active weights identifier in the singleton `settings` row.

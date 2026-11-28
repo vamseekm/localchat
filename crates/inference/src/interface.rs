@@ -4,7 +4,7 @@ use std::pin::Pin;
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedReceiver;
-use protocol::{ChatMessage, GenerationParams, HealthResponse, StreamEvent, WeightsFormat};
+use protocol::{ChatMessage, GenerationParams, WeightHealthResponse, StreamEvent, WeightsFormat};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -21,7 +21,7 @@ pub struct WeightsTarget {
 /// Minimal inference interface used by `crates/api`.
 pub trait InferenceEngine: Send + Sync {
     /// Returns the current engine readiness, active weights display name, and any status or load error.
-    fn status(&self) -> HealthResponse;
+    fn status(&self) -> WeightHealthResponse;
 
     /// Loads `target` into memory, replacing any previously loaded weights, and returns the loaded
     /// weights display name.

@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 #[derive(Debug, Parser)]
 #[command(
     name = "lchat-backend",
-    about = "Self-contained local LLM server with embedded llama.cpp inference and GPUI web UI"
+    about = "Self-contained local LLM server with embedded GGUF and MLX inference and GPUI web UI"
 )]
 struct Args {
     /// Interface IP address for the server and web UI (defaults to loopback 127.0.0.1).

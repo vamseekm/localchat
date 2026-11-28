@@ -31,7 +31,7 @@ web-build:
 web-build-release:
     cd crates/ui && trunk build --release --no-sri --public-url ./
 
-# Build the self-contained release server binary (embeds the GPUI WASM bundle and llama.cpp inference).
+# Build the self-contained release server binary (embeds the GPUI WASM bundle and GGUF/MLX inference).
 build-release: web-build-release
     cargo build -p backend --release
 

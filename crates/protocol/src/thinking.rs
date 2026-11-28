@@ -1,7 +1,10 @@
 //! Parser for assistant replies containing optional `<think>...</think>` reasoning blocks.
 
-const OPEN_TAG: &str = "<think>";
-const CLOSE_TAG: &str = "</think>";
+/// Canonical opening tag emitted before assistant thinking text.
+pub const THINK_OPEN_TAG: &str = "<think>";
+
+/// Canonical closing tag emitted after assistant thinking text.
+pub const THINK_CLOSE_TAG: &str = "</think>";
 
 /// Parsed view of an assistant reply separating optional `<think>...</think>` reasoning text
 /// from the visible final answer.
@@ -20,8 +23,8 @@ impl ParsedMessage {
     /// answer text, and whether a `<think>` block is still open.
     pub fn parse(raw: &str) -> Self {
         // Case 1: Explicit opening <think> tag present (closed or still streaming).
-        if let Some((before, after_open)) = raw.split_once(OPEN_TAG) {
-            if let Some((inner, after_close)) = after_open.split_once(CLOSE_TAG) {
+        if let Some((before, after_open)) = raw.split_once(THINK_OPEN_TAG) {
+            if let Some((inner, after_close)) = after_open.split_once(THINK_CLOSE_TAG) {
                 return Self {
                     thinking: trim_non_empty(inner),
                     answer: combine_answer(before, after_close),
@@ -29,7 +32,7 @@ impl ParsedMessage {
                 };
             }
 
-            let without_partial = strip_trailing_tag_prefix(after_open, CLOSE_TAG);
+            let without_partial = strip_trailing_tag_prefix(after_open, THINK_CLOSE_TAG);
             return Self {
                 thinking: trim_non_empty(without_partial),
                 answer: before.trim().to_string(),
@@ -38,7 +41,7 @@ impl ParsedMessage {
         }
 
         // Case 2: Orphaned closing </think> tag without a leading <think> tag.
-        if let Some((before, after_close)) = raw.split_once(CLOSE_TAG) {
+        if let Some((before, after_close)) = raw.split_once(THINK_CLOSE_TAG) {
             return Self {
                 thinking: trim_non_empty(before),
                 answer: after_close.trim_start_matches(['\r', '\n']).to_string(),
@@ -48,7 +51,7 @@ impl ParsedMessage {
 
         // Case 3: Partial opening <think> tag prefix while streaming the first few characters.
         let trimmed = raw.trim_start();
-        if !trimmed.is_empty() && OPEN_TAG.starts_with(trimmed) {
+        if !trimmed.is_empty() && THINK_OPEN_TAG.starts_with(trimmed) {
             return Self {
                 thinking: None,
                 answer: String::new(),
@@ -65,7 +68,7 @@ impl ParsedMessage {
     }
 
     /// Removes any `<think>...</think>` block from `raw`, returning only the visible answer text
-    /// suitable for feeding prior assistant turns back into model chat history.
+    /// suitable for feeding prior assistant turns back into weights chat history.
     pub fn strip_thinking(raw: &str) -> String {
         Self::parse(raw).answer
     }

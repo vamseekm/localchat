@@ -4,6 +4,21 @@ use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, W
 
 use super::editing::PromptInput;
 
+impl PromptInput {
+    /// Resolves the target UTF-8 byte range for an IME edit (explicit range, active marked span,
+    /// or current selection) and splices `new_text` into `self.content`.
+    fn splice_ime_range(&mut self, range_utf16: Option<&Range<usize>>, new_text: &str) -> Range<usize> {
+        let range = range_utf16
+            .map(|r| self.range_from_utf16(r))
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range.clone());
+        self.content =
+            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
+                .into();
+        range
+    }
+}
+
 impl EntityInputHandler for PromptInput {
     /// Returns the text slice covering `range_utf16` and writes the clamped UTF-16 range to
     /// `actual_range`.
@@ -81,18 +96,10 @@ impl EntityInputHandler for PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Resolve the replacement byte span: explicit IME range, active marked span, or selection.
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-
-        // Splice new_text into content, move caret to its end, and notify platform IME services.
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        // Splice new_text into the resolved IME/marked/selected span and move the caret to its end.
+        let range = self.splice_ime_range(range_utf16.as_ref(), new_text);
+        let cursor = range.start + new_text.len();
+        self.selected_range = cursor..cursor;
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
@@ -109,16 +116,8 @@ impl EntityInputHandler for PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Resolve target byte range and splice the IME composition text into content.
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+        // Splice IME composition text into the resolved span and mark it when non-empty.
+        let range = self.splice_ime_range(range_utf16.as_ref(), new_text);
         self.marked_range = (!new_text.is_empty()).then_some(range.start..range.start + new_text.len());
 
         // Map any IME-supplied UTF-16 sub-selection back to UTF-8 offsets within the inserted span.

@@ -32,8 +32,10 @@ Used by `crates/ui/src/screens/chat/view.rs` and `crates/ui/src/state/thinking.r
   - `protocol::ParsedMessage::parse` separates thinking text from the final answer and hides empty `<think></think>` blocks completely (including legacy saved turns).
   - Non-empty thinking blocks (both live streaming and saved) show only the last 3 visual lines by default (`thinking_tail_preview`, prefixed with `… ` when earlier lines are omitted) beside a `2 px` left rail (`#2e2e2e`, or `#404040` while live streaming, `12 px` left padding, `12.5 px` `#949494` text).
   - When earlier lines are omitted, clicking the header (`+ Thinking · N words · Show full`) or the truncated preview expands to the full thinking text (`− Thinking · N words · Show less`); clicking again returns to the compact 3-line tail view.
-  - A compact `Think` pill (`30 px` height, `#6ee7b7` dot when active) sits left of `Send` / `Stop` in the composer and persists immediately via `PATCH /api/settings`.
-- **Keyboard and interaction**:
+  - A compact `Think` pill (`30 px` height, `#6ee7b7` dot when active) sits left of `Send` / `Stop` in the composer and persists immediately via `PATCH /api/settings` without overwriting unsaved Settings form edits.
+- **Keyboard, async state, and interaction**:
+  - Initial fetches track explicit `LoadStatus` (`Loading`, `Loaded`, `Failed`) so first-load failures show clear unavailable/error text instead of infinite `"Loading..."` indicators.
+  - Read refreshes and user mutations use separate task slots with request generation checks and double-submit guards so switching tabs never cancels in-flight weight loads or settings saves.
   - `PromptInput` receives focus on startup, on click, after creating or selecting a conversation, and when switching back to `Chat`.
   - `Enter` submits non-blank prompts (auto-creating a saved conversation when none exists), saves inline conversation renames, or saves Settings when focused in the system prompt field; `Escape` cancels inline rename.
   - `Stop` aborts the active SSE stream immediately (`AbortGuard`) while preserving partial tokens both in UI and in SQLite.

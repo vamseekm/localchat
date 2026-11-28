@@ -4,7 +4,7 @@
 
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, RunQueryDsl};
-use protocol::{Conversation, ConversationSummary, Role, StoredMessage};
+use protocol::{Conversation, ConversationSummary, DEFAULT_CONVERSATION_TITLE, Role, StoredMessage};
 use uuid::Uuid;
 
 use crate::{
@@ -14,7 +14,6 @@ use crate::{
     schema::{conversations, messages, settings},
 };
 
-const DEFAULT_TITLE: &str = "New chat";
 const MAX_AUTO_TITLE_CHARS: usize = 60;
 
 /// Lists all active (non-deleted) persisted conversations ordered by most recently updated first.
@@ -73,7 +72,7 @@ pub(crate) async fn create_conversation(
     let title = title
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_TITLE)
+        .unwrap_or(DEFAULT_CONVERSATION_TITLE)
         .to_string();
     let weight_id = weight_id
         .map(str::trim)
@@ -143,15 +142,7 @@ pub(crate) async fn get_conversation(
     let messages = rows
         .into_iter()
         .map(|row| {
-            let role = match row.role.as_str() {
-                "user" => Role::User,
-                "assistant" => Role::Assistant,
-                other => {
-                    return Err(StorageError::Internal(format!(
-                        "unknown message role `{other}`"
-                    )));
-                }
-            };
+            let role = row.role.parse::<Role>().map_err(StorageError::Internal)?;
             Ok(StoredMessage {
                 id: row.id,
                 role,
@@ -160,7 +151,7 @@ pub(crate) async fn get_conversation(
                 created_at: row.created_at,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, StorageError>>()?;
 
     Ok(Conversation {
         id: conv.id,
@@ -327,13 +318,9 @@ pub(crate) async fn append_message(
 
         // Insert the message row and capture its autoincrement ID via RETURNING.
         let now = now_millis();
-        let role_str = match role {
-            Role::User => "user",
-            Role::Assistant => "assistant",
-        };
         let new_message = NewMessageRow {
             conversation_id,
-            role: role_str,
+            role: role.as_str(),
             content: stored_content,
             weights_name,
             created_at: now,
@@ -346,7 +333,7 @@ pub(crate) async fn append_message(
             .map_err(|err| StorageError::Internal(format!("failed to insert message: {err}")))?;
 
         // Auto-title default "New chat" conversations from the first user prompt and refresh metadata.
-        let next_title = if role == Role::User && current_title == DEFAULT_TITLE {
+        let next_title = if role == Role::User && current_title == DEFAULT_CONVERSATION_TITLE {
             derive_title(stored_content)
         } else {
             current_title
@@ -389,7 +376,7 @@ fn derive_title(text: &str) -> String {
     if chars.next().is_some() {
         format!("{}...", prefix.trim_end())
     } else if prefix.is_empty() {
-        DEFAULT_TITLE.to_string()
+        DEFAULT_CONVERSATION_TITLE.to_string()
     } else {
         prefix
     }

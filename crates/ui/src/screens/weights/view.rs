@@ -6,7 +6,10 @@ use crate::{
         error_banner, metadata_chip, outline_button, page_header, page_scroll_container,
         primary_button, secondary_button, status_dot, surface_card,
     },
-    state::{download_progress_percent, download_progress_ratio, format_bytes, format_speed},
+    state::{
+        LoadStatus, WeightAction, download_progress_percent, download_progress_ratio, format_bytes,
+        format_speed,
+    },
     theme,
 };
 
@@ -43,17 +46,28 @@ impl AppShell {
             col = col.child(error_banner(format!("Error: {error}")));
         }
 
-        // Render either the initial loading indicator or one card per catalog weights entry.
-        if !self.weights.loaded {
-            col = col.child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Loading weights catalog..."),
-            );
-        } else {
-            for (idx, weight) in self.weights.weights.iter().enumerate() {
-                col = col.child(self.render_weight_card(idx, weight, cx));
+        // Render explicit loading, failed-initial-load, or loaded catalog states.
+        match self.weights.load_status {
+            LoadStatus::Loading => {
+                col = col.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Loading weights catalog..."),
+                );
+            }
+            LoadStatus::Failed => {
+                col = col.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Unable to load weights catalog."),
+                );
+            }
+            LoadStatus::Loaded => {
+                for (idx, weight) in self.weights.weights.iter().enumerate() {
+                    col = col.child(self.render_weight_card(idx, weight, cx));
+                }
             }
         }
 
@@ -68,11 +82,7 @@ impl AppShell {
         weight: &WeightRecord,
         cx: &mut Context<Self>,
     ) -> Div {
-        let is_switching = self
-            .weights
-            .switching_weight_id
-            .as_deref()
-            .is_some_and(|id| id == weight.id);
+        let pending = self.weights.pending_action(&weight.id);
 
         let mut name_row = div()
             .flex()
@@ -145,7 +155,7 @@ impl AppShell {
                         .child(name_row)
                         .child(subtitle),
                 )
-                .child(self.render_weight_actions(idx, weight, is_switching, cx)),
+                .child(self.render_weight_actions(idx, weight, pending, cx)),
         );
 
         // Append the live download progress bar or failure banner beneath the card header when active.
@@ -164,19 +174,7 @@ impl AppShell {
         }
 
         if let WeightDownloadState::Failed { message } = &weight.download {
-            card = card.child(
-                div()
-                    .w_full()
-                    .bg(rgb(theme::BG_ELEVATED))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .rounded(px(8.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_size(px(12.5))
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(message.clone()),
-            );
+            card = card.child(error_banner(message.clone()));
         }
 
         card
@@ -187,7 +185,7 @@ impl AppShell {
         &self,
         idx: usize,
         weight: &WeightRecord,
-        is_switching: bool,
+        pending: Option<WeightAction>,
         cx: &mut Context<Self>,
     ) -> Div {
         let weight_id = weight.id.clone();
@@ -200,7 +198,9 @@ impl AppShell {
 
         match &weight.download {
             WeightDownloadState::NotDownloaded | WeightDownloadState::Failed { .. } => {
-                let label = if matches!(weight.download, WeightDownloadState::Failed { .. }) {
+                let label = if pending == Some(WeightAction::Downloading) {
+                    "Starting..."
+                } else if matches!(weight.download, WeightDownloadState::Failed { .. }) {
                     "Retry"
                 } else {
                     "Download"
@@ -215,6 +215,11 @@ impl AppShell {
                 );
             }
             WeightDownloadState::Downloading { .. } => {
+                let label = if pending == Some(WeightAction::Cancelling) {
+                    "Cancelling..."
+                } else {
+                    "Cancel"
+                };
                 actions = actions.child(
                     secondary_button(("weight-cancel-btn", idx))
                         .on_mouse_up(
@@ -223,7 +228,7 @@ impl AppShell {
                                 this.cancel_download(weight_id.clone(), cx)
                             }),
                         )
-                        .child("Cancel"),
+                        .child(label),
                 );
             }
             WeightDownloadState::Downloaded { .. } => {
@@ -248,29 +253,33 @@ impl AppShell {
                     );
                 } else {
                     let id_for_load = weight_id.clone();
-                    let label = if is_switching {
+                    let load_label = if pending == Some(WeightAction::Loading) {
                         "Loading..."
                     } else {
                         "Use in chat"
                     };
+                    let delete_label = if pending == Some(WeightAction::Deleting) {
+                        "Deleting..."
+                    } else {
+                        "Delete"
+                    };
                     actions = actions
                         .child(
-                            primary_button(("weight-load-btn", idx), label).on_mouse_up(
+                            primary_button(("weight-load-btn", idx), load_label).on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    if this.weights.switching_weight_id.is_none() {
-                                        this.load_weight(id_for_load.clone(), cx);
-                                    }
+                                    this.load_weight(id_for_load.clone(), cx);
                                 }),
                             ),
                         )
                         .child(
-                            outline_button(("weight-delete-btn", idx), "Delete", 11.0).on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.delete_weight(weight_id.clone(), cx)
-                                }),
-                            ),
+                            outline_button(("weight-delete-btn", idx), delete_label, 11.0)
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.delete_weight(weight_id.clone(), cx)
+                                    }),
+                                ),
                         );
                 }
             }

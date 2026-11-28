@@ -60,7 +60,7 @@ pub(crate) async fn handle(
         return map_storage_error(err);
     }
 
-    // Reload the full saved conversation as the single source of truth for model context.
+    // Reload the full saved conversation as the single source of truth for weights context.
     let conversation = match state.storage.get_conversation(&id).await {
         Ok(conv) => conv,
         Err(err) => return map_storage_error(err),
@@ -75,7 +75,9 @@ pub(crate) async fn handle(
         .collect();
 
     // Start streaming and wrap the receiver so complete or stopped non-empty replies save once.
-    let weights_name = state.active_weights_name();
+    let weights_name = state
+        .active_weights_name()
+        .unwrap_or_else(|| state.engine.status().weights_name);
     match state.engine.stream_chat(messages, settings.generation_params()) {
         Ok(rx) => {
             let stream = PersistingStream {
@@ -84,9 +86,7 @@ pub(crate) async fn handle(
                 conversation_id: id,
                 weights_name,
                 weight_id: settings.active_weight_id,
-                accumulated: String::new(),
-                persisted: false,
-                flushing: None,
+                persist: PersistState::Buffering(String::new()),
             };
             Sse::new(stream)
                 .keep_alive(KeepAlive::default())
@@ -94,6 +94,16 @@ pub(crate) async fn handle(
         }
         Err(message) => single_error_sse(message).into_response(),
     }
+}
+
+/// Discriminated persistence lifecycle for [`PersistingStream`] ensuring at-most-once writes.
+enum PersistState {
+    Buffering(String),
+    Flushing {
+        pending_event: Option<StreamEvent>,
+        save: SaveFuture,
+    },
+    Done,
 }
 
 /// SSE stream wrapper that forwards [`StreamEvent`] items while persisting the assistant reply
@@ -104,25 +114,53 @@ struct PersistingStream {
     conversation_id: String,
     weights_name: String,
     weight_id: Option<String>,
-    accumulated: String,
-    persisted: bool,
-    flushing: Option<(Option<StreamEvent>, SaveFuture)>,
+    persist: PersistState,
 }
 
 impl PersistingStream {
-    /// Spawns one uncancellable async persistence task for accumulated assistant text when non-empty.
-    fn start_persist(&mut self) -> Option<SaveFuture> {
-        if self.persisted || self.accumulated.trim().is_empty() {
-            return None;
+    /// Transitions from [`PersistState::Buffering`] to [`PersistState::Flushing`] or
+    /// [`PersistState::Done`], spawning one uncancellable async SQLite write when text is non-empty.
+    fn begin_persist(&mut self, pending_event: Option<StreamEvent>) -> bool {
+        let buffered = match std::mem::replace(&mut self.persist, PersistState::Done) {
+            PersistState::Buffering(text) => text,
+            other => {
+                self.persist = other;
+                return false;
+            }
+        };
+        if buffered.trim().is_empty() {
+            return false;
         }
-        self.persisted = true;
-        Some(self.storage.spawn_append_message(
+        let save = self.storage.spawn_append_message(
             self.conversation_id.clone(),
             Role::Assistant,
-            std::mem::take(&mut self.accumulated),
+            buffered,
             Some(self.weights_name.clone()),
             self.weight_id.clone(),
-        ))
+        );
+        self.persist = PersistState::Flushing {
+            pending_event,
+            save,
+        };
+        true
+    }
+
+    /// Polls an active [`PersistState::Flushing`] write, transitioning to [`PersistState::Done`]
+    /// and emitting any buffered terminal event once the SQLite write finishes.
+    fn poll_flushing(&mut self, cx: &mut Context<'_>) -> Option<Poll<Option<Result<Event, Infallible>>>> {
+        let PersistState::Flushing { save, .. } = &mut self.persist else {
+            return None;
+        };
+        if save.as_mut().poll(cx).is_pending() {
+            return Some(Poll::Pending);
+        }
+        let PersistState::Flushing { pending_event, .. } =
+            std::mem::replace(&mut self.persist, PersistState::Done)
+        else {
+            unreachable!("checked Flushing variant above");
+        };
+        let item = pending_event.map(|event| Ok(to_axum_event(&event)));
+        Some(Poll::Ready(item))
     }
 }
 
@@ -135,45 +173,33 @@ impl Stream for PersistingStream {
         let this = self.get_mut();
 
         // Finish any in-flight SQLite save before delivering the buffered terminal SSE frame.
-        if let Some((_, fut)) = this.flushing.as_mut() {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(_) => {
-                    let (pending_event, _) = this.flushing.take().expect("flushing state missing");
-                    return match pending_event {
-                        Some(event) => Poll::Ready(Some(Ok(to_axum_event(&event)))),
-                        None => Poll::Ready(None),
-                    };
-                }
-            }
+        if let Some(poll) = this.poll_flushing(cx) {
+            return poll;
         }
 
         match Pin::new(&mut this.rx).poll_next(cx) {
-            Poll::Ready(Some(event)) => {
-                // Buffer streamed tokens and flush asynchronously before emitting Done or Error.
-                match &event {
-                    StreamEvent::Token(chunk) => {
-                        this.accumulated.push_str(chunk);
-                        Poll::Ready(Some(Ok(to_axum_event(&event))))
+            Poll::Ready(Some(event)) => match &event {
+                StreamEvent::Token(chunk) => {
+                    if let PersistState::Buffering(acc) = &mut this.persist {
+                        acc.push_str(chunk);
                     }
-                    StreamEvent::Done | StreamEvent::Error(_) => {
-                        if let Some(mut fut) = this.start_persist()
-                            && fut.as_mut().poll(cx).is_pending()
-                        {
-                            this.flushing = Some((Some(event), fut));
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(Some(Ok(to_axum_event(&event))))
-                    }
+                    Poll::Ready(Some(Ok(to_axum_event(&event))))
                 }
-            }
+                StreamEvent::Done | StreamEvent::Error(_) => {
+                    if this.begin_persist(Some(event.clone()))
+                        && let Some(poll) = this.poll_flushing(cx)
+                    {
+                        return poll;
+                    }
+                    Poll::Ready(Some(Ok(to_axum_event(&event))))
+                }
+            },
             Poll::Ready(None) => {
                 // Flush any remaining accumulated text if the engine closes without a Done event.
-                if let Some(mut fut) = this.start_persist()
-                    && fut.as_mut().poll(cx).is_pending()
+                if this.begin_persist(None)
+                    && let Some(poll) = this.poll_flushing(cx)
                 {
-                    this.flushing = Some((None, fut));
-                    return Poll::Pending;
+                    return poll;
                 }
                 Poll::Ready(None)
             }
@@ -185,6 +211,6 @@ impl Stream for PersistingStream {
 impl Drop for PersistingStream {
     /// Spawns persistence of any partial assistant tokens when the client disconnects early.
     fn drop(&mut self) {
-        let _ = self.start_persist();
+        let _ = self.begin_persist(None);
     }
 }

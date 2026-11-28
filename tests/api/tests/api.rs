@@ -17,8 +17,8 @@ use inference::{BoxFuture, InferenceEngine, WeightsTarget};
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
     EngineStatus, GenerationParams, HealthResponse, Role, SendConversationMessageRequest, Settings,
-    SettingsPatch, StreamEvent, UpdateConversationRequest, WeightDownloadState, WeightsFormat,
-    WeightsResponse, sse::decode_sse_data_line,
+    SettingsPatch, StreamEvent, UpdateConversationRequest, WeightDownloadState,
+    WeightHealthResponse, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 use storage::Storage;
 use tokio::net::TcpListener;
@@ -41,7 +41,7 @@ async fn spawn_api(config: ApiConfig) -> String {
 }
 
 struct MockEngine {
-    status: Mutex<HealthResponse>,
+    status: Mutex<WeightHealthResponse>,
     stream_forever: bool,
     cancelled: Arc<AtomicBool>,
     last_params: Arc<Mutex<Option<GenerationParams>>>,
@@ -50,7 +50,7 @@ struct MockEngine {
 impl MockEngine {
     fn unloaded() -> Self {
         Self {
-            status: Mutex::new(HealthResponse {
+            status: Mutex::new(WeightHealthResponse {
                 status: EngineStatus::Unloaded,
                 weights_name: "No weights loaded".to_string(),
                 error: Some("Download weights on the Weights page to run locally.".to_string()),
@@ -61,7 +61,7 @@ impl MockEngine {
         }
     }
 
-    fn with_status(status: HealthResponse) -> Self {
+    fn with_status(status: WeightHealthResponse) -> Self {
         Self {
             status: Mutex::new(status),
             stream_forever: false,
@@ -71,7 +71,7 @@ impl MockEngine {
     }
 
     fn with_status_and_capture(
-        status: HealthResponse,
+        status: WeightHealthResponse,
         last_params: Arc<Mutex<Option<GenerationParams>>>,
     ) -> Self {
         Self {
@@ -84,7 +84,7 @@ impl MockEngine {
 
     fn infinite_stream(cancelled: Arc<AtomicBool>) -> Self {
         Self {
-            status: Mutex::new(HealthResponse {
+            status: Mutex::new(WeightHealthResponse {
                 status: EngineStatus::Ready,
                 weights_name: "stream.gguf".to_string(),
                 error: None,
@@ -97,14 +97,14 @@ impl MockEngine {
 }
 
 impl InferenceEngine for MockEngine {
-    fn status(&self) -> HealthResponse {
+    fn status(&self) -> WeightHealthResponse {
         self.status.lock().unwrap().clone()
     }
 
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             let name = target.name;
-            *self.status.lock().unwrap() = HealthResponse {
+            *self.status.lock().unwrap() = WeightHealthResponse {
                 status: EngineStatus::Ready,
                 weights_name: name.clone(),
                 error: None,
@@ -159,8 +159,8 @@ impl InferenceEngine for MockEngine {
 }
 
 #[tokio::test]
-async fn health_endpoint_reflects_engine_ready_and_loading_states() {
-    let ready_engine = Arc::new(MockEngine::with_status(HealthResponse {
+async fn health_endpoint_reports_server_ok_and_weights_status_reflects_engine() {
+    let ready_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
         status: EngineStatus::Ready,
         weights_name: "local-weights.gguf".to_string(),
         error: None,
@@ -168,8 +168,18 @@ async fn health_endpoint_reflects_engine_ready_and_loading_states() {
     let api_url = spawn_api(ApiConfig::new().with_engine(ready_engine)).await;
 
     let client = reqwest::Client::new();
-    let res: HealthResponse = client
+    let server_health: HealthResponse = client
         .get(format!("{api_url}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(server_health, HealthResponse::ok());
+
+    let res: WeightHealthResponse = client
+        .get(format!("{api_url}/api/weights/status"))
         .send()
         .await
         .unwrap()
@@ -178,21 +188,21 @@ async fn health_endpoint_reflects_engine_ready_and_loading_states() {
         .unwrap();
     assert_eq!(
         res,
-        HealthResponse {
+        WeightHealthResponse {
             status: EngineStatus::Ready,
             weights_name: "local-weights.gguf".to_string(),
             error: None,
         }
     );
 
-    let loading_engine = Arc::new(MockEngine::with_status(HealthResponse {
+    let loading_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
         status: EngineStatus::Loading,
         weights_name: "local-weights.gguf".to_string(),
         error: Some("Loading weights...".to_string()),
     }));
     let loading_url = spawn_api(ApiConfig::new().with_engine(loading_engine)).await;
-    let loading_res: HealthResponse = client
-        .get(format!("{loading_url}/api/health"))
+    let loading_res: WeightHealthResponse = client
+        .get(format!("{loading_url}/api/weights/status"))
         .send()
         .await
         .unwrap()
@@ -205,7 +215,7 @@ async fn health_endpoint_reflects_engine_ready_and_loading_states() {
 
 #[tokio::test]
 async fn chat_endpoint_rejects_empty_and_streams_sse_tokens() {
-    let ready_engine = Arc::new(MockEngine::with_status(HealthResponse {
+    let ready_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
         status: EngineStatus::Ready,
         weights_name: "local-weights.gguf".to_string(),
         error: None,
@@ -286,8 +296,8 @@ async fn unloaded_weights_reports_not_ready_and_chat_error() {
     let api_url = spawn_api(ApiConfig::new()).await;
 
     let client = reqwest::Client::new();
-    let health: HealthResponse = client
-        .get(format!("{api_url}/api/health"))
+    let health: WeightHealthResponse = client
+        .get(format!("{api_url}/api/weights/status"))
         .send()
         .await
         .unwrap()
@@ -681,8 +691,8 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
     assert!(weights.weights[0].active);
     assert!(!weights.weights[1].active);
 
-    let health: HealthResponse = client
-        .get(format!("{local_url}/api/health"))
+    let health: WeightHealthResponse = client
+        .get(format!("{local_url}/api/weights/status"))
         .send()
         .await
         .unwrap()
@@ -702,8 +712,8 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
     assert!(!weights.weights[0].active);
     assert!(weights.weights[1].active);
 
-    let health: HealthResponse = client
-        .get(format!("{local_url}/api/health"))
+    let health: WeightHealthResponse = client
+        .get(format!("{local_url}/api/weights/status"))
         .send()
         .await
         .unwrap()
@@ -753,7 +763,7 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
     let data_dir = tempfile::tempdir().unwrap();
     let captured_params = Arc::new(Mutex::new(None));
     let engine = Arc::new(MockEngine::with_status_and_capture(
-        HealthResponse {
+        WeightHealthResponse {
             status: EngineStatus::Ready,
             weights_name: "Qwen3.5 0.8B (GGUF)".to_string(),
             error: None,
@@ -1039,4 +1049,148 @@ async fn startup_restore_auto_loads_saved_cached_weights_and_ignores_missing_cac
     .unwrap();
     restore_missing.await;
     assert_eq!(fresh_engine.status().status, EngineStatus::Unloaded);
+}
+
+#[tokio::test]
+async fn failed_weight_load_is_not_active_and_can_be_deleted() {
+    let weights_dir = tempfile::tempdir().unwrap();
+    let repo_dir = weights_dir.path().join("models--test--broken");
+    std::fs::create_dir_all(repo_dir.join("blobs")).unwrap();
+    std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+    std::fs::create_dir_all(repo_dir.join("snapshots").join(COMMIT_SHA)).unwrap();
+    std::fs::write(repo_dir.join("blobs").join("broken-blob"), b"bad").unwrap();
+    std::fs::write(repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
+    std::fs::write(
+        repo_dir
+            .join("snapshots")
+            .join(COMMIT_SHA)
+            .join("broken.gguf"),
+        b"bad",
+    )
+    .unwrap();
+
+    let catalog = vec![CatalogWeight {
+        id: "broken-weights".to_string(),
+        name: "Broken Test (GGUF)".to_string(),
+        format: WeightsFormat::Gguf,
+        parameters: "0.8B".to_string(),
+        quantization: "Q4_K_M".to_string(),
+        license: "Apache 2.0".to_string(),
+        repo: "test/broken".to_string(),
+        files: vec!["broken.gguf".to_string()],
+        size_bytes: 3,
+    }];
+
+    // A weight in Loading state is not active in chat yet, and delete must still return 409 Conflict.
+    let loading_store = Arc::new(WeightStore::new(
+        weights_dir.path().to_path_buf(),
+        catalog.clone(),
+    ));
+    let loading_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
+        status: EngineStatus::Loading,
+        weights_name: "Broken Test (GGUF)".to_string(),
+        error: Some("Loading weights...".to_string()),
+    }));
+    let loading_url = spawn_api(
+        ApiConfig::new()
+            .with_weights(loading_store)
+            .with_engine(loading_engine),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let loading_snap: WeightsResponse = client
+        .get(format!("{loading_url}/api/weights"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!loading_snap.weights[0].active);
+    let delete_loading = client
+        .delete(format!("{loading_url}/api/weights/broken-weights"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete_loading.status(), StatusCode::CONFLICT);
+
+    // A weight in Failed state must not show as active and must be deletable.
+    let failed_store = Arc::new(WeightStore::new(weights_dir.path().to_path_buf(), catalog));
+    let failed_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
+        status: EngineStatus::Failed,
+        weights_name: "Broken Test (GGUF)".to_string(),
+        error: Some("failed to load GGUF weights".to_string()),
+    }));
+    let failed_url = spawn_api(
+        ApiConfig::new()
+            .with_weights(failed_store)
+            .with_engine(failed_engine),
+    )
+    .await;
+
+    let failed_snap: WeightsResponse = client
+        .get(format!("{failed_url}/api/weights"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!failed_snap.weights[0].active);
+
+    let delete_failed = client
+        .delete(format!("{failed_url}/api/weights/broken-weights"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete_failed.status(), StatusCode::OK);
+    let after_delete: WeightsResponse = delete_failed.json().await.unwrap();
+    assert_eq!(
+        after_delete.weights[0].download,
+        WeightDownloadState::NotDownloaded
+    );
+}
+
+#[tokio::test]
+async fn api_config_last_storage_option_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let custom = Arc::new(Storage::in_memory().await.unwrap());
+    let created = custom.create_conversation(Some("In Memory"), None).await.unwrap();
+
+    // Calling with_storage after with_data_dir must use the explicit in-memory storage,
+    // and calling with_data_dir after with_storage must switch back to disk.
+    let mem_url = spawn_api(
+        ApiConfig::new()
+            .with_data_dir(dir.path().to_path_buf())
+            .with_storage(Arc::clone(&custom)),
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let mem_convs: Vec<ConversationSummary> = client
+        .get(format!("{mem_url}/api/conversations"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mem_convs.len(), 1);
+    assert_eq!(mem_convs[0].id, created.id);
+
+    let disk_url = spawn_api(
+        ApiConfig::new()
+            .with_storage(custom)
+            .with_data_dir(dir.path().to_path_buf()),
+    )
+    .await;
+    let disk_convs: Vec<ConversationSummary> = client
+        .get(format!("{disk_url}/api/conversations"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(disk_convs.is_empty());
 }

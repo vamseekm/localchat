@@ -2,13 +2,21 @@ use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px,
 
 use crate::{
     components::{
-        error_banner, outline_button, page_header, page_scroll_container, pill_switch,
-        primary_button, status_dot, stepper_row, surface_card,
+        StepperConfig, error_banner, outline_button, page_header, page_scroll_container,
+        pill_switch, primary_button, status_dot, stepper_row, surface_card,
     },
+    state::{LoadStatus, SettingsSaveState, WeightSummary},
     theme,
 };
 
 use super::super::AppShell;
+
+/// Resolved display fields for the saved active weights status row.
+struct StartupWeightView {
+    display: String,
+    status: &'static str,
+    cached: bool,
+}
 
 impl AppShell {
     /// Renders the scrollable single-column Settings page matching the Weights card system:
@@ -24,7 +32,7 @@ impl AppShell {
             .gap(px(20.0))
             .child(page_header(
                 "Settings",
-                "Saved locally in backend storage and shared across desktop and browser sessions.",
+                "Saved on this device and shared between the desktop app and browser.",
             ));
 
         if let Some(error) = &self.settings.error {
@@ -53,13 +61,32 @@ impl AppShell {
             .saved
             .as_ref()
             .and_then(|s| s.active_weight_id.as_deref());
-        let (weight_display, weight_status, weight_cached) = match saved_weight_id {
+        let startup = match saved_weight_id {
             Some(id) => match self.weights.describe_weight(id) {
-                Some((name, true)) => (name, "Cached locally", true),
-                Some((name, false)) => (name, "Not downloaded", false),
-                None => (id.to_string(), "Saved ID", false),
+                Some(WeightSummary { name, cached: true }) => StartupWeightView {
+                    display: name,
+                    status: "Cached locally",
+                    cached: true,
+                },
+                Some(WeightSummary {
+                    name,
+                    cached: false,
+                }) => StartupWeightView {
+                    display: name,
+                    status: "Not downloaded",
+                    cached: false,
+                },
+                None => StartupWeightView {
+                    display: id.to_string(),
+                    status: "Saved ID",
+                    cached: false,
+                },
             },
-            None => ("None selected yet".to_string(), "Open Weights to load", false),
+            None => StartupWeightView {
+                display: "None selected yet".to_string(),
+                status: "Open Weights to load",
+                cached: false,
+            },
         };
 
         surface_card(14.0)
@@ -88,7 +115,7 @@ impl AppShell {
                                 div()
                                     .text_size(px(12.5))
                                     .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("Automatically load your last active weights in the background when the backend starts."),
+                                    .child("Load your last active weights in the background when the app starts."),
                             ),
                     )
                     .child(toggle),
@@ -116,7 +143,7 @@ impl AppShell {
                             .items_center()
                             .gap(px(8.0))
                             .child(status_dot(
-                                if weight_cached {
+                                if startup.cached {
                                     theme::STATUS_READY
                                 } else {
                                     theme::STATUS_OFFLINE
@@ -126,10 +153,10 @@ impl AppShell {
                             .child(
                                 div()
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(format!("Last active: {weight_display}")),
+                                    .child(format!("Last active: {}", startup.display)),
                             ),
                     )
-                    .child(div().text_color(rgb(theme::TEXT_MUTED)).child(weight_status)),
+                    .child(div().text_color(rgb(theme::TEXT_MUTED)).child(startup.status)),
             )
     }
 
@@ -144,10 +171,12 @@ impl AppShell {
         );
 
         let temp_box = stepper_row(
-            "settings-temp",
-            "Temperature",
-            "0.0 – 2.0 · Higher is more varied",
-            format!("{:.2}", self.settings.temperature),
+            StepperConfig {
+                id_prefix: "settings-temp",
+                name: "Temperature",
+                hint: "0.0 – 2.0 · Higher is more varied",
+                value_text: format!("{:.2}", self.settings.temperature),
+            },
             |this: &mut Self, cx| {
                 this.settings.step_temperature(-0.1);
                 cx.notify();
@@ -160,10 +189,12 @@ impl AppShell {
         );
 
         let top_p_box = stepper_row(
-            "settings-top-p",
-            "Top-p",
-            "0.1 – 1.0 · Limits word choices",
-            format!("{:.2}", self.settings.top_p),
+            StepperConfig {
+                id_prefix: "settings-top-p",
+                name: "Top-p",
+                hint: "0.1 – 1.0 · Limits word choices",
+                value_text: format!("{:.2}", self.settings.top_p),
+            },
             |this: &mut Self, cx| {
                 this.settings.step_top_p(-0.05);
                 cx.notify();
@@ -175,14 +206,14 @@ impl AppShell {
             cx,
         );
 
-        let save_label = if self.settings.saving {
+        let save_label = if self.settings.is_saving() {
             "Saving..."
         } else {
             "Save changes"
         };
 
-        let status_right = if self.settings.just_saved {
-            div()
+        let status_right = match self.settings.save_state {
+            SettingsSaveState::Saved => div()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -190,14 +221,16 @@ impl AppShell {
                 .text_size(px(12.0))
                 .text_color(rgb(theme::TEXT_SECONDARY))
                 .child(status_dot(theme::STATUS_READY, 6.0))
-                .child("Saved")
-        } else if self.settings.dirty {
-            div()
+                .child("Saved"),
+            SettingsSaveState::Dirty => div()
                 .text_size(px(12.0))
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Unsaved changes")
-        } else {
-            div()
+                .child("Unsaved changes"),
+            SettingsSaveState::Saving => div()
+                .text_size(px(12.0))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("Saving..."),
+            SettingsSaveState::Clean => div(),
         };
 
         surface_card(14.0)
@@ -252,7 +285,7 @@ impl AppShell {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("Show step-by-step reasoning before replies on models that support thinking."),
+                                    .child("Show step-by-step reasoning before replies for weights that support thinking."),
                             ),
                     )
                     .child(thinking_toggle),
@@ -338,15 +371,19 @@ impl AppShell {
 
     /// Renders Card 3: Read-only local SQLite file path and saved conversation/message counts.
     fn render_storage_card(&self) -> Div {
-        let (storage_path, history_summary) = match &self.settings.saved {
-            Some(saved) => (
+        let (storage_path, history_summary) = match (&self.settings.saved, self.settings.load_status)
+        {
+            (Some(saved), _) => (
                 saved.storage_path.clone(),
                 format!(
                     "{} conversations · {} messages",
                     saved.conversation_count, saved.message_count
                 ),
             ),
-            None => ("Loading...".to_string(), "Loading...".to_string()),
+            (None, LoadStatus::Failed) => ("Unavailable".to_string(), "Unavailable".to_string()),
+            (None, LoadStatus::Loading | LoadStatus::Loaded) => {
+                ("Loading...".to_string(), "Loading...".to_string())
+            }
         };
 
         surface_card(12.0)

@@ -10,6 +10,7 @@ mod llama_cpp;
 mod oxinfer;
 mod prompt;
 mod router;
+mod state;
 mod utf8;
 
 pub use interface::{BoxFuture, InferenceEngine, WeightsTarget};

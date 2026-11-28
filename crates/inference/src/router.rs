@@ -2,14 +2,13 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedReceiver;
-use protocol::{
-    ChatMessage, EngineStatus, GenerationParams, HealthResponse, StreamEvent, WeightsFormat,
-};
+use protocol::{ChatMessage, GenerationParams, WeightHealthResponse, StreamEvent, WeightsFormat};
 
 use crate::{
     interface::{BoxFuture, InferenceEngine, WeightsTarget},
     llama_cpp::LlamaCppEngine,
     oxinfer::OxinferEngine,
+    state::{UNLOADED_STREAM_ERROR, unloaded_health, validate_target},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,35 +48,35 @@ impl EngineRouter {
 }
 
 impl InferenceEngine for EngineRouter {
-    /// Returns the status of the currently active engine, or an unloaded [`HealthResponse`] before
+    /// Returns the status of the currently active engine, or an unloaded [`WeightHealthResponse`] before
     /// any weights have been loaded.
     ///
     /// # Panics
     /// Panics if the internal active-engine mutex is poisoned.
-    fn status(&self) -> HealthResponse {
+    fn status(&self) -> WeightHealthResponse {
         match *self.active.lock().expect("active engine lock poisoned") {
-            ActiveEngine::None => HealthResponse {
-                status: EngineStatus::Unloaded,
-                weights_name: "No weights loaded".to_string(),
-                error: Some("Download weights on the Weights page to run locally.".to_string()),
-            },
+            ActiveEngine::None => unloaded_health(),
             ActiveEngine::LlamaCpp => self.llama_cpp.status(),
             ActiveEngine::Oxinfer => self.oxinfer.status(),
         }
     }
 
-    /// Serializes engine switches, unloads the inactive backend to reclaim memory, selects the
-    /// engine matching `target`, and delegates loading to it.
+    /// Validates `target`, serializes engine switches, unloads the inactive backend to reclaim
+    /// memory, selects the engine matching `target`, and delegates loading to it.
     ///
     /// # Errors
-    /// Propagates any error returned by the selected engine's [`InferenceEngine::load_weights`].
+    /// Returns an error if `target` fails preflight path validation or if the selected engine's
+    /// [`InferenceEngine::load_weights`] fails.
     ///
     /// # Panics
     /// Panics if the internal active-engine mutex is poisoned.
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            // Serialize backend switches and unload the inactive engine first to free unified memory.
+            // Validate target paths before unloading any active engine so invalid requests never
+            // drop working weights.
             let _guard = self.switch_lock.lock().await;
+            validate_target(&target)?;
+
             match target.format {
                 WeightsFormat::Gguf => {
                     self.oxinfer.unload();
@@ -108,9 +107,7 @@ impl InferenceEngine for EngineRouter {
         params: GenerationParams,
     ) -> Result<UnboundedReceiver<StreamEvent>, String> {
         match *self.active.lock().expect("active engine lock poisoned") {
-            ActiveEngine::None => {
-                Err("No weights loaded. Download weights on the Weights page.".to_string())
-            }
+            ActiveEngine::None => Err(UNLOADED_STREAM_ERROR.to_string()),
             ActiveEngine::LlamaCpp => self.llama_cpp.stream_chat(messages, params),
             ActiveEngine::Oxinfer => self.oxinfer.stream_chat(messages, params),
         }

@@ -10,7 +10,11 @@ use inference::{EngineRouter, InferenceEngine, WeightsTarget};
 use storage::Storage;
 use weights::WeightStore;
 
-use crate::{config::ApiConfig, handlers, state::AppState};
+use crate::{
+    config::{ApiConfig, StorageSource},
+    handlers,
+    state::AppState,
+};
 
 /// Boxed background startup task returned by [`ApiServer::build_with_restore`].
 pub type StartupTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -59,6 +63,10 @@ impl ApiServer {
             .route("/api/health", get(handlers::api::health::get::handle))
             .route("/api/chat", post(handlers::api::chat::post::handle))
             .route("/api/weights", get(handlers::api::weights::get::handle))
+            .route(
+                "/api/weights/status",
+                get(handlers::api::weights::status::get::handle),
+            )
             .route(
                 "/api/weights/{id}/download",
                 post(handlers::api::weights::_id::download::post::handle),
@@ -111,27 +119,21 @@ impl ApiServer {
 /// # Errors
 /// Returns an error string if opening or migrating SQLite fails.
 async fn resolve_storage(config: &ApiConfig) -> Result<Arc<Storage>, String> {
-    // Honor explicit Storage instances first, then explicit data_dir, then platform defaults.
-    if let Some(storage) = &config.storage {
-        return Ok(Arc::clone(storage));
-    }
-    if let Some(dir) = &config.data_dir {
-        return Storage::open_in_dir(dir)
+    match &config.storage_source {
+        StorageSource::Custom(storage) => Ok(Arc::clone(storage)),
+        StorageSource::DataDir(dir) => Storage::open_in_dir(dir)
             .await
             .map(Arc::new)
-            .map_err(|err| err.to_string());
-    }
-    if config.use_default_storage {
-        return Storage::open_default()
+            .map_err(|err| err.to_string()),
+        StorageSource::DefaultDir => Storage::open_default()
             .await
             .map(Arc::new)
-            .map_err(|err| err.to_string());
+            .map_err(|err| err.to_string()),
+        StorageSource::InMemory => Storage::in_memory()
+            .await
+            .map(Arc::new)
+            .map_err(|err| err.to_string()),
     }
-    // Fall back to an isolated in-memory database so tests never touch user data directories.
-    Storage::in_memory()
-        .await
-        .map(Arc::new)
-        .map_err(|err| err.to_string())
 }
 
 /// Auto-loads the saved `active_weight_id` into the inference engine when enabled and still cached

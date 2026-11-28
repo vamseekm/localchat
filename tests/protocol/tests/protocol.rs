@@ -1,21 +1,30 @@
+use std::str::FromStr;
+
 use garde::Validate;
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    DEFAULT_ENABLE_THINKING, EngineStatus, GenerationParams, HealthResponse, ParsedMessage, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
-    UpdateConversationRequest, WeightDownloadState, WeightRecord, WeightsFormat, WeightsResponse,
-    sse::decode_sse_data_line,
+    DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, EngineStatus, GenerationParams,
+    HealthResponse, ParsedMessage, Role, SendConversationMessageRequest, Settings, SettingsPatch,
+    StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG,
+    TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, WeightDownloadState, WeightHealthResponse,
+    WeightRecord, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
-fn health_response_round_trips_json() {
-    let ready = HealthResponse {
+fn health_and_weight_health_responses_round_trip_json() {
+    let server_health = HealthResponse::ok();
+    let encoded_health = serde_json::to_string(&server_health).unwrap();
+    let decoded_health: HealthResponse = serde_json::from_str(&encoded_health).unwrap();
+    assert_eq!(decoded_health, server_health);
+    assert_eq!(decoded_health.status, "ok");
+
+    let ready = WeightHealthResponse {
         status: EngineStatus::Ready,
         weights_name: "local-weights.gguf".to_string(),
         error: None,
     };
     let encoded = serde_json::to_string(&ready).unwrap();
-    let decoded: HealthResponse = serde_json::from_str(&encoded).unwrap();
+    let decoded: WeightHealthResponse = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded, ready);
 }
 
@@ -324,4 +333,21 @@ fn parsed_message_splits_hides_empty_and_handles_streaming_think_blocks() {
         ParsedMessage::strip_thinking("<think>\n\n</think>\n\nPlain"),
         "Plain"
     );
+}
+
+#[test]
+fn canonical_role_conversions_and_shared_constants_match_wire_contract() {
+    assert_eq!(Role::User.as_str(), "user");
+    assert_eq!(Role::Assistant.as_str(), "assistant");
+    assert_eq!(Role::from_str("user"), Ok(Role::User));
+    assert_eq!(Role::from_str("assistant"), Ok(Role::Assistant));
+    assert!(Role::from_str("system").is_err());
+
+    assert_eq!(DEFAULT_CONVERSATION_TITLE, "New chat");
+    assert_eq!(THINK_OPEN_TAG, "<think>");
+    assert_eq!(THINK_CLOSE_TAG, "</think>");
+    assert_eq!(TEMPERATURE_MIN, 0.0);
+    assert_eq!(TEMPERATURE_MAX, 2.0);
+    assert_eq!(TOP_P_MIN, 0.0);
+    assert_eq!(TOP_P_MAX, 1.0);
 }

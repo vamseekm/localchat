@@ -1,5 +1,5 @@
 use protocol::{
-    Conversation, EngineStatus, HealthResponse, Role, SendConversationMessageRequest, StreamEvent,
+    Conversation, EngineStatus, WeightHealthResponse, Role, SendConversationMessageRequest, StreamEvent,
 };
 
 /// One chat turn displayed in the active conversation thread.
@@ -11,17 +11,18 @@ pub struct DisplayMessage {
     pub thinking_expanded: bool,
 }
 
-/// Live connection and loaded-weights status reported by `GET /api/health`.
+/// Live connection and loaded-weights status reported by `GET /api/weights/status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
     Checking,
     NoWeights,
     Loading { weights_name: String },
     Ready { weights_name: String },
+    LoadFailed { weights_name: String, reason: String },
     Offline { reason: String },
 }
 
-/// Target-independent state for the active chat thread, streaming flag, and backend health.
+/// Target-independent state for the active chat thread, streaming flag, and weights readiness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatState {
     pub connection: ConnectionState,
@@ -43,10 +44,10 @@ impl Default for ChatState {
 }
 
 impl ChatState {
-    /// Updates [`ChatState::connection`] from a `GET /api/health` result using the typed
-    /// [`EngineStatus`] variant rather than string matching.
-    pub fn apply_health(&mut self, health: Result<HealthResponse, String>) {
-        match health {
+    /// Updates [`ChatState::connection`] from a `GET /api/weights/status` result using the typed
+    /// [`EngineStatus`] variant, keeping load failures distinct from an offline backend.
+    pub fn apply_weights_status(&mut self, status: Result<WeightHealthResponse, String>) {
+        match status {
             Ok(resp) => match resp.status {
                 EngineStatus::Ready => {
                     self.connection = ConnectionState::Ready {
@@ -62,10 +63,11 @@ impl ChatState {
                     self.connection = ConnectionState::NoWeights;
                 }
                 EngineStatus::Failed => {
-                    self.connection = ConnectionState::Offline {
+                    self.connection = ConnectionState::LoadFailed {
+                        weights_name: resp.weights_name,
                         reason: resp
                             .error
-                            .unwrap_or_else(|| "Inference engine not ready".to_string()),
+                            .unwrap_or_else(|| "Weights failed to load".to_string()),
                     };
                 }
             },
@@ -206,6 +208,7 @@ impl ChatState {
             ConnectionState::NoWeights => "No weights loaded".to_string(),
             ConnectionState::Loading { .. } => "Loading weights...".to_string(),
             ConnectionState::Ready { weights_name } => format!("{weights_name} · Ready"),
+            ConnectionState::LoadFailed { weights_name, .. } => format!("{weights_name} · Failed"),
             ConnectionState::Offline { .. } => "Backend offline".to_string(),
         }
     }
@@ -217,6 +220,7 @@ impl ChatState {
             ConnectionState::NoWeights => "Unloaded",
             ConnectionState::Loading { .. } => "Loading",
             ConnectionState::Ready { .. } => "Ready",
+            ConnectionState::LoadFailed { .. } => "Failed",
             ConnectionState::Offline { .. } => "Offline",
         }
     }

@@ -3,6 +3,21 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{chat::Role, validate};
 
+/// Default title assigned to new untitled conversations.
+pub const DEFAULT_CONVERSATION_TITLE: &str = "New chat";
+
+/// Minimum allowed sampling temperature (`0.0`, inclusive).
+pub const TEMPERATURE_MIN: f32 = 0.0;
+
+/// Maximum allowed sampling temperature (`2.0`, inclusive).
+pub const TEMPERATURE_MAX: f32 = 2.0;
+
+/// Exclusive lower bound for nucleus sampling (`top_p > 0.0`).
+pub const TOP_P_MIN: f32 = 0.0;
+
+/// Maximum allowed nucleus sampling cutoff (`top_p <= 1.0`).
+pub const TOP_P_MAX: f32 = 1.0;
+
 /// Default temperature applied to local inference when no custom value is saved.
 pub const DEFAULT_TEMPERATURE: f32 = 0.7;
 

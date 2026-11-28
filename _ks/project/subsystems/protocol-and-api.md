@@ -6,29 +6,30 @@ Mirror tests: `tests/protocol/tests/protocol.rs`, `tests/api/tests/api.rs`, `tes
 ## `crates/protocol`
 Pure target-agnostic wire DTO and parser crate compiled for both native and `wasm32-unknown-unknown`.
 - `src/lib.rs` (facade): exports types and `pub mod sse`.
-- `src/chat.rs`, `src/storage.rs`, `src/weights.rs`: `Role`, `ChatMessage`, `ChatRequest`, `EngineStatus`, `HealthResponse`, `StreamEvent`, `GenerationParams`, `Settings`, `SettingsPatch`, `ConversationSummary`, `StoredMessage`, `Conversation`, `CreateConversationRequest`, `UpdateConversationRequest`, `SendConversationMessageRequest`, `WeightsFormat`, `WeightDownloadState`, `WeightRecord`, `WeightsResponse`.
-- `src/thinking.rs`: `ParsedMessage` separates `<think>...</think>` reasoning from final answers and hides empty `<think></think>` blocks.
+- `src/chat.rs`, `src/storage.rs`, `src/weights.rs`: `Role` (with canonical `as_str` and `FromStr`), `ChatMessage`, `ChatRequest`, `HealthResponse`, `EngineStatus`, `WeightHealthResponse`, `StreamEvent`, `GenerationParams`, `DEFAULT_CONVERSATION_TITLE`, sampling default and range constants (`DEFAULT_TEMPERATURE`, `DEFAULT_TOP_P`, `DEFAULT_ENABLE_THINKING`, `TEMPERATURE_MIN`/`MAX`, `TOP_P_MIN`/`MAX`), `Settings`, `SettingsPatch`, `ConversationSummary`, `StoredMessage`, `Conversation`, `CreateConversationRequest`, `UpdateConversationRequest`, `SendConversationMessageRequest`, `WeightsFormat`, `WeightDownloadState`, `WeightRecord`, `WeightsResponse`.
+- `src/thinking.rs`: `THINK_OPEN_TAG`, `THINK_CLOSE_TAG`, and `ParsedMessage` separating `<think>...</think>` reasoning from final answers and hiding empty `<think></think>` blocks.
 - `src/validate.rs`: declarative `garde` IO validation helpers (non-blank trimmed text, finite numeric bounds) applied to inbound request DTOs per [`_ks/code/rust/rules/io-validation.md`](../../code/rust/rules/io-validation.md).
 - `src/sse.rs`: SSE line/chunk parser (`protocol::sse`).
 
 ## `crates/api`
 Pure HTTP/SSE adapter crate exporting `ApiConfig`, `ApiServer`, and `StartupTask` (no `reqwest`, `dirs`, `anyhow`, or `tokio` dependencies).
 - Core private modules:
-  - `src/config.rs`: `ApiConfig` (`with_default_storage`, `with_data_dir`, `with_storage`, `with_weights`, `with_engine`).
-  - `src/state.rs`: shared `AppState`.
+  - `src/config.rs`: `ApiConfig` backed by a mutually exclusive `StorageSource` enum (`InMemory`, `DefaultDir`, `DataDir`, `Custom`) so the last storage builder call always wins.
+  - `src/state.rs`: shared `AppState` distinguishing `active_weights_name` (`EngineStatus::Ready` only) from `protected_weights_name` (`Ready` or `Loading`, so `Failed` weights can be deleted).
   - `src/validated_json.rs`: shared `ValidatedJson<T>` Axum extractor enforcing `garde` validation at the HTTP boundary.
   - `src/http_error.rs`: maps storage, weights, validation, and inference errors to HTTP status codes.
   - `src/sse.rs`: SSE response stream builder.
   - `src/server.rs`: `ApiServer::build` and `ApiServer::build_with_restore` (background auto-load of cached `active_weight_id` when enabled).
 - Route handler tree (`crates/api/src/handlers/`, mirroring HTTP path and verb 1:1):
-  - `api/health/get.rs`: `GET /api/health`
+  - `api/health/get.rs`: `GET /api/health` (server liveness `{"status": "ok"}`)
   - `api/chat/post.rs`: `POST /api/chat` (stateless SSE streaming using persisted generation defaults)
   - `api/settings/{get,patch}.rs`: `GET /api/settings`, `PATCH /api/settings`
   - `api/conversations/{get,post}.rs`: `GET /api/conversations`, `POST /api/conversations`
   - `api/conversations/_id/{get,patch,delete}.rs`: `GET`, `PATCH`, `DELETE /api/conversations/{id}`
-  - `api/conversations/_id/messages/post.rs`: `POST /api/conversations/{id}/messages`
+  - `api/conversations/_id/messages/post.rs`: `POST /api/conversations/{id}/messages` (uses a `PersistState` enum for at-most-once reply persistence)
   - `api/weights/get.rs`: `GET /api/weights`
-  - `api/weights/_id/delete.rs`: `DELETE /api/weights/{id}` (clears stale saved `active_weight_id`)
+  - `api/weights/status/get.rs`: `GET /api/weights/status` (loaded-weights `WeightHealthResponse`)
+  - `api/weights/_id/delete.rs`: `DELETE /api/weights/{id}` (blocks only `Ready`/`Loading` or downloading weights, allowing `Failed` weights to be deleted, and clears stale saved `active_weight_id`)
   - `api/weights/_id/download/post.rs`: `POST /api/weights/{id}/download`
   - `api/weights/_id/cancel/post.rs`: `POST /api/weights/{id}/cancel`
   - `api/weights/_id/load/post.rs`: `POST /api/weights/{id}/load` (persists `active_weight_id`)

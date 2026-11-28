@@ -1,6 +1,6 @@
 use futures::channel::mpsc::UnboundedReceiver;
 use protocol::{
-    Conversation, ConversationSummary, CreateConversationRequest, HealthResponse,
+    Conversation, ConversationSummary, CreateConversationRequest, WeightHealthResponse,
     SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
     UpdateConversationRequest, WeightsResponse,
 };
@@ -10,12 +10,12 @@ use super::native as transport;
 #[cfg(target_family = "wasm")]
 use super::wasm as transport;
 
-/// Fetches `GET /api/health` from `base_url`.
+/// Fetches `GET /api/weights/status` from `base_url`.
 ///
 /// # Errors
 /// Returns an error string on network failure, non-2xx HTTP status, or invalid JSON.
-pub async fn fetch_health(base_url: &str) -> Result<HealthResponse, String> {
-    transport::request_json::<(), _>("GET", base_url, "/api/health", None).await
+pub async fn fetch_weights_status(base_url: &str) -> Result<WeightHealthResponse, String> {
+    transport::request_json::<(), _>("GET", base_url, "/api/weights/status", None).await
 }
 
 /// Fetches `GET /api/weights` from `base_url`.
@@ -131,7 +131,7 @@ pub async fn rename_conversation(
     .await
 }
 
-/// Sends `DELETE /api/conversations/{id}` to permanently delete a conversation.
+/// Sends `DELETE /api/conversations/{id}` to soft-delete a conversation.
 ///
 /// # Errors
 /// Returns an error string on network failure or non-2xx HTTP status.

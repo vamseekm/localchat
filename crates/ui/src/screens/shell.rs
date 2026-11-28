@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui::{
@@ -9,7 +10,8 @@ use crate::{
     client::{self, AbortGuard},
     input::{PromptInput, PromptInputEvent},
     state::{
-        ActivePage, ChatState, ConnectionState, ConversationsState, SettingsState, WeightsState,
+        ActivePage, ChatState, ConnectionState, ConversationsState, LoadStatus, SettingsState,
+        WeightsState,
     },
     theme,
 };
@@ -35,12 +37,25 @@ pub struct AppShell {
     pub(super) system_prompt_input: Entity<PromptInput>,
     initial_conversation_hydrated: bool,
     pub(super) active_stream: Option<ActiveStream>,
-    _health_task: Option<Task<()>>,
-    pub(super) _weights_task: Option<Task<()>>,
+    pub(super) stream_gen: u64,
+    weights_status_gen: u64,
+    _weights_status_task: Option<Task<()>>,
+    pub(super) weights_refresh_gen: u64,
+    pub(super) _weights_refresh_task: Option<Task<()>>,
     pub(super) _weights_poll_task: Option<Task<()>>,
-    pub(super) _conversations_task: Option<Task<()>>,
+    pub(super) weight_mutation_tasks: HashMap<String, Task<()>>,
+    pub(super) conversations_refresh_gen: u64,
+    pub(super) _conversations_refresh_task: Option<Task<()>>,
+    pub(super) _conversation_mutation_task: Option<Task<()>>,
+    pub(super) creating_conversation: bool,
+    pub(super) deleting_conversation_id: Option<String>,
+    pub(super) conversation_detail_gen: u64,
     pub(super) _conversation_detail_task: Option<Task<()>>,
-    pub(super) _settings_task: Option<Task<()>>,
+    pub(super) settings_refresh_gen: u64,
+    pub(super) _settings_refresh_task: Option<Task<()>>,
+    pub(super) _settings_save_task: Option<Task<()>>,
+    pub(super) settings_toggle_gen: u64,
+    pub(super) _settings_toggle_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -97,16 +112,29 @@ impl AppShell {
             system_prompt_input,
             initial_conversation_hydrated: false,
             active_stream: None,
-            _health_task: None,
-            _weights_task: None,
+            stream_gen: 0,
+            weights_status_gen: 0,
+            _weights_status_task: None,
+            weights_refresh_gen: 0,
+            _weights_refresh_task: None,
             _weights_poll_task: None,
-            _conversations_task: None,
+            weight_mutation_tasks: HashMap::new(),
+            conversations_refresh_gen: 0,
+            _conversations_refresh_task: None,
+            _conversation_mutation_task: None,
+            creating_conversation: false,
+            deleting_conversation_id: None,
+            conversation_detail_gen: 0,
             _conversation_detail_task: None,
-            _settings_task: None,
+            settings_refresh_gen: 0,
+            _settings_refresh_task: None,
+            _settings_save_task: None,
+            settings_toggle_gen: 0,
+            _settings_toggle_task: None,
             _subscriptions: vec![prompt_sub, rename_sub, system_prompt_sub],
         };
-        // Kick off initial backend fetches to hydrate engine health, weights, settings, and chats.
-        shell.refresh_health(cx);
+        // Kick off initial backend fetches to hydrate weights status, catalog, settings, and chats.
+        shell.refresh_weights_status(cx);
         shell.refresh_weights(cx);
         shell.refresh_settings(window, cx);
         shell.refresh_conversations(cx);
@@ -131,7 +159,7 @@ impl AppShell {
             ActivePage::Chat => {
                 let focus = self.input.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
-                self.refresh_health(cx);
+                self.refresh_weights_status(cx);
                 self.refresh_conversations(cx);
             }
             ActivePage::Weights => {
@@ -145,26 +173,36 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Fetches `GET /api/health` asynchronously and re-polls every 600 ms while the backend
+    /// Fetches `GET /api/weights/status` asynchronously and re-polls every 600 ms while the backend
     /// reports [`EngineStatus::Loading`]; transport errors transition state to
     /// [`ConnectionState::Offline`].
-    pub(super) fn refresh_health(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_weights_status(&mut self, cx: &mut Context<Self>) {
+        self.weights_status_gen = self.weights_status_gen.wrapping_add(1);
+        let request_gen = self.weights_status_gen;
         let base_url = self.api_base_url.clone();
-        self._health_task = Some(cx.spawn(async move |this, cx| {
-            // Query backend health and apply the updated connection state to the top bar.
-            let result = client::fetch_health(&base_url).await;
+        self._weights_status_task = Some(cx.spawn(async move |this, cx| {
+            // Query loaded-weights status and apply the updated connection state if still current.
+            let result = client::fetch_weights_status(&base_url).await;
             let keep_polling = matches!(&result, Ok(resp) if resp.status == EngineStatus::Loading);
-            let _ = this.update(cx, |view, cx| {
-                view.state.apply_health(result);
-                cx.notify();
-            });
+            let is_current = this
+                .update(cx, |view, cx| {
+                    if view.weights_status_gen != request_gen {
+                        return false;
+                    }
+                    view.state.apply_weights_status(result);
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
             // Re-poll while weights are still loading so the badge flips to Ready automatically.
-            if keep_polling {
+            if is_current && keep_polling {
                 cx.background_executor()
                     .timer(Duration::from_millis(600))
                     .await;
                 let _ = this.update(cx, |view, cx| {
-                    view.refresh_health(cx);
+                    if view.weights_status_gen == request_gen {
+                        view.refresh_weights_status(cx);
+                    }
                 });
             }
         }));
@@ -175,8 +213,8 @@ impl AppShell {
     pub(super) fn try_restore_initial_conversation(&mut self, cx: &mut Context<Self>) {
         // Wait until both settings and the conversation list have loaded once on startup.
         if self.initial_conversation_hydrated
-            || !self.conversations.loaded
-            || !self.settings.loaded
+            || self.conversations.load_status != LoadStatus::Loaded
+            || self.settings.load_status != LoadStatus::Loaded
         {
             return;
         }

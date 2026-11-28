@@ -14,11 +14,11 @@ Covers weight discovery, downloads, cancellation, deletion, loading, engine swit
 ## 3. Load and Engine Switch
 1. Clicking **Use in chat** calls `POST /api/weights/{id}/load`.
 2. `WeightStore` resolves local files into `ResolvedWeights`.
-3. `EngineRouter` (`crates/inference`) dispatches `WeightsFormat::Gguf` to `LlamaCppEngine` or `WeightsFormat::Mlx` to `OxinferEngine`, unloading the inactive backend first to free unified memory.
+3. `EngineRouter` (`crates/inference`) validates the target path first, then dispatches `WeightsFormat::Gguf` to `LlamaCppEngine` or `WeightsFormat::Mlx` to `OxinferEngine`, unloading the inactive backend to free unified memory.
 4. `crates/api` persists `active_weight_id` in `crates/storage` (`settings`).
 
 ## 4. Delete
-1. `DELETE /api/weights/{id}` removes snapshot pointers and unreferenced blobs from the HF cache via `WeightStore`.
+1. `DELETE /api/weights/{id}` blocks deletion only when the entry is `Ready`, `Loading`, or actively downloading (allowing `Failed` weights to be deleted), and removes snapshot pointers and unreferenced blobs from the HF cache via `WeightStore`.
 2. `crates/api` clears stale `active_weight_id` in `crates/storage` if the deleted weight was saved as active.
 
 ## 5. Startup Auto-Restore

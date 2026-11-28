@@ -205,17 +205,22 @@ pub(crate) fn pill_switch<V: 'static>(
         )
 }
 
+/// Display configuration for [`stepper_row`].
+pub(crate) struct StepperConfig {
+    pub(crate) id_prefix: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) hint: &'static str,
+    pub(crate) value_text: String,
+}
+
 /// Renders a labeled numeric stepper tile (`−`, formatted value, `+`) used by Settings controls.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn stepper_row<V: 'static>(
-    id_prefix: &'static str,
-    name: &'static str,
-    hint: &'static str,
-    value_text: String,
+    config: StepperConfig,
     on_dec: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_inc: impl Fn(&mut V, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> Div {
+    let id_prefix = config.id_prefix;
     let step_btn = |idx: usize, symbol: &'static str| {
         div()
             .id((id_prefix, idx))
@@ -259,13 +264,13 @@ pub(crate) fn stepper_row<V: 'static>(
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child(name),
+                        .child(config.name),
                 )
                 .child(
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child(hint),
+                        .child(config.hint),
                 ),
         )
         .child(
@@ -287,7 +292,7 @@ pub(crate) fn stepper_row<V: 'static>(
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child(value_text),
+                        .child(config.value_text),
                 )
                 .child(step_btn(1, "+").on_mouse_up(
                     MouseButton::Left,

@@ -1,24 +1,25 @@
 use protocol::{
     Conversation, ConversationSummary, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, EngineStatus,
-    HealthResponse, Role, Settings, StoredMessage, StreamEvent, WeightDownloadState, WeightRecord,
+    WeightHealthResponse, Role, Settings, StoredMessage, StreamEvent, WeightDownloadState, WeightRecord,
     WeightsFormat, WeightsResponse,
 };
 use ui::{
     client::{SseChunkParser, endpoint_url},
     input::prompt_key_bindings,
     state::{
-        ChatState, ConnectionState, ConversationsState, SettingsState, WeightsState,
+        ChatState, ConnectionState, ConversationsState, LoadStatus, SettingsSaveState,
+        SettingsState, ToggleSettingField, WeightAction, WeightSummary, WeightsState,
         download_progress_percent, format_bytes, format_speed, thinking_tail_preview,
     },
 };
 
 #[test]
-fn health_updates_connection_state_and_status_label() {
+fn weights_status_updates_connection_state_and_status_label() {
     let mut state = ChatState::default();
     assert_eq!(state.status_label(), "Checking backend...");
     assert_eq!(state.compact_status_label(), "Checking");
 
-    state.apply_health(Ok(HealthResponse {
+    state.apply_weights_status(Ok(WeightHealthResponse {
         status: EngineStatus::Ready,
         weights_name: "local-weights.gguf".to_string(),
         error: None,
@@ -32,7 +33,7 @@ fn health_updates_connection_state_and_status_label() {
     assert_eq!(state.status_label(), "local-weights.gguf · Ready");
     assert_eq!(state.compact_status_label(), "Ready");
 
-    state.apply_health(Ok(HealthResponse {
+    state.apply_weights_status(Ok(WeightHealthResponse {
         status: EngineStatus::Unloaded,
         weights_name: "No weights loaded".to_string(),
         error: Some("Download weights on the Weights page to run locally.".to_string()),
@@ -41,14 +42,29 @@ fn health_updates_connection_state_and_status_label() {
     assert_eq!(state.status_label(), "No weights loaded");
     assert_eq!(state.compact_status_label(), "Unloaded");
 
-    state.apply_health(Ok(HealthResponse {
+    state.apply_weights_status(Ok(WeightHealthResponse {
         status: EngineStatus::Loading,
         weights_name: "local-weights.gguf".to_string(),
         error: Some("Loading weights...".to_string()),
     }));
     assert_eq!(state.status_label(), "Loading weights...");
 
-    state.apply_health(Err("connection refused".to_string()));
+    state.apply_weights_status(Ok(WeightHealthResponse {
+        status: EngineStatus::Failed,
+        weights_name: "broken.gguf".to_string(),
+        error: Some("invalid gguf".to_string()),
+    }));
+    assert_eq!(
+        state.connection,
+        ConnectionState::LoadFailed {
+            weights_name: "broken.gguf".to_string(),
+            reason: "invalid gguf".to_string(),
+        }
+    );
+    assert_eq!(state.status_label(), "broken.gguf · Failed");
+    assert_eq!(state.compact_status_label(), "Failed");
+
+    state.apply_weights_status(Err("connection refused".to_string()));
     assert_eq!(
         state.connection,
         ConnectionState::Offline {
@@ -142,6 +158,11 @@ fn conversations_state_groups_by_day_upserts_and_removes() {
     let now_ms = 20_000 * DAY_MS + 12 * 3_600_000;
 
     let mut convs = ConversationsState::default();
+    assert_eq!(convs.load_status, LoadStatus::Loading);
+    convs.apply_list(Err("backend offline".to_string()));
+    assert_eq!(convs.load_status, LoadStatus::Failed);
+    assert_eq!(convs.error.as_deref(), Some("backend offline"));
+
     convs.apply_list(Ok(vec![
         ConversationSummary {
             id: "today-1".to_string(),
@@ -169,11 +190,12 @@ fn conversations_state_groups_by_day_upserts_and_removes() {
         },
     ]));
 
+    assert_eq!(convs.load_status, LoadStatus::Loaded);
     let groups = convs.grouped_items(now_ms);
     assert_eq!(groups.len(), 3);
-    assert_eq!(groups[0].0, "Today");
-    assert_eq!(groups[1].0, "Yesterday");
-    assert_eq!(groups[2].0, "Earlier");
+    assert_eq!(groups[0].label, "Today");
+    assert_eq!(groups[1].label, "Yesterday");
+    assert_eq!(groups[2].label, "Earlier");
 
     convs.active_id = Some("today-1".to_string());
     assert_eq!(convs.active_title(), "Today chat");
@@ -186,35 +208,60 @@ fn conversations_state_groups_by_day_upserts_and_removes() {
 #[test]
 fn settings_state_steps_clamps_resets_and_builds_patch() {
     let mut settings = SettingsState::default();
+    assert_eq!(settings.load_status, LoadStatus::Loading);
+    assert_eq!(settings.save_state, SettingsSaveState::Clean);
     assert!(settings.enable_thinking);
-    settings.apply_response(
-        Ok(Settings {
-            active_weight_id: Some("qwen3.5-0.8b-gguf-q4_k_m".to_string()),
-            auto_load_last_weights: true,
-            active_conversation_id: None,
-            system_prompt: Some("Be direct.".to_string()),
-            temperature: 0.7,
-            top_p: 0.9,
-            enable_thinking: true,
-            storage_path: "/tmp/lchat.db".to_string(),
-            conversation_count: 3,
-            message_count: 12,
-        }),
-        false,
-    );
-    assert!(settings.loaded);
-    assert!(!settings.dirty);
+
+    // Initial fetch error moves out of Loading into Failed so UI does not stay stuck loading.
+    settings.apply_response(Err("offline".to_string()), false);
+    assert_eq!(settings.load_status, LoadStatus::Failed);
+    assert_eq!(settings.error.as_deref(), Some("offline"));
+
+    let initial_saved = Settings {
+        active_weight_id: Some("qwen3.5-0.8b-gguf-q4_k_m".to_string()),
+        auto_load_last_weights: true,
+        active_conversation_id: None,
+        system_prompt: Some("Be direct.".to_string()),
+        temperature: 0.7,
+        top_p: 0.9,
+        enable_thinking: true,
+        storage_path: "/tmp/lchat.db".to_string(),
+        conversation_count: 3,
+        message_count: 12,
+    };
+    settings.apply_response(Ok(initial_saved.clone()), false);
+    assert_eq!(settings.load_status, LoadStatus::Loaded);
+    assert_eq!(settings.save_state, SettingsSaveState::Clean);
     assert!(settings.enable_thinking);
 
     settings.step_temperature(5.0);
     assert!((settings.temperature - 2.0).abs() < 1e-6);
     settings.step_top_p(-5.0);
     assert!((settings.top_p - 0.1).abs() < 1e-6);
+    assert_eq!(settings.save_state, SettingsSaveState::Dirty);
+
+    // Immediate toggle patch must preserve unsaved temperature and top_p edits while Dirty.
+    let mut toggled_saved = initial_saved.clone();
+    toggled_saved.enable_thinking = false;
+    settings.apply_toggle_response(Ok(toggled_saved), ToggleSettingField::EnableThinking);
+    assert!(!settings.enable_thinking);
+    assert!((settings.temperature - 2.0).abs() < 1e-6);
+    assert!((settings.top_p - 0.1).abs() < 1e-6);
+    assert_eq!(settings.save_state, SettingsSaveState::Dirty);
+
+    // Failed toggle restores last saved toggle value and surfaces error without dropping draft.
+    settings.toggle_auto_load();
+    settings.apply_toggle_response(
+        Err("save failed".to_string()),
+        ToggleSettingField::AutoLoadLastWeights,
+    );
+    assert!(settings.auto_load_last_weights);
+    assert_eq!(settings.error.as_deref(), Some("save failed"));
+    assert_eq!(settings.save_state, SettingsSaveState::Dirty);
+
     settings.toggle_auto_load();
     assert!(!settings.auto_load_last_weights);
-    settings.toggle_enable_thinking();
-    assert!(!settings.enable_thinking);
-    assert!(settings.dirty);
+    assert_eq!(settings.save_state, SettingsSaveState::Dirty);
 
     let patch = settings.build_patch("   ");
     assert_eq!(patch.auto_load_last_weights, Some(false));
@@ -278,7 +325,10 @@ fn thinking_tail_preview_keeps_last_few_lines_for_multiline_and_wrapped_paragrap
 #[test]
 fn weights_state_tracks_active_downloads_and_formats_progress() {
     let mut weights = WeightsState::default();
+    assert_eq!(weights.load_status, LoadStatus::Loading);
     assert!(!weights.has_active_downloads());
+    weights.apply_response(Err("initial offline".to_string()));
+    assert_eq!(weights.load_status, LoadStatus::Failed);
 
     weights.apply_response(Ok(WeightsResponse {
         weights_dir: "/weights".to_string(),
@@ -301,6 +351,21 @@ fn weights_state_tracks_active_downloads_and_formats_progress() {
         }],
     }));
 
+    assert_eq!(weights.load_status, LoadStatus::Loaded);
+    assert_eq!(
+        weights.describe_weight("qwen3.5-0.8b-gguf-q4_k_m"),
+        Some(WeightSummary {
+            name: "Qwen3.5 0.8B (GGUF)".to_string(),
+            cached: false,
+        })
+    );
+    assert!(weights.begin_action("qwen3.5-0.8b-gguf-q4_k_m", WeightAction::Loading));
+    assert!(!weights.begin_action("qwen3.5-0.8b-gguf-q4_k_m", WeightAction::Deleting));
+    assert!(!weights.begin_action("other-weight", WeightAction::Loading));
+    assert!(weights.is_loading_any());
+    weights.finish_action("qwen3.5-0.8b-gguf-q4_k_m");
+    assert!(!weights.is_loading_any());
+
     assert!(weights.has_active_downloads());
     assert_eq!(weights.weights_dir, "/weights");
     assert!(weights.error.is_none());
@@ -315,6 +380,7 @@ fn weights_state_tracks_active_downloads_and_formats_progress() {
     assert_eq!(download_progress_percent(100, Some(0), 0), 0);
 
     weights.apply_response(Err("backend offline".to_string()));
+    assert_eq!(weights.load_status, LoadStatus::Loaded);
     assert_eq!(weights.error.as_deref(), Some("backend offline"));
 }
 
@@ -344,7 +410,7 @@ fn parses_split_sse_chunks_across_boundaries() {
 
 #[test]
 fn builds_same_origin_and_absolute_endpoint_urls() {
-    assert_eq!(endpoint_url("", "/api/health"), "api/health");
+    assert_eq!(endpoint_url("", "/api/weights/status"), "api/weights/status");
     assert_eq!(
         endpoint_url("http://127.0.0.1:8080/", "/api/chat"),
         "http://127.0.0.1:8080/api/chat"

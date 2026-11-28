@@ -106,15 +106,7 @@ impl PromptInput {
     /// Clears the input text, selection, IME composition state, and cached layout, then notifies
     /// platform text input services.
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.content = "".into();
-        self.selected_range = 0..0;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.last_layout = None;
-        self.last_bounds = None;
-        self.is_selecting = false;
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
+        self.set_text("", window, cx);
     }
 
     /// Replaces the entire input text with `text`, placing the caret at the end and resetting
@@ -223,21 +215,25 @@ impl PromptInput {
         }
     }
 
+    /// Copies the selected substring to the system clipboard and returns `true` when non-empty.
+    fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        if self.selected_range.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            self.content[self.selected_range.clone()].to_string(),
+        ));
+        true
+    }
+
     /// Copies the currently selected substring to the system clipboard when non-empty.
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
-        }
+        let _ = self.copy_selection(cx);
     }
 
     /// Copies the currently selected substring to the clipboard and deletes it when non-empty.
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+        if self.copy_selection(cx) {
             self.replace_text_in_range(None, "", window, cx);
         }
     }

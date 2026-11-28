@@ -1,5 +1,5 @@
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -11,11 +11,14 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use protocol::{
-    ChatMessage, EngineStatus, GenerationParams, HealthResponse, StreamEvent, WeightsFormat,
+    ChatMessage, GenerationParams, WeightHealthResponse, StreamEvent, THINK_OPEN_TAG, WeightsFormat,
 };
 
 use crate::{
-    BoxFuture, InferenceEngine, WeightsTarget, prompt::format_prompt, utf8::Utf8StreamDecoder,
+    BoxFuture, InferenceEngine, WeightsTarget,
+    prompt::format_prompt,
+    state::{WeightsLifecycle, validate_target},
+    utf8::Utf8StreamDecoder,
 };
 
 /// Initializes and returns the process-wide `llama.cpp` backend singleton with verbose C logs muted.
@@ -41,16 +44,9 @@ struct LoadedWeights {
     weights: LlamaModel,
 }
 
-enum EngineState {
-    Unloaded,
-    Loading { weights_name: String },
-    Ready(Arc<LoadedWeights>),
-    Failed { weights_name: String, error: String },
-}
-
 /// Deep in-process `llama.cpp` GGUF inference engine with Metal GPU offload on macOS.
 pub struct LlamaCppEngine {
-    state: Arc<Mutex<EngineState>>,
+    lifecycle: WeightsLifecycle<LoadedWeights>,
     switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -65,7 +61,7 @@ impl LlamaCppEngine {
     /// Creates a new in-process [`LlamaCppEngine`] starting in the unloaded state.
     pub fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(EngineState::Unloaded)),
+            lifecycle: WeightsLifecycle::new(),
             switch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -75,8 +71,7 @@ impl LlamaCppEngine {
     /// # Panics
     /// Panics if the internal engine state mutex is poisoned.
     pub(crate) fn unload(&self) {
-        let mut state = self.state.lock().expect("inference state lock poisoned");
-        *state = EngineState::Unloaded;
+        self.lifecycle.unload();
     }
 }
 
@@ -86,33 +81,8 @@ impl InferenceEngine for LlamaCppEngine {
     ///
     /// # Panics
     /// Panics if the internal engine state mutex is poisoned.
-    fn status(&self) -> HealthResponse {
-        let state = self.state.lock().expect("inference state lock poisoned");
-        match &*state {
-            EngineState::Unloaded => HealthResponse {
-                status: EngineStatus::Unloaded,
-                weights_name: "No weights loaded".to_string(),
-                error: Some("Download weights on the Weights page to run locally.".to_string()),
-            },
-            EngineState::Loading { weights_name } => HealthResponse {
-                status: EngineStatus::Loading,
-                weights_name: weights_name.clone(),
-                error: Some("Loading weights...".to_string()),
-            },
-            EngineState::Ready(loaded) => HealthResponse {
-                status: EngineStatus::Ready,
-                weights_name: loaded.name.clone(),
-                error: None,
-            },
-            EngineState::Failed {
-                weights_name,
-                error,
-            } => HealthResponse {
-                status: EngineStatus::Failed,
-                weights_name: weights_name.clone(),
-                error: Some(error.clone()),
-            },
-        }
+    fn status(&self) -> WeightHealthResponse {
+        self.lifecycle.status(|loaded| &loaded.name)
     }
 
     /// Serializes weights switches, releases any previously loaded GGUF weights, and loads the
@@ -133,22 +103,12 @@ impl InferenceEngine for LlamaCppEngine {
                 target.format == WeightsFormat::Gguf,
                 "LlamaCppEngine only supports GGUF weights"
             );
+            let _guard = self.switch_lock.lock().await;
+            validate_target(&target)?;
             let WeightsTarget { name, path, .. } = target;
 
-            let _guard = self.switch_lock.lock().await;
-            anyhow::ensure!(
-                path.is_file(),
-                "GGUF weights file does not exist: {}",
-                path.display()
-            );
-
             // Release any previously loaded weights before loading the next file.
-            {
-                let mut state = self.state.lock().expect("inference state lock poisoned");
-                *state = EngineState::Loading {
-                    weights_name: name.clone(),
-                };
-            }
+            self.lifecycle.begin_loading(name.clone());
 
             // Load the GGUF checkpoint on a blocking thread with full GPU layer offload.
             let path_for_load = path.clone();
@@ -168,21 +128,8 @@ impl InferenceEngine for LlamaCppEngine {
             .await
             .context("weights load worker panicked")?;
 
-            // Commit the Ready or Failed engine state visible to /api/health and chat requests.
-            let mut state = self.state.lock().expect("inference state lock poisoned");
-            match loaded {
-                Ok(weights) => {
-                    *state = EngineState::Ready(Arc::new(weights));
-                    Ok(name)
-                }
-                Err(err) => {
-                    *state = EngineState::Failed {
-                        weights_name: name,
-                        error: err.to_string(),
-                    };
-                    Err(err)
-                }
-            }
+            // Commit the Ready or Failed engine state visible to /api/weights/status and chat requests.
+            self.lifecycle.finish_loading(name, loaded)
         })
     }
 
@@ -202,22 +149,7 @@ impl InferenceEngine for LlamaCppEngine {
         messages: Vec<ChatMessage>,
         params: GenerationParams,
     ) -> Result<UnboundedReceiver<StreamEvent>, String> {
-        // Clone the loaded GGUF handle under the state lock so generation runs without holding it.
-        let loaded = {
-            let state = self.state.lock().expect("inference state lock poisoned");
-            match &*state {
-                EngineState::Ready(weights) => Arc::clone(weights),
-                EngineState::Loading { .. } => {
-                    return Err("Weights are still loading. Try again in a moment.".to_string());
-                }
-                EngineState::Failed { error, .. } => return Err(error.clone()),
-                EngineState::Unloaded => {
-                    return Err(
-                        "No weights loaded. Download weights on the Weights page.".to_string(),
-                    );
-                }
-            }
-        };
+        let loaded = self.lifecycle.ready_handle()?;
 
         // Run autoregressive decoding on a blocking thread and stream events over the channel.
         let (tx, rx) = mpsc::unbounded();
@@ -299,7 +231,7 @@ fn run_generation(
     }
 
     // Configure greedy or temperature/top-p sampling from persisted generation settings.
-    // Small thinking models (such as Qwen3.5 0.8B) need presence penalty + top-k to avoid
+    // Small thinking weights (such as Qwen3.5 0.8B) need presence penalty + top-k to avoid
     // repetition loops inside `<think>` blocks.
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -349,7 +281,10 @@ fn run_generation(
             // so callers and persisted messages see balanced `<think>...</think>` blocks.
             if formatted.thinking_prefilled && !emitted_think_open {
                 emitted_think_open = true;
-                if tx.unbounded_send(StreamEvent::Token("<think>\n".to_string())).is_err() {
+                if tx
+                    .unbounded_send(StreamEvent::Token(format!("{THINK_OPEN_TAG}\n")))
+                    .is_err()
+                {
                     return Ok(());
                 }
             }

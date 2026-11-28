@@ -126,4 +126,15 @@ async fn engine_router_dispatches_gguf_and_mlx_targets() {
         .await;
     assert!(gguf_err.is_err());
     assert_eq!(router.status().weights_name, "Router GGUF");
+
+    // Invalid target path on another format must not unload or replace the current active engine.
+    let missing_mlx = router
+        .load_weights(WeightsTarget {
+            name: "Missing MLX".to_string(),
+            format: WeightsFormat::Mlx,
+            path: PathBuf::from("/nonexistent/mlx-dir"),
+        })
+        .await;
+    assert!(missing_mlx.is_err());
+    assert_eq!(router.status().weights_name, "Router GGUF");
 }

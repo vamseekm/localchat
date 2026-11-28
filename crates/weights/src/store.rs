@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 use hf_hub::HFClient;
 use protocol::{WeightDownloadState, WeightRecord, WeightsFormat, WeightsResponse};
@@ -8,19 +11,19 @@ use tokio::task::AbortHandle;
 
 use crate::{
     catalog::CatalogWeight,
-    download_job::DownloadJob,
+    download_job::{DownloadJob, DownloadJobState},
     downloader::run_download_task,
     error::WeightError,
     resolved::ResolvedWeights,
 };
 
-/// Domain manager owning the GGUF weights catalog and shared Hugging Face Hub cache downloads.
+/// Domain manager owning the GGUF and MLX weights catalog and shared Hugging Face Hub cache downloads.
 pub struct WeightStore {
     cache_dir: PathBuf,
     endpoint: Option<String>,
     catalog: Vec<CatalogWeight>,
     jobs: Mutex<HashMap<String, DownloadJob>>,
-    next_generation: Mutex<u64>,
+    next_generation: AtomicU64,
 }
 
 impl Default for WeightStore {
@@ -42,7 +45,7 @@ impl WeightStore {
             endpoint: None,
             catalog,
             jobs: Mutex::new(HashMap::new()),
-            next_generation: Mutex::new(1),
+            next_generation: AtomicU64::new(1),
         }
     }
 
@@ -68,7 +71,7 @@ impl WeightStore {
             .map(|entry| {
                 // Prefer active/failed job state over disk inspection while a job is tracked.
                 let download = if let Some(job) = jobs.get(&entry.id) {
-                    job.state.clone()
+                    job.state.to_wire()
                 } else if let Some(rev_dir) = self.cached_snapshot_dir(&entry.repo, &entry.files)
                     && let Some(size_bytes) = cached_files_total_size(&rev_dir, &entry.files)
                 {
@@ -148,7 +151,9 @@ impl WeightStore {
     pub fn cancel_download(&self, weight_id: &str) -> Result<(), WeightError> {
         let entry = self.find_catalog(weight_id)?;
         if let Some(job) = self.remove_job(weight_id)
-            && let Some(abort) = job.abort
+            && let DownloadJobState::Downloading {
+                abort: Some(abort), ..
+            } = job.state
         {
             abort.abort();
         }
@@ -298,7 +303,7 @@ impl WeightStore {
             .lock()
             .expect("download jobs lock poisoned")
             .get(weight_id)
-            .is_some_and(|job| matches!(job.state, WeightDownloadState::Downloading { .. }))
+            .is_some_and(|job| job.state.is_downloading())
     }
 
     /// Registers a new download job generation for `entry` and ensures `cache_dir` exists.
@@ -310,7 +315,7 @@ impl WeightStore {
     /// Returns [`WeightError::Internal`] if creating `cache_dir` fails.
     ///
     /// # Panics
-    /// Panics if the internal jobs or generation counter mutex is poisoned.
+    /// Panics if the internal jobs mutex is poisoned.
     fn begin_download_job(&self, entry: &CatalogWeight) -> Result<Option<u64>, WeightError> {
         // Skip spawning a download when all required files already exist in the local HF cache.
         if self
@@ -322,8 +327,9 @@ impl WeightStore {
 
         // Deduplicate concurrent download requests for the same catalog ID.
         let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
-        if let Some(existing) = jobs.get(&entry.id)
-            && matches!(existing.state, WeightDownloadState::Downloading { .. })
+        if jobs
+            .get(&entry.id)
+            .is_some_and(|existing| existing.state.is_downloading())
         {
             return Ok(None);
         }
@@ -336,27 +342,19 @@ impl WeightStore {
             ))
         })?;
 
-        // Allocate a unique generation so cancelled or superseded tasks cannot overwrite newer state.
-        let generation = {
-            let mut next_gen = self
-                .next_generation
-                .lock()
-                .expect("generation lock poisoned");
-            let current = *next_gen;
-            *next_gen += 1;
-            current
-        };
+        // Allocate a unique generation atomically so stale tasks cannot overwrite newer state.
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
 
         jobs.insert(
             entry.id.clone(),
             DownloadJob {
                 generation,
-                state: WeightDownloadState::Downloading {
+                state: DownloadJobState::Downloading {
                     downloaded_bytes: 0,
                     total_bytes: Some(entry.size_bytes),
                     bytes_per_sec: 0,
+                    abort: None,
                 },
-                abort: None,
             },
         );
         Ok(Some(generation))
@@ -367,14 +365,15 @@ impl WeightStore {
     ///
     /// # Panics
     /// Panics if the internal download jobs mutex is poisoned.
-    fn attach_abort_handle(&self, weight_id: &str, generation: u64, abort: AbortHandle) {
+    fn attach_abort_handle(&self, weight_id: &str, generation: u64, abort_handle: AbortHandle) {
         let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
         if let Some(job) = jobs.get_mut(weight_id)
             && job.generation == generation
+            && let DownloadJobState::Downloading { abort, .. } = &mut job.state
         {
-            job.abort = Some(abort);
+            *abort = Some(abort_handle);
         } else {
-            abort.abort();
+            abort_handle.abort();
         }
     }
 
@@ -387,24 +386,28 @@ impl WeightStore {
         &self,
         weight_id: &str,
         generation: u64,
-        downloaded_bytes: u64,
-        total_bytes: Option<u64>,
-        bytes_per_sec: u64,
+        downloaded: u64,
+        total: Option<u64>,
+        speed: u64,
     ) {
         let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
         if let Some(job) = jobs.get_mut(weight_id)
             && job.generation == generation
-        {
-            job.state = WeightDownloadState::Downloading {
+            && let DownloadJobState::Downloading {
                 downloaded_bytes,
                 total_bytes,
                 bytes_per_sec,
-            };
+                ..
+            } = &mut job.state
+        {
+            *downloaded_bytes = downloaded;
+            *total_bytes = total;
+            *bytes_per_sec = speed;
         }
     }
 
     /// Finalizes a download task for `(weight_id, generation)`: removes the job on success, records
-    /// a [`WeightDownloadState::Failed`] state and cleans incomplete blobs on failure, or cleans
+    /// a [`DownloadJobState::Failed`] state and cleans incomplete blobs on failure, or cleans
     /// incomplete blobs if the job was superseded.
     ///
     /// # Panics
@@ -434,8 +437,7 @@ impl WeightStore {
             Err(message) => {
                 cleanup_repo_incomplete_files(&self.cache_dir, repo);
                 if let Some(job) = jobs.get_mut(weight_id) {
-                    job.state = WeightDownloadState::Failed { message };
-                    job.abort = None;
+                    job.state = DownloadJobState::Failed { message };
                 }
             }
         }
@@ -461,8 +463,9 @@ impl WeightStore {
     /// Panics if the internal download jobs mutex is poisoned.
     fn remove_job_if_not_downloading(&self, weight_id: &str) -> Result<(), WeightError> {
         let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
-        if let Some(job) = jobs.get(weight_id)
-            && matches!(job.state, WeightDownloadState::Downloading { .. })
+        if jobs
+            .get(weight_id)
+            .is_some_and(|job| job.state.is_downloading())
         {
             return Err(WeightError::Conflict(
                 "Cancel the active download before deleting these weights.".to_string(),
@@ -515,17 +518,18 @@ fn delete_cached_file(cache_dir: &Path, repo: &str, filename: &str) -> Result<()
 
     for rev_entry in revisions.flatten() {
         let pointer = rev_entry.path().join(filename);
-        if pointer.exists() || pointer.symlink_metadata().is_ok() {
-            if let Ok(resolved) = std::fs::canonicalize(&pointer)
-                && blobs_dir
-                    .as_ref()
-                    .is_some_and(|dir| resolved.starts_with(dir))
-            {
-                candidate_blobs.push(resolved);
-            }
-            std::fs::remove_file(&pointer)
-                .map_err(|err| WeightError::Internal(format!("Failed to delete cached weights: {err}")))?;
+        if pointer.symlink_metadata().is_err() {
+            continue;
         }
+        if let Ok(resolved) = std::fs::canonicalize(&pointer)
+            && blobs_dir
+                .as_ref()
+                .is_some_and(|dir| resolved.starts_with(dir))
+        {
+            candidate_blobs.push(resolved);
+        }
+        std::fs::remove_file(&pointer)
+            .map_err(|err| WeightError::Internal(format!("Failed to delete cached weights: {err}")))?;
     }
 
     // Delete underlying blobs only when no remaining snapshot revision still points to them.
