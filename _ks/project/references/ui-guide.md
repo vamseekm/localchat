@@ -1,7 +1,7 @@
 # UI Guide
 
 ## Theme: Neutral Dark Charcoal
-Owned by `crates/ui/src/theme.rs` and user preference `_ks/docs/preferences/theme.md`:
+Owned by `crates/ui/src/theme.rs` and user preference [`../preferences/theme.md`](../preferences/theme.md):
 - Canvas background: `#111111` (`BG_CANVAS`)
 - Surface (top bar, sidebar rail, user card, weights/settings cards, composer): `#181818` (`BG_SURFACE`)
 - Elevated surface (status pill, active sidebar item, hover states, error banner): `#222222` (`BG_ELEVATED`)
@@ -33,7 +33,7 @@ Used by `crates/ui/src/views/chat.rs` and `crates/ui/src/state.rs`:
   - Non-empty thinking blocks (both live streaming and saved) show only the last 3 visual lines by default (`thinking_tail_preview`, prefixed with `… ` when earlier lines are omitted) beside a `2 px` left rail (`#2e2e2e`, or `#404040` while live streaming, `12 px` left padding, `12.5 px` `#949494` text).
   - When earlier lines are omitted, clicking the header (`+ Thinking · N words · Show full`) or the truncated preview expands to the full thinking text (`− Thinking · N words · Show less`); clicking again returns to the compact 3-line tail view.
   - A compact `Think` pill (`30 px` height, `#6ee7b7` dot when active) sits left of `Send` / `Stop` in the composer and persists immediately via `PATCH /api/settings`.
-- **Keyboard & interaction**:
+- **Keyboard and interaction**:
   - `PromptInput` receives focus on startup, on click, after creating or selecting a conversation, and when switching back to `Chat`.
   - `Enter` submits non-blank prompts (auto-creating a saved conversation when none exists), saves inline conversation renames, or saves Settings when focused in the system prompt field; `Escape` cancels inline rename.
   - `Stop` aborts the active SSE stream immediately (`AbortGuard`) while preserving partial tokens both in UI and in SQLite.

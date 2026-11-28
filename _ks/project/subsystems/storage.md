@@ -1,0 +1,25 @@
+# Storage Subsystem (`crates/storage`)
+
+Source paths: `crates/storage/src/`, `crates/storage/migrations/`.
+Mirror tests: `tests/storage/tests/storage.rs`.
+
+## Ownership and Exports
+- Pure async SQLite persistence crate using `diesel`, `diesel-async`, `diesel_migrations`, and bundled `libsqlite3-sys` (zero HTTP server or UI coupling).
+- `src/lib.rs` (facade) exports only `Storage` and `StorageError`.
+- Internal modules: `error.rs`, `schema.rs`, `models.rs`, `db.rs`, `settings.rs`, `conversations.rs`, `store.rs`.
+
+## Database Setup and Defaults
+- Database file path: `lchat.db` under `LCHAT_DATA_DIR` / `--data-dir`, or the platform local app data directory (`dirs::data_local_dir()/lchat/lchat.db`).
+- Isolated test constructor: `Storage::in_memory()`.
+- SQLite connection pragmas: `WAL` journal mode, `foreign_keys = ON`, `busy_timeout = 5000`.
+- Compiled-in Diesel migrations (`embed_migrations!("migrations")`) run automatically on startup:
+  - `2026-11-28-000001_initial_schema`
+  - `2026-11-28-000002_soft_deletes`
+  - `2026-11-28-000003_enable_thinking`
+
+## Persisted Data and Domain Rules
+- **Singleton `settings` row**: stores `active_weight_id`, `auto_load_last_weights`, `active_conversation_id`, `system_prompt`, `temperature`, `top_p`, and `enable_thinking` (defaults to `true`).
+- **Validation**: validates inbound `protocol` DTOs via `garde`'s `.validate()` before persisting changes (see [`_ks/code/rust/rules/io-validation.md`](../../code/rust/rules/io-validation.md)).
+- **`conversations` and ordered `messages`**:
+  - Auto-titles default `"New chat"` conversations from the first user message.
+  - Enforces soft deletes per [`_ks/code/general/rules/soft-delete.md`](../../code/general/rules/soft-delete.md): sets `deleted_at` (Unix epoch ms) atomically on `conversations` and child `messages`, clears `settings.active_conversation_id` when the active conversation is deleted, and filters `deleted_at.is_null()` on all active queries so deleted records return `NotFound` / `InvalidInput`.
