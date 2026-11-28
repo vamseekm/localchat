@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>lchat</title>
+  <link rel="icon" href="data:," />
+  <link data-trunk rel="rust" data-cargo-path="Cargo.toml" data-wasm-opt="0" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #111111;
+      color: #949494;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #boot-status {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      font-size: 13px;
+      color: #949494;
+      background: #111111;
+      z-index: 10;
+      text-align: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      outline: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="boot-status">Loading lchat...</div>
+  <script>
+    (function () {
+      var el = document.getElementById("boot-status");
+      function hide() {
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+      }
+      function showError(msg) {
+        if (!el) return;
+        el.style.color = "#ececec";
+        el.textContent = "Failed to load lchat: " + msg;
+      }
+      window.addEventListener("error", function (e) {
+        showError(e.message || "script error");
+      });
+      window.addEventListener("unhandledrejection", function (e) {
+        showError((e.reason && e.reason.message) || String(e.reason || "load rejected"));
+      });
+      var obs = new MutationObserver(function () {
+        if (document.querySelector("canvas")) {
+          obs.disconnect();
+          hide();
+        }
+      });
+      obs.observe(document.body, { childList: true });
+    })();
+  </script>
+</body>
+</html>
