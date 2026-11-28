@@ -60,11 +60,13 @@ impl WeightStore {
     /// # Panics
     /// Panics if the internal download jobs mutex is poisoned.
     pub fn snapshot(&self, active_weights_name: &str) -> WeightsResponse {
+        // Combine in-flight download job state with offline local HF cache checks for every entry.
         let jobs = self.jobs.lock().expect("download jobs lock poisoned");
         let weights = self
             .catalog
             .iter()
             .map(|entry| {
+                // Prefer active/failed job state over disk inspection while a job is tracked.
                 let download = if let Some(job) = jobs.get(&entry.id) {
                     job.state.clone()
                 } else if let Some(rev_dir) = self.cached_snapshot_dir(&entry.repo, &entry.files)
@@ -110,11 +112,13 @@ impl WeightStore {
     /// # Panics
     /// Panics if called outside a Tokio runtime or if internal job locks are poisoned.
     pub fn start_download(self: &Arc<Self>, weight_id: &str) -> Result<(), WeightError> {
+        // Validate the catalog entry and register a new job generation (no-op if already cached or active).
         let entry = self.find_catalog(weight_id)?;
         let Some(generation) = self.begin_download_job(&entry)? else {
             return Ok(());
         };
 
+        // Construct the Hub client; roll back the registered job if client creation fails.
         let client = match self.build_hf_client() {
             Ok(client) => client,
             Err(err) => {
@@ -123,6 +127,7 @@ impl WeightStore {
             }
         };
 
+        // Spawn the background download task and attach its abort handle for cancellation.
         let store = Arc::clone(self);
         let entry_for_task = entry.clone();
         let join = tokio::spawn(async move {
@@ -162,6 +167,7 @@ impl WeightStore {
     /// # Panics
     /// Panics if the internal download jobs mutex is poisoned.
     pub fn resolve_loadable(&self, weight_id: &str) -> Result<ResolvedWeights, WeightError> {
+        // Guard against unknown entries, in-flight downloads, and uncached checkpoints.
         let entry = self.find_catalog(weight_id)?;
         if self.is_downloading(weight_id) {
             return Err(WeightError::Conflict(
@@ -175,6 +181,8 @@ impl WeightStore {
                     "Download these weights before loading them in chat.".to_string(),
                 )
             })?;
+
+        // Map GGUF entries to their single checkpoint file and MLX entries to the snapshot directory.
         let path = match entry.format {
             WeightsFormat::Gguf => {
                 let filename = entry.files.first().ok_or_else(|| {
@@ -205,6 +213,7 @@ impl WeightStore {
     /// # Panics
     /// Panics if the internal download jobs mutex is poisoned.
     pub fn delete(&self, weight_id: &str, active_weights_name: &str) -> Result<(), WeightError> {
+        // Block deletion when the weights are currently loaded in chat or actively downloading.
         let entry = self.find_catalog(weight_id)?;
         if active_weights_name == entry.name {
             return Err(WeightError::Conflict(
@@ -213,6 +222,7 @@ impl WeightStore {
         }
         self.remove_job_if_not_downloading(weight_id)?;
 
+        // Remove cached snapshot pointers, unreferenced blobs, and any leftover .incomplete files.
         for filename in &entry.files {
             delete_cached_file(&self.cache_dir, &entry.repo, filename)?;
         }
@@ -254,6 +264,7 @@ impl WeightStore {
         if files.is_empty() {
             return None;
         }
+        // Check the commit pointed to by refs/main first to match standard HF Hub resolution.
         let repo_dir = repo_cache_dir(&self.cache_dir, repo);
         let ref_main = repo_dir.join("refs").join("main");
         if let Ok(commit) = std::fs::read_to_string(&ref_main) {
@@ -266,6 +277,7 @@ impl WeightStore {
             }
         }
 
+        // Fall back to scanning any locally cached snapshot revision that contains all required files.
         let snapshots_dir = repo_dir.join("snapshots");
         let entries = std::fs::read_dir(&snapshots_dir).ok()?;
         for entry in entries.flatten() {
@@ -300,6 +312,7 @@ impl WeightStore {
     /// # Panics
     /// Panics if the internal jobs or generation counter mutex is poisoned.
     fn begin_download_job(&self, entry: &CatalogWeight) -> Result<Option<u64>, WeightError> {
+        // Skip spawning a download when all required files already exist in the local HF cache.
         if self
             .cached_snapshot_dir(&entry.repo, &entry.files)
             .is_some()
@@ -307,6 +320,7 @@ impl WeightStore {
             return Ok(None);
         }
 
+        // Deduplicate concurrent download requests for the same catalog ID.
         let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
         if let Some(existing) = jobs.get(&entry.id)
             && matches!(existing.state, WeightDownloadState::Downloading { .. })
@@ -314,6 +328,7 @@ impl WeightStore {
             return Ok(None);
         }
 
+        // Ensure the HF cache root exists before registering the in-flight job.
         std::fs::create_dir_all(&self.cache_dir).map_err(|err| {
             WeightError::Internal(format!(
                 "Failed to create Hugging Face cache directory `{}`: {err}",
@@ -321,6 +336,7 @@ impl WeightStore {
             ))
         })?;
 
+        // Allocate a unique generation so cancelled or superseded tasks cannot overwrite newer state.
         let generation = {
             let mut next_gen = self
                 .next_generation
@@ -400,6 +416,7 @@ impl WeightStore {
         generation: u64,
         result: Result<(), String>,
     ) {
+        // Ignore stale completions from cancelled or superseded download generations.
         let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
         let is_current = jobs
             .get(weight_id)
@@ -409,6 +426,7 @@ impl WeightStore {
             return;
         }
 
+        // Remove the tracked job on success, or record the failure and clean partial blobs.
         match result {
             Ok(()) => {
                 jobs.remove(weight_id);
@@ -491,6 +509,7 @@ fn delete_cached_file(cache_dir: &Path, repo: &str, filename: &str) -> Result<()
         return Ok(());
     };
 
+    // Remove snapshot pointers across all cached revisions and collect any referenced blob paths.
     let blobs_dir = std::fs::canonicalize(repo_dir.join("blobs")).ok();
     let mut candidate_blobs = Vec::new();
 
@@ -509,6 +528,7 @@ fn delete_cached_file(cache_dir: &Path, repo: &str, filename: &str) -> Result<()
         }
     }
 
+    // Delete underlying blobs only when no remaining snapshot revision still points to them.
     for blob in candidate_blobs {
         if !blob_is_referenced(&snapshots_dir, &blob) && blob.is_file() {
             std::fs::remove_file(&blob).map_err(|err| {
@@ -522,6 +542,7 @@ fn delete_cached_file(cache_dir: &Path, repo: &str, filename: &str) -> Result<()
 
 /// Returns `true` if any file remaining under `snapshots_dir` canonicalizes to `target_blob`.
 fn blob_is_referenced(snapshots_dir: &Path, target_blob: &Path) -> bool {
+    // Walk remaining snapshot revisions iteratively to check whether any symlink still targets blob.
     let mut stack = vec![snapshots_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {

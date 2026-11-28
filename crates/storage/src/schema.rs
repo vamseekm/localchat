@@ -1,0 +1,42 @@
+//! Diesel table schemas and table relationships for the local SQLite database.
+
+diesel::table! {
+    conversations (id) {
+        id -> Text,
+        title -> Text,
+        weight_id -> Nullable<Text>,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+        deleted_at -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    messages (id) {
+        id -> BigInt,
+        conversation_id -> Text,
+        role -> Text,
+        content -> Text,
+        weights_name -> Nullable<Text>,
+        created_at -> BigInt,
+        deleted_at -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    settings (id) {
+        id -> Integer,
+        active_weight_id -> Nullable<Text>,
+        auto_load_last_weights -> Bool,
+        active_conversation_id -> Nullable<Text>,
+        system_prompt -> Nullable<Text>,
+        temperature -> Float,
+        top_p -> Float,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::joinable!(messages -> conversations (conversation_id));
+diesel::joinable!(settings -> conversations (active_conversation_id));
+
+diesel::allow_tables_to_appear_in_same_query!(conversations, messages, settings);

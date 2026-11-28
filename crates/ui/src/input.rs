@@ -27,11 +27,13 @@ actions!(
         Cut,
         Copy,
         Submit,
+        Cancel,
     ]
 );
 
 pub enum PromptInputEvent {
     Submit,
+    Cancel,
 }
 
 /// Returns the keyboard shortcut table bound under the `"PromptInput"` key context (navigation,
@@ -55,6 +57,7 @@ pub fn prompt_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("home", Home, Some("PromptInput")),
         KeyBinding::new("end", End, Some("PromptInput")),
         KeyBinding::new("enter", Submit, Some("PromptInput")),
+        KeyBinding::new("escape", Cancel, Some("PromptInput")),
     ]
 }
 
@@ -112,9 +115,34 @@ impl PromptInput {
         cx.notify();
     }
 
+    /// Replaces the entire input text with `text`, placing the caret at the end and resetting
+    /// selection/IME layout caches.
+    pub fn set_text(
+        &mut self,
+        text: impl Into<SharedString>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.content = text.into();
+        let end = self.content.len();
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_layout = None;
+        self.last_bounds = None;
+        self.is_selecting = false;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
     /// Emits [`PromptInputEvent::Submit`] when the user presses `Enter`.
     fn submit(&mut self, _: &Submit, _window: &mut Window, cx: &mut Context<Self>) {
         cx.emit(PromptInputEvent::Submit);
+    }
+
+    /// Emits [`PromptInputEvent::Cancel`] when the user presses `Escape`.
+    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(PromptInputEvent::Cancel);
     }
 
     /// Moves the caret one grapheme left, or collapses an active selection to its start.
@@ -435,12 +463,14 @@ impl EntityInputHandler for PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Resolve the replacement byte span: explicit IME range, active marked span, or selection.
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        // Splice new_text into content, move caret to its end, and notify platform IME services.
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -461,6 +491,7 @@ impl EntityInputHandler for PromptInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Resolve target byte range and splice the IME composition text into content.
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -471,6 +502,8 @@ impl EntityInputHandler for PromptInput {
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
         self.marked_range = (!new_text.is_empty()).then_some(range.start..range.start + new_text.len());
+
+        // Map any IME-supplied UTF-16 sub-selection back to UTF-8 offsets within the inserted span.
         let insertion_start_utf16 = self.offset_to_utf16(range.start);
         let inserted_length_utf16 = new_text.encode_utf16().count();
         self.selected_range = new_selected_range_utf16
@@ -594,6 +627,7 @@ impl Element for PromptTextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        // Choose placeholder or entered text and split text runs around any active IME marked span.
         let input = self.input.read(cx);
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
@@ -641,6 +675,7 @@ impl Element for PromptTextElement {
             vec![run]
         };
 
+        // Shape the single-line text and compute either the caret or selection highlight quad.
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window
             .text_system()
@@ -700,12 +735,15 @@ impl Element for PromptTextElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // Register the platform text input handler for keyboard and IME delivery.
         let focus_handle = self.input.read(cx).focus_handle.clone();
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
+
+        // Paint selection highlight beneath text, then shaped text, then focused caret on top.
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection);
         }
@@ -726,6 +764,7 @@ impl Element for PromptTextElement {
             window.paint_quad(cursor);
         }
 
+        // Cache shaped line and painted bounds for subsequent mouse hit-testing and IME popups.
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
@@ -757,6 +796,7 @@ impl Render for PromptInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

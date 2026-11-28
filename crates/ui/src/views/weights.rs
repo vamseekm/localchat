@@ -12,6 +12,7 @@ impl ChatView {
     /// Renders the scrollable single-column Weights page displaying cache directory, catalog error
     /// banner if present, loading placeholder, and one card per Hugging Face catalog weights entry.
     pub(super) fn render_weights_body(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        // Page heading plus resolved Hugging Face cache directory line.
         let mut header = div()
             .flex()
             .flex_col()
@@ -65,6 +66,7 @@ impl ChatView {
             );
         }
 
+        // Render either the initial loading indicator or one card per catalog weights entry.
         if !self.weights.loaded {
             col = col.child(
                 div()
@@ -105,6 +107,7 @@ impl ChatView {
             .as_deref()
             .is_some_and(|id| id == weight.id);
 
+        // Build metadata chips and cache/repo subtitle for this weights entry.
         let chip = |text: String| {
             div()
                 .px(px(7.0))
@@ -175,6 +178,7 @@ impl ChatView {
                 .child(format!("{} · {}", weight.repo, files_summary)),
         };
 
+        // Choose primary and secondary action buttons from the entry's download and active state.
         let mut actions = div()
             .flex()
             .flex_row()
@@ -363,6 +367,7 @@ impl ChatView {
                     .child(actions),
             );
 
+        // Append the live download progress bar or failure banner beneath the card header when active.
         if let WeightDownloadState::Downloading {
             downloaded_bytes,
             total_bytes,

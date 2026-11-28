@@ -4,7 +4,7 @@ use std::pin::Pin;
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedReceiver;
-use protocol::{ChatMessage, HealthResponse, StreamEvent, WeightsFormat};
+use protocol::{ChatMessage, GenerationParams, HealthResponse, StreamEvent, WeightsFormat};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -31,7 +31,8 @@ pub trait InferenceEngine: Send + Sync {
     /// missing, backend initialization fails, or the checkpoint cannot be loaded.
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>>;
 
-    /// Starts streaming chat completion events for `messages` on the currently loaded weights.
+    /// Starts streaming chat completion events for `messages` using `params` on the currently
+    /// loaded weights.
     ///
     /// Dropping the returned receiver cancels in-flight generation promptly.
     ///
@@ -41,5 +42,6 @@ pub trait InferenceEngine: Send + Sync {
     fn stream_chat(
         &self,
         messages: Vec<ChatMessage>,
+        params: GenerationParams,
     ) -> Result<UnboundedReceiver<StreamEvent>, String>;
 }

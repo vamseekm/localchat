@@ -21,6 +21,7 @@ impl Utf8StreamDecoder {
                     break;
                 }
                 Err(err) => {
+                    // Drain any valid UTF-8 prefix immediately before inspecting the failing tail.
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
                         let valid = std::str::from_utf8(&self.pending[..valid_up_to])
@@ -28,6 +29,7 @@ impl Utf8StreamDecoder {
                         emitted.push_str(valid);
                         self.pending.drain(..valid_up_to);
                     }
+                    // Replace truly invalid bytes with U+FFFD, or wait for more bytes on split sequences.
                     match err.error_len() {
                         Some(invalid_len) => {
                             emitted.push('\u{FFFD}');

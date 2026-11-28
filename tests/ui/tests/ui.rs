@@ -1,13 +1,14 @@
 use protocol::{
-    EngineStatus, HealthResponse, Role, StreamEvent, WeightDownloadState, WeightRecord,
+    Conversation, ConversationSummary, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, EngineStatus,
+    HealthResponse, Role, Settings, StoredMessage, StreamEvent, WeightDownloadState, WeightRecord,
     WeightsFormat, WeightsResponse,
 };
 use ui::{
     client::{SseChunkParser, endpoint_url},
     input::prompt_key_bindings,
     state::{
-        ChatState, ConnectionState, WeightsState, download_progress_percent, format_bytes,
-        format_speed,
+        ChatState, ConnectionState, ConversationsState, SettingsState, WeightsState,
+        download_progress_percent, format_bytes, format_speed,
     },
 };
 
@@ -15,6 +16,7 @@ use ui::{
 fn health_updates_connection_state_and_status_label() {
     let mut state = ChatState::default();
     assert_eq!(state.status_label(), "Checking backend...");
+    assert_eq!(state.compact_status_label(), "Checking");
 
     state.apply_health(Ok(HealthResponse {
         status: EngineStatus::Ready,
@@ -28,6 +30,7 @@ fn health_updates_connection_state_and_status_label() {
         }
     );
     assert_eq!(state.status_label(), "local-weights.gguf · Ready");
+    assert_eq!(state.compact_status_label(), "Ready");
 
     state.apply_health(Ok(HealthResponse {
         status: EngineStatus::Unloaded,
@@ -36,6 +39,7 @@ fn health_updates_connection_state_and_status_label() {
     }));
     assert_eq!(state.connection, ConnectionState::NoWeights);
     assert_eq!(state.status_label(), "No weights loaded");
+    assert_eq!(state.compact_status_label(), "Unloaded");
 
     state.apply_health(Ok(HealthResponse {
         status: EngineStatus::Loading,
@@ -52,6 +56,7 @@ fn health_updates_connection_state_and_status_label() {
         }
     );
     assert_eq!(state.status_label(), "Backend offline");
+    assert_eq!(state.compact_status_label(), "Offline");
 }
 
 #[test]
@@ -62,10 +67,10 @@ fn begin_send_rejects_blank_and_concurrent_requests() {
 
     let req = state.begin_send("  Hello Rust  ").expect("request created");
     assert!(state.streaming);
-    assert_eq!(req.messages.len(), 1);
-    assert_eq!(req.messages[0].role, Role::User);
-    assert_eq!(req.messages[0].content, "Hello Rust");
+    assert_eq!(req.content, "Hello Rust");
     assert_eq!(state.messages.len(), 2);
+    assert_eq!(state.messages[0].role, Role::User);
+    assert_eq!(state.messages[0].content, "Hello Rust");
     assert_eq!(state.messages[1].role, Role::Assistant);
     assert_eq!(state.messages[1].content, "");
 
@@ -73,7 +78,7 @@ fn begin_send_rejects_blank_and_concurrent_requests() {
 }
 
 #[test]
-fn streaming_appends_tokens_and_finishes_or_errors() {
+fn streaming_appends_tokens_hydrates_and_handles_errors() {
     let mut state = ChatState::default();
     state.begin_send("Hi");
 
@@ -89,7 +94,30 @@ fn streaming_appends_tokens_and_finishes_or_errors() {
     state.begin_send("Next");
     state.apply_stream_event(StreamEvent::Error("runner crashed".to_string()));
     assert!(!state.streaming);
+    // Empty assistant placeholder is dropped cleanly on immediate error.
+    assert_eq!(state.messages.len(), 3);
     assert_eq!(state.error.as_deref(), Some("runner crashed"));
+
+    state.hydrate_conversation(&Conversation {
+        id: "c1".to_string(),
+        title: "Saved thread".to_string(),
+        weight_id: None,
+        created_at: 1,
+        updated_at: 2,
+        messages: vec![StoredMessage {
+            id: 1,
+            role: Role::Assistant,
+            content: "Restored reply".to_string(),
+            weights_name: Some("Qwen3.5 0.8B (GGUF)".to_string()),
+            created_at: 2,
+        }],
+    });
+    assert_eq!(state.messages.len(), 1);
+    assert_eq!(
+        state.messages[0].weights_name.as_deref(),
+        Some("Qwen3.5 0.8B (GGUF)")
+    );
+    assert!(state.error.is_none());
 }
 
 #[test]
@@ -106,6 +134,93 @@ fn stop_and_clear_reset_state_cleanly() {
     assert!(state.messages.is_empty());
     assert!(!state.streaming);
     assert!(state.error.is_none());
+}
+
+#[test]
+fn conversations_state_groups_by_day_upserts_and_removes() {
+    const DAY_MS: i64 = 86_400_000;
+    let now_ms = 20_000 * DAY_MS + 12 * 3_600_000;
+
+    let mut convs = ConversationsState::default();
+    convs.apply_list(Ok(vec![
+        ConversationSummary {
+            id: "today-1".to_string(),
+            title: "Today chat".to_string(),
+            weight_id: None,
+            message_count: 2,
+            created_at: now_ms - 1_000,
+            updated_at: now_ms - 1_000,
+        },
+        ConversationSummary {
+            id: "yest-1".to_string(),
+            title: "Yesterday chat".to_string(),
+            weight_id: None,
+            message_count: 4,
+            created_at: now_ms - DAY_MS,
+            updated_at: now_ms - DAY_MS,
+        },
+        ConversationSummary {
+            id: "old-1".to_string(),
+            title: "Older chat".to_string(),
+            weight_id: None,
+            message_count: 1,
+            created_at: now_ms - 5 * DAY_MS,
+            updated_at: now_ms - 5 * DAY_MS,
+        },
+    ]));
+
+    let groups = convs.grouped_items(now_ms);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].0, "Today");
+    assert_eq!(groups[1].0, "Yesterday");
+    assert_eq!(groups[2].0, "Earlier");
+
+    convs.active_id = Some("today-1".to_string());
+    assert_eq!(convs.active_title(), "Today chat");
+    convs.remove("today-1");
+    assert_eq!(convs.active_id, None);
+    assert_eq!(convs.active_title(), "New chat");
+    assert_eq!(convs.items.len(), 2);
+}
+
+#[test]
+fn settings_state_steps_clamps_resets_and_builds_patch() {
+    let mut settings = SettingsState::default();
+    settings.apply_response(
+        Ok(Settings {
+            active_weight_id: Some("qwen3.5-0.8b-gguf-q4_k_m".to_string()),
+            auto_load_last_weights: true,
+            active_conversation_id: None,
+            system_prompt: Some("Be direct.".to_string()),
+            temperature: 0.7,
+            top_p: 0.9,
+            storage_path: "/tmp/lchat.db".to_string(),
+            conversation_count: 3,
+            message_count: 12,
+        }),
+        false,
+    );
+    assert!(settings.loaded);
+    assert!(!settings.dirty);
+
+    settings.step_temperature(5.0);
+    assert!((settings.temperature - 2.0).abs() < 1e-6);
+    settings.step_top_p(-5.0);
+    assert!((settings.top_p - 0.1).abs() < 1e-6);
+    settings.toggle_auto_load();
+    assert!(!settings.auto_load_last_weights);
+    assert!(settings.dirty);
+
+    let patch = settings.build_patch("   ");
+    assert_eq!(patch.auto_load_last_weights, Some(false));
+    assert_eq!(patch.system_prompt, Some(None));
+    assert_eq!(patch.temperature, Some(2.0));
+    assert_eq!(patch.top_p, Some(0.1));
+
+    settings.reset_defaults();
+    assert!(settings.auto_load_last_weights);
+    assert!((settings.temperature - DEFAULT_TEMPERATURE).abs() < 1e-6);
+    assert!((settings.top_p - DEFAULT_TOP_P).abs() < 1e-6);
 }
 
 #[test]
@@ -186,5 +301,5 @@ fn builds_same_origin_and_absolute_endpoint_urls() {
 
 #[test]
 fn all_prompt_keybindings_parse_cleanly() {
-    assert_eq!(prompt_key_bindings().len(), 17);
+    assert_eq!(prompt_key_bindings().len(), 18);
 }

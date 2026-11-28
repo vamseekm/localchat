@@ -15,9 +15,12 @@ use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use inference::{BoxFuture, InferenceEngine, WeightsTarget};
 use protocol::{
-    ChatMessage, ChatRequest, EngineStatus, HealthResponse, Role, StreamEvent, WeightDownloadState,
-    WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
+    EngineStatus, GenerationParams, HealthResponse, Role, SendConversationMessageRequest, Settings,
+    SettingsPatch, StreamEvent, UpdateConversationRequest, WeightDownloadState, WeightsFormat,
+    WeightsResponse, sse::decode_sse_data_line,
 };
+use storage::Storage;
 use tokio::net::TcpListener;
 use weights::{CatalogWeight, WeightStore};
 
@@ -33,7 +36,7 @@ async fn spawn_router(router: Router) -> String {
 }
 
 async fn spawn_api(config: ApiConfig) -> String {
-    let router = ApiServer::build(config);
+    let router = ApiServer::build(config).await;
     spawn_router(router).await
 }
 
@@ -41,6 +44,7 @@ struct MockEngine {
     status: Mutex<HealthResponse>,
     stream_forever: bool,
     cancelled: Arc<AtomicBool>,
+    last_params: Arc<Mutex<Option<GenerationParams>>>,
 }
 
 impl MockEngine {
@@ -53,6 +57,7 @@ impl MockEngine {
             }),
             stream_forever: false,
             cancelled: Arc::new(AtomicBool::new(false)),
+            last_params: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -61,6 +66,19 @@ impl MockEngine {
             status: Mutex::new(status),
             stream_forever: false,
             cancelled: Arc::new(AtomicBool::new(false)),
+            last_params: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn with_status_and_capture(
+        status: HealthResponse,
+        last_params: Arc<Mutex<Option<GenerationParams>>>,
+    ) -> Self {
+        Self {
+            status: Mutex::new(status),
+            stream_forever: false,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            last_params,
         }
     }
 
@@ -73,6 +91,7 @@ impl MockEngine {
             }),
             stream_forever: true,
             cancelled,
+            last_params: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -97,7 +116,9 @@ impl InferenceEngine for MockEngine {
     fn stream_chat(
         &self,
         _messages: Vec<ChatMessage>,
+        params: GenerationParams,
     ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        *self.last_params.lock().unwrap() = Some(params);
         let status = self.status.lock().unwrap().clone();
         if status.status != EngineStatus::Ready {
             return Err(status
@@ -725,4 +746,294 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
         .await
         .unwrap();
     assert_eq!(delete_active.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_replies() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let captured_params = Arc::new(Mutex::new(None));
+    let engine = Arc::new(MockEngine::with_status_and_capture(
+        HealthResponse {
+            status: EngineStatus::Ready,
+            weights_name: "Qwen3.5 0.8B (GGUF)".to_string(),
+            error: None,
+        },
+        Arc::clone(&captured_params),
+    ));
+    let api_url = spawn_api(
+        ApiConfig::new()
+            .with_data_dir(data_dir.path().to_path_buf())
+            .with_engine(engine),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // Update settings and reject invalid ranges.
+    let invalid = client
+        .patch(format!("{api_url}/api/settings"))
+        .json(&SettingsPatch {
+            temperature: Some(3.0),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let updated: Settings = client
+        .patch(format!("{api_url}/api/settings"))
+        .json(&SettingsPatch {
+            system_prompt: Some(Some("Answer concisely.".to_string())),
+            temperature: Some(0.4),
+            top_p: Some(0.85),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated.system_prompt.as_deref(), Some("Answer concisely."));
+    assert!((updated.temperature - 0.4).abs() < 1e-6);
+    assert!((updated.top_p - 0.85).abs() < 1e-6);
+
+    // Create conversation, send a streamed turn, and verify persisted history + forwarded params.
+    let create_resp = client
+        .post(format!("{api_url}/api/conversations"))
+        .json(&CreateConversationRequest { title: None })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: Conversation = create_resp.json().await.unwrap();
+    assert_eq!(created.title, "New chat");
+
+    let sse_body = client
+        .post(format!("{api_url}/api/conversations/{}/messages", created.id))
+        .json(&SendConversationMessageRequest {
+            content: "Explain SQLite WAL mode".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let events: Vec<StreamEvent> = sse_body
+        .lines()
+        .filter_map(|line| decode_sse_data_line(line).unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::Token("In-process".to_string()),
+            StreamEvent::Token(" reply".to_string()),
+            StreamEvent::Done,
+        ]
+    );
+    let forwarded = captured_params.lock().unwrap().clone().unwrap();
+    assert_eq!(forwarded.system_prompt.as_deref(), Some("Answer concisely."));
+    assert!((forwarded.temperature - 0.4).abs() < 1e-6);
+
+    let loaded: Conversation = client
+        .get(format!("{api_url}/api/conversations/{}", created.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(loaded.title, "Explain SQLite WAL mode");
+    assert_eq!(loaded.messages.len(), 2);
+    assert_eq!(loaded.messages[0].role, Role::User);
+    assert_eq!(loaded.messages[0].content, "Explain SQLite WAL mode");
+    assert_eq!(loaded.messages[1].role, Role::Assistant);
+    assert_eq!(loaded.messages[1].content, "In-process reply");
+    assert_eq!(
+        loaded.messages[1].weights_name.as_deref(),
+        Some("Qwen3.5 0.8B (GGUF)")
+    );
+
+    // Rename, list, and delete conversation (blank title rejected by ValidatedJson).
+    let blank_rename = client
+        .patch(format!("{api_url}/api/conversations/{}", created.id))
+        .json(&UpdateConversationRequest {
+            title: "   ".to_string(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blank_rename.status(), StatusCode::BAD_REQUEST);
+
+    let blank_msg = client
+        .post(format!("{api_url}/api/conversations/{}/messages", created.id))
+        .json(&SendConversationMessageRequest {
+            content: " \t ".to_string(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blank_msg.status(), StatusCode::BAD_REQUEST);
+
+    let renamed: Conversation = client
+        .patch(format!("{api_url}/api/conversations/{}", created.id))
+        .json(&UpdateConversationRequest {
+            title: "WAL notes".to_string(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed.title, "WAL notes");
+
+    let list: Vec<ConversationSummary> = client
+        .get(format!("{api_url}/api/conversations"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].title, "WAL notes");
+    assert_eq!(list[0].message_count, 2);
+
+    // Verify early disconnect persists partial assistant tokens.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stream_engine = Arc::new(MockEngine::infinite_stream(Arc::clone(&cancelled)));
+    let stream_storage = Arc::new(Storage::in_memory().await.unwrap());
+    let stream_url = spawn_api(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&stream_storage))
+            .with_engine(stream_engine),
+    )
+    .await;
+    let partial_conv = stream_storage.create_conversation(None, None).await.unwrap();
+    let stream_resp = client
+        .post(format!(
+            "{stream_url}/api/conversations/{}/messages",
+            partial_conv.id
+        ))
+        .json(&SendConversationMessageRequest {
+            content: "Count forever".to_string(),
+        })
+        .send()
+        .await
+        .unwrap();
+    let mut bytes = stream_resp.bytes_stream();
+    let first = bytes.next().await.unwrap().unwrap();
+    assert!(!first.is_empty());
+    drop(bytes);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let conv = stream_storage
+                .get_conversation(&partial_conv.id)
+                .await
+                .unwrap();
+            if conv.messages.len() == 2 && conv.messages[1].content.contains("tok0") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stopped stream should persist partial assistant reply");
+
+    // Delete original conversation and verify 404 on subsequent read.
+    let del_resp = client
+        .delete(format!("{api_url}/api/conversations/{}", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+    let missing_resp = client
+        .get(format!("{api_url}/api/conversations/{}", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn startup_restore_auto_loads_saved_cached_weights_and_ignores_missing_cache() {
+    let weights_dir = tempfile::tempdir().unwrap();
+    let repo_dir = weights_dir.path().join("models--test--restore");
+    std::fs::create_dir_all(repo_dir.join("blobs")).unwrap();
+    std::fs::create_dir_all(repo_dir.join("snapshots").join(COMMIT_SHA)).unwrap();
+    std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+    std::fs::write(repo_dir.join("blobs").join("restore-etag"), b"gguf").unwrap();
+    std::fs::write(repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        "../../blobs/restore-etag",
+        repo_dir
+            .join("snapshots")
+            .join(COMMIT_SHA)
+            .join("restore.gguf"),
+    )
+    .unwrap();
+    #[cfg(windows)]
+    std::fs::copy(
+        repo_dir.join("blobs").join("restore-etag"),
+        repo_dir
+            .join("snapshots")
+            .join(COMMIT_SHA)
+            .join("restore.gguf"),
+    )
+    .unwrap();
+
+    let catalog = vec![CatalogWeight {
+        id: "restore-weights".to_string(),
+        name: "Restore Test (GGUF)".to_string(),
+        format: WeightsFormat::Gguf,
+        parameters: "0.8B".to_string(),
+        quantization: "Q4_K_M".to_string(),
+        license: "Apache 2.0".to_string(),
+        repo: "test/restore".to_string(),
+        files: vec!["restore.gguf".to_string()],
+        size_bytes: 4,
+    }];
+
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    storage
+        .set_active_weight_id(Some("restore-weights".to_string()))
+        .await
+        .unwrap();
+    let weights = Arc::new(WeightStore::new(weights_dir.path().to_path_buf(), catalog.clone()));
+    let engine = Arc::new(MockEngine::unloaded());
+
+    let (_router, restore_task) = ApiServer::build_with_restore(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_weights(weights)
+            .with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>),
+    )
+    .await
+    .unwrap();
+    restore_task.await;
+    assert_eq!(engine.status().status, EngineStatus::Ready);
+    assert_eq!(engine.status().weights_name, "Restore Test (GGUF)");
+
+    // Missing cached weights must leave the engine unloaded cleanly without failing.
+    let empty_weights_dir = tempfile::tempdir().unwrap();
+    let empty_weights = Arc::new(WeightStore::new(
+        empty_weights_dir.path().to_path_buf(),
+        catalog,
+    ));
+    let fresh_engine = Arc::new(MockEngine::unloaded());
+    let (_router2, restore_missing) = ApiServer::build_with_restore(
+        ApiConfig::new()
+            .with_storage(storage)
+            .with_weights(empty_weights)
+            .with_engine(Arc::clone(&fresh_engine) as Arc<dyn InferenceEngine>),
+    )
+    .await
+    .unwrap();
+    restore_missing.await;
+    assert_eq!(fresh_engine.status().status, EngineStatus::Unloaded);
 }

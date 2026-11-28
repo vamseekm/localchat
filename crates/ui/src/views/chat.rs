@@ -1,4 +1,4 @@
-use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 use protocol::Role;
 
 use crate::{
@@ -9,14 +9,15 @@ use crate::{
 use super::ChatView;
 
 impl ChatView {
-    /// Renders the Chat page consisting of the scrollable message thread (or empty/no-weights guide),
-    /// any inline error banner, and the bottom prompt composer with `Send` / `Stop` controls.
-    pub(super) fn render_chat_body(&self, cx: &mut Context<Self>) -> Div {
+    /// Renders the Chat page combining the collapsible left history rail (desktop) or drawer +
+    /// title strip (narrow) with the scrollable message thread and bottom prompt composer.
+    pub(super) fn render_chat_body(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
         let is_ready = matches!(self.state.connection, ConnectionState::Ready { .. });
         let weights_label = self.active_weights_label().map(str::to_string);
         let message_count = self.state.messages.len();
         let streaming = self.state.streaming;
 
+        // Build either the empty/no-weights guide or the chronological message thread.
         let mut messages_col = div()
             .w_full()
             .max_w(px(720.0))
@@ -44,7 +45,7 @@ impl ChatView {
                         .text_size(px(13.5))
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(if is_ready {
-                            "Type a prompt below and press Enter to stream a reply from your local backend."
+                            "Type a prompt below and press Enter. Conversations are saved automatically on this device."
                         } else {
                             "No local weights are loaded yet. Open Weights to download from Hugging Face."
                         }),
@@ -112,7 +113,7 @@ impl ChatView {
                         let meta = if streaming && is_last {
                             Some("Streaming reply...".to_string())
                         } else {
-                            weights_label.clone()
+                            msg.weights_name.clone().or_else(|| weights_label.clone())
                         };
                         let mut header = div()
                             .flex()
@@ -172,16 +173,18 @@ impl ChatView {
             );
         }
 
+        let inset_x = if narrow { px(14.0) } else { px(20.0) };
         let chat_scroll = div()
             .id("chat-scroll")
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .px(px(20.0))
-            .py(px(24.0))
+            .px(inset_x)
+            .py(if narrow { px(18.0) } else { px(24.0) })
             .child(messages_col);
 
+        // Build the bottom composer bar with Send or Stop depending on stream state.
         let action_button = if streaming {
             div()
                 .id("stop-button")
@@ -228,14 +231,20 @@ impl ChatView {
                 .child("Send")
         };
 
+        let composer_hint = if narrow {
+            "Enter to send"
+        } else {
+            "Enter to send · Saved automatically"
+        };
+
         let composer = div()
             .w_full()
             .border_t_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
             .bg(rgb(theme::BG_CANVAS))
-            .px(px(20.0))
-            .pt(px(14.0))
-            .pb(px(16.0))
+            .px(inset_x)
+            .pt(if narrow { px(12.0) } else { px(14.0) })
+            .pb(if narrow { px(14.0) } else { px(16.0) })
             .child(
                 div()
                     .w_full()
@@ -269,18 +278,64 @@ impl ChatView {
                             .justify_between()
                             .text_size(px(11.5))
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Enter to send · Same GPUI view on desktop and web")
+                            .child(composer_hint)
                             .child(self.backend_display_label()),
                     ),
             );
 
-        div()
+        // Assemble desktop sidebar or narrow title bar plus optional mobile overlay drawer.
+        let mut chat_pane = div()
             .flex()
             .flex_col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
-            .w_full()
-            .child(chat_scroll)
-            .child(composer)
+            .h_full();
+        if narrow {
+            chat_pane = chat_pane.child(self.render_narrow_conversation_bar(cx));
+        }
+        chat_pane = chat_pane.child(chat_scroll).child(composer);
+
+        let mut row = div()
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .w_full();
+
+        if !narrow && self.conversations.sidebar_open {
+            row = row.child(self.render_sidebar(false, cx));
+        }
+        row = row.child(chat_pane);
+
+        if narrow && self.narrow_drawer_open {
+            row = row.child(
+                div()
+                    .id("narrow-drawer-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x0000008c))
+                    .flex()
+                    .flex_row()
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.narrow_drawer_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .h_full()
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(self.render_sidebar(true, cx)),
+                    ),
+            );
+        }
+
+        row
     }
 }

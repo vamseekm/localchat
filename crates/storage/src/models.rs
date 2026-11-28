@@ -1,0 +1,67 @@
+//! Typed Diesel row models mapped to [`crate::schema`] tables.
+
+use diesel::prelude::*;
+
+use crate::schema::{conversations, messages, settings};
+
+/// Database row for the singleton `settings` table (`id = 1`).
+#[derive(Debug, Clone, Queryable, Selectable, Insertable, AsChangeset)]
+#[diesel(table_name = settings)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+#[diesel(treat_none_as_null = true)]
+pub(crate) struct SettingsRow {
+    pub(crate) id: i32,
+    pub(crate) active_weight_id: Option<String>,
+    pub(crate) auto_load_last_weights: bool,
+    pub(crate) active_conversation_id: Option<String>,
+    pub(crate) system_prompt: Option<String>,
+    pub(crate) temperature: f32,
+    pub(crate) top_p: f32,
+    pub(crate) updated_at: i64,
+}
+
+/// Database row for the `conversations` table.
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = conversations)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct ConversationRow {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) weight_id: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+/// Insertable payload for creating a new row in `conversations`.
+#[derive(Debug, Insertable)]
+#[diesel(table_name = conversations)]
+pub(crate) struct NewConversationRow<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) weight_id: Option<&'a str>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+/// Database row for the `messages` table.
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = messages)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct MessageRow {
+    pub(crate) id: i64,
+    pub(crate) role: String,
+    pub(crate) content: String,
+    pub(crate) weights_name: Option<String>,
+    pub(crate) created_at: i64,
+}
+
+/// Insertable payload for appending a new row to `messages`.
+#[derive(Debug, Insertable)]
+#[diesel(table_name = messages)]
+pub(crate) struct NewMessageRow<'a> {
+    pub(crate) conversation_id: &'a str,
+    pub(crate) role: &'a str,
+    pub(crate) content: &'a str,
+    pub(crate) weights_name: Option<&'a str>,
+    pub(crate) created_at: i64,
+}

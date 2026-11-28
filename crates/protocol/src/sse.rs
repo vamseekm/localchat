@@ -8,6 +8,7 @@ use crate::chat::StreamEvent;
 /// # Errors
 /// Returns an error string if a non-empty `data:` payload is not valid JSON for [`StreamEvent`].
 pub fn decode_sse_data_line(line: &str) -> Result<Option<StreamEvent>, String> {
+    // Skip blank heartbeat lines, SSE comments, and non-data fields.
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(':') {
         return Ok(None);
@@ -19,6 +20,7 @@ pub fn decode_sse_data_line(line: &str) -> Result<Option<StreamEvent>, String> {
     if payload.is_empty() {
         return Ok(None);
     }
+    // Decode the JSON payload into a typed StreamEvent.
     serde_json::from_str(payload)
         .map(Some)
         .map_err(|err| format!("invalid stream event JSON: {err}"))

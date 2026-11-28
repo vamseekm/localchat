@@ -37,16 +37,20 @@ impl LchatApp {
     /// # Panics
     /// Panics if GPUI fails to open the initial application window.
     pub fn run(api_base_url: String) {
+        // Select the single-threaded web platform on wasm32 or the native desktop GPUI runner.
         #[cfg(target_family = "wasm")]
         let app = gpui_platform::single_threaded_web();
         #[cfg(not(target_family = "wasm"))]
         let app = gpui_platform::application();
 
         app.run(move |cx: &mut App| {
+            // Register bundled fonts (wasm32) and input keybindings before creating the window.
             if !load_fonts(cx) {
                 return;
             }
             input::bind_keys(cx);
+
+            // Open the centered root ChatView window and bring the application to focus.
             let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
             let url = api_base_url.clone();
             cx.open_window(

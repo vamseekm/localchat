@@ -77,8 +77,11 @@ impl StoreProgress {
         reported_rate: Option<f64>,
         force: bool,
     ) {
+        // Compute cumulative byte totals across multi-file checkpoints.
         let downloaded = self.base_bytes.saturating_add(file_downloaded);
         let total = self.resolve_total(reported_file_total).max(downloaded);
+
+        // Throttle store writes to at most once every 100 ms unless a boundary event forces emission.
         let should_emit = if force {
             if let Ok(mut last) = self.last_emit.lock() {
                 *last = Instant::now();
@@ -93,6 +96,7 @@ impl StoreProgress {
             false
         };
 
+        // Push the throttled progress snapshot into WeightStore.
         if should_emit {
             let speed = self.compute_speed(downloaded, reported_rate);
             self.store.update_progress(

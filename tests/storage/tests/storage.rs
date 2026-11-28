@@ -1,0 +1,243 @@
+use protocol::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, Role, SettingsPatch};
+use storage::{Storage, StorageError};
+
+#[tokio::test]
+async fn settings_defaults_patch_validation_and_reload_preserve_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("nested").join("lchat.db");
+
+    {
+        let store = Storage::open(&db_path).await.unwrap();
+        let initial = store.get_settings().await.unwrap();
+        assert_eq!(initial.active_weight_id, None);
+        assert!(initial.auto_load_last_weights);
+        assert_eq!(initial.active_conversation_id, None);
+        assert_eq!(initial.system_prompt, None);
+        assert!((initial.temperature - DEFAULT_TEMPERATURE).abs() < 1e-6);
+        assert!((initial.top_p - DEFAULT_TOP_P).abs() < 1e-6);
+        assert_eq!(initial.conversation_count, 0);
+        assert_eq!(initial.message_count, 0);
+        assert_eq!(initial.storage_path, db_path.display().to_string());
+
+        let updated = store
+            .patch_settings(SettingsPatch {
+                active_weight_id: Some(Some("qwen3.5-0.8b-gguf-q4_k_m".to_string())),
+                auto_load_last_weights: Some(false),
+                system_prompt: Some(Some("Be concise.".to_string())),
+                temperature: Some(0.35),
+                top_p: Some(0.85),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            updated.active_weight_id.as_deref(),
+            Some("qwen3.5-0.8b-gguf-q4_k_m")
+        );
+        assert!(!updated.auto_load_last_weights);
+        assert_eq!(updated.system_prompt.as_deref(), Some("Be concise."));
+        assert!((updated.temperature - 0.35).abs() < 1e-6);
+        assert!((updated.top_p - 0.85).abs() < 1e-6);
+
+        // Partial patch preserves omitted fields and clears explicit null fields.
+        let cleared = store
+            .patch_settings(SettingsPatch {
+                system_prompt: Some(None),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared.system_prompt, None);
+        assert_eq!(
+            cleared.active_weight_id.as_deref(),
+            Some("qwen3.5-0.8b-gguf-q4_k_m")
+        );
+        assert!(!cleared.auto_load_last_weights);
+
+        // Invalid ranges are rejected without mutating saved state.
+        assert!(matches!(
+            store
+                .patch_settings(SettingsPatch {
+                    temperature: Some(2.5),
+                    ..Default::default()
+                })
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .patch_settings(SettingsPatch {
+                    top_p: Some(0.0),
+                    ..Default::default()
+                })
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+
+    // Reopening from disk preserves settings cleanly.
+    let reopened = Storage::open(&db_path).await.unwrap();
+    let persisted = reopened.get_settings().await.unwrap();
+    assert_eq!(
+        persisted.active_weight_id.as_deref(),
+        Some("qwen3.5-0.8b-gguf-q4_k_m")
+    );
+    assert!(!persisted.auto_load_last_weights);
+    assert_eq!(persisted.system_prompt, None);
+    assert!((persisted.temperature - 0.35).abs() < 1e-6);
+    assert!((persisted.top_p - 0.85).abs() < 1e-6);
+
+    reopened
+        .clear_active_weight_if_matches("other-weight")
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .get_settings()
+            .await
+            .unwrap()
+            .active_weight_id
+            .as_deref(),
+        Some("qwen3.5-0.8b-gguf-q4_k_m")
+    );
+    reopened
+        .clear_active_weight_if_matches("qwen3.5-0.8b-gguf-q4_k_m")
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.get_settings().await.unwrap().active_weight_id,
+        None
+    );
+}
+
+#[tokio::test]
+async fn conversations_crud_auto_title_ordering_and_soft_delete() {
+    let store = Storage::in_memory().await.unwrap();
+
+    let first = store.create_conversation(None, None).await.unwrap();
+    assert_eq!(first.title, "New chat");
+    assert!(first.messages.is_empty());
+
+    let second = store
+        .create_conversation(Some("Custom Title"), Some("qwen3.5-0.8b-mlx-4bit"))
+        .await
+        .unwrap();
+    assert_eq!(second.title, "Custom Title");
+
+    // Set active conversation to `first`.
+    let settings = store
+        .patch_settings(SettingsPatch {
+            active_conversation_id: Some(Some(first.id.clone())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        settings.active_conversation_id.as_deref(),
+        Some(first.id.as_str())
+    );
+
+    // Appending first user message auto-titles a default "New chat" conversation.
+    let user_msg = store
+        .append_message(
+            &first.id,
+            Role::User,
+            "   How does SQLite WAL mode improve local chat reads?   ",
+            None,
+            Some("qwen3.5-0.8b-gguf-q4_k_m"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_msg.role, Role::User);
+    assert_eq!(
+        user_msg.content,
+        "How does SQLite WAL mode improve local chat reads?"
+    );
+
+    let assistant_msg = store
+        .append_message(
+            &first.id,
+            Role::Assistant,
+            "WAL lets readers read while a writer appends.",
+            Some("Qwen3.5 0.8B (GGUF)"),
+            Some("qwen3.5-0.8b-gguf-q4_k_m"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(assistant_msg.role, Role::Assistant);
+    assert_eq!(
+        assistant_msg.weights_name.as_deref(),
+        Some("Qwen3.5 0.8B (GGUF)")
+    );
+    assert!(assistant_msg.id > user_msg.id);
+
+    let loaded = store.get_conversation(&first.id).await.unwrap();
+    assert_eq!(
+        loaded.title,
+        "How does SQLite WAL mode improve local chat reads?"
+    );
+    assert_eq!(loaded.messages.len(), 2);
+    assert_eq!(loaded.messages[0].role, Role::User);
+    assert_eq!(loaded.messages[1].role, Role::Assistant);
+
+    // Most recently updated conversation appears first in list.
+    let list = store.list_conversations().await.unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].id, first.id);
+    assert_eq!(list[0].message_count, 2);
+    assert_eq!(list[1].id, second.id);
+    assert_eq!(list[1].message_count, 0);
+
+    // Rename validation and persistence.
+    assert!(matches!(
+        store.rename_conversation(&first.id, "   ").await,
+        Err(StorageError::InvalidInput(_))
+    ));
+    let renamed = store
+        .rename_conversation(&first.id, "SQLite WAL checklist")
+        .await
+        .unwrap();
+    assert_eq!(renamed.title, "SQLite WAL checklist");
+
+    // Counts reflect both conversations and messages.
+    let counts = store.get_settings().await.unwrap();
+    assert_eq!(counts.conversation_count, 2);
+    assert_eq!(counts.message_count, 2);
+
+    // Soft-deleting active conversation hides it + its messages and clears active_conversation_id.
+    store.delete_conversation(&first.id).await.unwrap();
+    assert!(matches!(
+        store.get_conversation(&first.id).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.rename_conversation(&first.id, "Should fail").await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(matches!(
+        store
+            .append_message(&first.id, Role::User, "After delete", None, None)
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.delete_conversation(&first.id).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(matches!(
+        store
+            .patch_settings(SettingsPatch {
+                active_conversation_id: Some(Some(first.id.clone())),
+                ..Default::default()
+            })
+            .await,
+        Err(StorageError::InvalidInput(_))
+    ));
+    let after_delete = store.get_settings().await.unwrap();
+    assert_eq!(after_delete.active_conversation_id, None);
+    assert_eq!(after_delete.conversation_count, 1);
+    assert_eq!(after_delete.message_count, 0);
+    let remaining = store.list_conversations().await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, second.id);
+}

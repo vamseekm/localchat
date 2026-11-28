@@ -15,12 +15,14 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", dist_dir.display());
 
+    // Collect built web assets only when trunk has produced an index.html bundle.
     let mut files = Vec::new();
     if dist_dir.join("index.html").is_file() {
         collect_files(&dist_dir, &dist_dir, &mut files);
         files.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
+    // Generate a static include_bytes! lookup table with per-file Cargo rerun directives.
     let mut generated = String::from("pub(crate) const EMBEDDED_WEB_ASSETS: &[(&str, &[u8])] = &[\n");
     for (rel_path, abs_path) in files {
         println!("cargo:rerun-if-changed={}", abs_path.display());
@@ -37,6 +39,7 @@ fn main() {
     }
     generated.push_str("];\n");
 
+    // Emit the generated module into OUT_DIR for inclusion by web_assets.rs.
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("embedded_web.rs"), generated)
         .expect("failed to write embedded_web.rs");
@@ -48,6 +51,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    // Recurse into subdirectories and normalize relative paths to forward slashes for HTTP lookup.
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {

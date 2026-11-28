@@ -19,7 +19,7 @@ async fn serves_embedded_web_assets_with_gzip_mime_types_and_spa_fallback() {
         ("app.wasm", b"\0asm\x01\0\0\0"),
     ];
 
-    let api_router = ApiServer::build(ApiConfig::new());
+    let api_router = ApiServer::build(ApiConfig::new()).await;
     let router = WebAssets::attach_embedded(api_router, TEST_ASSETS);
     let backend_url = spawn(router).await;
 

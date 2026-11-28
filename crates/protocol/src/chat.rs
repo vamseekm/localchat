@@ -1,4 +1,7 @@
+use garde::Validate;
 use serde::{Deserialize, Serialize};
+
+use crate::validate;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -7,14 +10,17 @@ pub enum Role {
     Assistant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
 pub struct ChatMessage {
+    #[garde(skip)]
     pub role: Role,
+    #[garde(custom(validate::non_blank))]
     pub content: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
 pub struct ChatRequest {
+    #[garde(length(min = 1), dive)]
     pub messages: Vec<ChatMessage>,
 }
 

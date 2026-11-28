@@ -1,0 +1,160 @@
+use garde::Validate;
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::{chat::Role, validate};
+
+/// Default temperature applied to local inference when no custom value is saved.
+pub const DEFAULT_TEMPERATURE: f32 = 0.7;
+
+/// Default nucleus sampling cutoff (`top_p`) applied when no custom value is saved.
+pub const DEFAULT_TOP_P: f32 = 0.9;
+
+/// Generation parameters forwarded from persisted settings into local inference engines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GenerationParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub system_prompt: Option<String>,
+}
+
+impl Default for GenerationParams {
+    /// Returns default local generation parameters (`temperature = 0.7`, `top_p = 0.9`, no system
+    /// prompt).
+    fn default() -> Self {
+        Self {
+            temperature: DEFAULT_TEMPERATURE,
+            top_p: DEFAULT_TOP_P,
+            system_prompt: None,
+        }
+    }
+}
+
+/// Persisted backend settings and storage summary returned by `GET /api/settings` and
+/// `PATCH /api/settings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    pub active_weight_id: Option<String>,
+    pub auto_load_last_weights: bool,
+    pub active_conversation_id: Option<String>,
+    pub system_prompt: Option<String>,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub storage_path: String,
+    pub conversation_count: u64,
+    pub message_count: u64,
+}
+
+impl Settings {
+    /// Extracts the [`GenerationParams`] currently active in these settings.
+    pub fn generation_params(&self) -> GenerationParams {
+        GenerationParams {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            system_prompt: self.system_prompt.clone(),
+        }
+    }
+}
+
+/// Partial settings update payload accepted by `PATCH /api/settings`.
+///
+/// Nullable fields distinguish an omitted key (`None`, preserve current value) from an explicit
+/// `null` (`Some(None)`, clear the saved value) and a string value (`Some(Some(...))`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, Validate)]
+pub struct SettingsPatch {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[garde(skip)]
+    pub active_weight_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub auto_load_last_weights: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[garde(skip)]
+    pub active_conversation_id: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[garde(skip)]
+    pub system_prompt: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_temperature))]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_top_p))]
+    pub top_p: Option<f32>,
+}
+
+/// Deserializes a JSON key that is present as either `null` (`Some(None)`) or a string
+/// (`Some(Some(value))`), allowing `#[serde(default)]` to map an absent key to `None`.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// Summary row for one persisted conversation returned by `GET /api/conversations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationSummary {
+    pub id: String,
+    pub title: String,
+    pub weight_id: Option<String>,
+    pub message_count: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One persisted message inside a [`Conversation`], preserving the active weights display name for
+/// historical assistant replies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub id: i64,
+    pub role: Role,
+    pub content: String,
+    pub weights_name: Option<String>,
+    pub created_at: i64,
+}
+
+/// Full persisted conversation with ordered messages returned by `GET /api/conversations/{id}` and
+/// `POST /api/conversations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub weight_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub messages: Vec<StoredMessage>,
+}
+
+/// Request body accepted by `POST /api/conversations`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct CreateConversationRequest {
+    #[serde(default)]
+    #[garde(skip)]
+    pub title: Option<String>,
+}
+
+/// Request body accepted by `PATCH /api/conversations/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct UpdateConversationRequest {
+    #[garde(custom(validate::non_blank))]
+    pub title: String,
+}
+
+/// Request body accepted by `POST /api/conversations/{id}/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct SendConversationMessageRequest {
+    #[garde(custom(validate::non_blank))]
+    pub content: String,
+}

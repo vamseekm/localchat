@@ -2,12 +2,14 @@ use std::sync::Arc;
 
 use inference::InferenceEngine;
 use protocol::WeightsResponse;
+use storage::Storage;
 use weights::WeightStore;
 
 /// Shared runtime state injected into all `/api/*` HTTP route handlers.
 pub(crate) struct AppState {
     pub(crate) engine: Arc<dyn InferenceEngine>,
     pub(crate) weights: Arc<WeightStore>,
+    pub(crate) storage: Arc<Storage>,
 }
 
 impl AppState {

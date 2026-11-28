@@ -2,7 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedReceiver;
-use protocol::{ChatMessage, EngineStatus, HealthResponse, StreamEvent, WeightsFormat};
+use protocol::{
+    ChatMessage, EngineStatus, GenerationParams, HealthResponse, StreamEvent, WeightsFormat,
+};
 
 use crate::{
     interface::{BoxFuture, InferenceEngine, WeightsTarget},
@@ -74,6 +76,7 @@ impl InferenceEngine for EngineRouter {
     /// Panics if the internal active-engine mutex is poisoned.
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
+            // Serialize backend switches and unload the inactive engine first to free unified memory.
             let _guard = self.switch_lock.lock().await;
             match target.format {
                 WeightsFormat::Gguf => {
@@ -102,13 +105,14 @@ impl InferenceEngine for EngineRouter {
     fn stream_chat(
         &self,
         messages: Vec<ChatMessage>,
+        params: GenerationParams,
     ) -> Result<UnboundedReceiver<StreamEvent>, String> {
         match *self.active.lock().expect("active engine lock poisoned") {
             ActiveEngine::None => {
                 Err("No weights loaded. Download weights on the Weights page.".to_string())
             }
-            ActiveEngine::LlamaCpp => self.llama_cpp.stream_chat(messages),
-            ActiveEngine::Oxinfer => self.oxinfer.stream_chat(messages),
+            ActiveEngine::LlamaCpp => self.llama_cpp.stream_chat(messages, params),
+            ActiveEngine::Oxinfer => self.oxinfer.stream_chat(messages, params),
         }
     }
 }

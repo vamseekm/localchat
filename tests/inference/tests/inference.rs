@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use inference::{EngineRouter, InferenceEngine, LlamaCppEngine, OxinferEngine, WeightsTarget};
-use protocol::{ChatMessage, EngineStatus, Role, WeightsFormat};
+use protocol::{ChatMessage, EngineStatus, GenerationParams, Role, WeightsFormat};
 
 #[tokio::test]
 async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
@@ -10,10 +10,13 @@ async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
     assert_eq!(status.status, EngineStatus::Unloaded);
     assert_eq!(status.weights_name, "No weights loaded");
 
-    let chat_err = engine.stream_chat(vec![ChatMessage {
-        role: Role::User,
-        content: "Hello".to_string(),
-    }]);
+    let chat_err = engine.stream_chat(
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Hello".to_string(),
+        }],
+        GenerationParams::default(),
+    );
     assert!(chat_err.is_err());
 
     let wrong_format = engine

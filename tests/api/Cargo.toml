@@ -15,6 +15,7 @@ api = { path = "../../crates/api" }
 axum = "0.8"
 futures.workspace = true
 inference = { path = "../../crates/inference" }
+storage = { path = "../../crates/storage" }
 weights = { path = "../../crates/weights" }
 protocol = { path = "../../crates/protocol" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }

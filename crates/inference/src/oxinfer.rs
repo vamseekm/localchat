@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use oxinfer::engine::{Engine, EngineOptions, Flow, Message, SamplingParams};
-use protocol::{ChatMessage, EngineStatus, HealthResponse, Role, StreamEvent, WeightsFormat};
+use protocol::{
+    ChatMessage, EngineStatus, GenerationParams, HealthResponse, Role, StreamEvent, WeightsFormat,
+};
 
 use crate::interface::{BoxFuture, InferenceEngine, WeightsTarget};
 
@@ -127,6 +129,7 @@ impl InferenceEngine for OxinferEngine {
                 };
             }
 
+            // Load the MLX safetensors checkpoint and set baseline sampling on a blocking thread.
             let dir_for_load = dir.clone();
             let name_for_load = name.clone();
             let loaded = tokio::task::spawn_blocking(move || {
@@ -150,6 +153,7 @@ impl InferenceEngine for OxinferEngine {
             .await
             .context("MLX weights load worker panicked")?;
 
+            // Commit the Ready or Failed engine state visible to /api/health and chat requests.
             let mut state = self.state.lock().expect("inference state lock poisoned");
             match loaded {
                 Ok(weights) => {
@@ -181,7 +185,9 @@ impl InferenceEngine for OxinferEngine {
     fn stream_chat(
         &self,
         messages: Vec<ChatMessage>,
+        params: GenerationParams,
     ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        // Clone the loaded MLX handle under the state lock so decoding runs without holding it.
         let loaded = {
             let state = self.state.lock().expect("inference state lock poisoned");
             match &*state {
@@ -200,9 +206,10 @@ impl InferenceEngine for OxinferEngine {
             }
         };
 
+        // Run MLX generation on a blocking worker thread and stream deltas over the channel.
         let (tx, rx) = mpsc::unbounded();
         tokio::task::spawn_blocking(move || {
-            if let Err(err) = run_generation(&loaded, &messages, &tx) {
+            if let Err(err) = run_generation(&loaded, &messages, &params, &tx) {
                 let _ = tx.unbounded_send(StreamEvent::Error(err.to_string()));
             }
         });
@@ -218,20 +225,34 @@ impl InferenceEngine for OxinferEngine {
 fn run_generation(
     loaded: &LoadedMlx,
     messages: &[ChatMessage],
+    params: &GenerationParams,
     tx: &UnboundedSender<StreamEvent>,
 ) -> Result<()> {
-    let ox_messages: Vec<Message> = messages
-        .iter()
-        .map(|msg| match msg.role {
-            Role::User => Message::user(msg.content.clone()),
-            Role::Assistant => Message::assistant(msg.content.clone()),
-        })
-        .collect();
+    // Build the oxinfer message list, prepending an optional non-empty system prompt.
+    let system_text = params
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let mut ox_messages = Vec::with_capacity(messages.len() + usize::from(system_text.is_some()));
+    if let Some(system) = system_text {
+        ox_messages.push(Message::system(system.to_string()));
+    }
+    ox_messages.extend(messages.iter().map(|msg| match msg.role {
+        Role::User => Message::user(msg.content.clone()),
+        Role::Assistant => Message::assistant(msg.content.clone()),
+    }));
 
+    // Apply current persisted sampling settings under the engine lock and stream token deltas.
     let mut engine = loaded
         .engine
         .lock()
         .map_err(|_| anyhow::anyhow!("MLX engine lock poisoned"))?;
+    engine.set_sampling(SamplingParams {
+        temperature: params.temperature,
+        top_p: params.top_p,
+        ..SamplingParams::default()
+    });
     let mut disconnected = false;
     engine
         .chat(&ox_messages, &mut |delta| {
@@ -251,6 +272,7 @@ fn run_generation(
         })
         .context("MLX generation failed")?;
 
+    // Emit Done only when generation completed without client cancellation.
     if !disconnected {
         let _ = tx.unbounded_send(StreamEvent::Done);
     }

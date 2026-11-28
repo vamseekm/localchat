@@ -45,6 +45,7 @@ fn serve_embedded_asset(
     assets: &'static [(&'static str, &'static [u8])],
     raw_path: &str,
 ) -> Response {
+    // Normalize the request path, mapping "/" to "index.html".
     let trimmed = raw_path.trim_start_matches('/');
     let lookup = if trimmed.is_empty() {
         "index.html"
@@ -52,6 +53,7 @@ fn serve_embedded_asset(
         trimmed
     };
 
+    // Match the exact embedded file or fall back to index.html for client-side SPA routes.
     let selected = assets
         .iter()
         .find(|(path, _)| *path == lookup)
@@ -61,6 +63,7 @@ fn serve_embedded_asset(
         return StatusCode::NOT_FOUND.into_response();
     };
 
+    // Infer the MIME type from the selected filename and return the embedded bytes.
     let content_type = mime_guess::from_path(path)
         .first_or_octet_stream()
         .to_string();

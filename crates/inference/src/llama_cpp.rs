@@ -10,7 +10,9 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
-use protocol::{ChatMessage, EngineStatus, HealthResponse, StreamEvent, WeightsFormat};
+use protocol::{
+    ChatMessage, EngineStatus, GenerationParams, HealthResponse, StreamEvent, WeightsFormat,
+};
 
 use crate::{
     BoxFuture, InferenceEngine, WeightsTarget, prompt::format_prompt, utf8::Utf8StreamDecoder,
@@ -126,6 +128,7 @@ impl InferenceEngine for LlamaCppEngine {
     /// Panics if the internal engine state mutex is poisoned.
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
+            // Validate format and file path under the switch lock before unloading current weights.
             anyhow::ensure!(
                 target.format == WeightsFormat::Gguf,
                 "LlamaCppEngine only supports GGUF weights"
@@ -147,6 +150,7 @@ impl InferenceEngine for LlamaCppEngine {
                 };
             }
 
+            // Load the GGUF checkpoint on a blocking thread with full GPU layer offload.
             let path_for_load = path.clone();
             let name_for_load = name.clone();
             let loaded = tokio::task::spawn_blocking(move || {
@@ -164,6 +168,7 @@ impl InferenceEngine for LlamaCppEngine {
             .await
             .context("weights load worker panicked")?;
 
+            // Commit the Ready or Failed engine state visible to /api/health and chat requests.
             let mut state = self.state.lock().expect("inference state lock poisoned");
             match loaded {
                 Ok(weights) => {
@@ -195,7 +200,9 @@ impl InferenceEngine for LlamaCppEngine {
     fn stream_chat(
         &self,
         messages: Vec<ChatMessage>,
+        params: GenerationParams,
     ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        // Clone the loaded GGUF handle under the state lock so generation runs without holding it.
         let loaded = {
             let state = self.state.lock().expect("inference state lock poisoned");
             match &*state {
@@ -212,9 +219,10 @@ impl InferenceEngine for LlamaCppEngine {
             }
         };
 
+        // Run autoregressive decoding on a blocking thread and stream events over the channel.
         let (tx, rx) = mpsc::unbounded();
         tokio::task::spawn_blocking(move || {
-            if let Err(err) = run_generation(&loaded.weights, &messages, &tx) {
+            if let Err(err) = run_generation(&loaded.weights, &messages, &params, &tx) {
                 let _ = tx.unbounded_send(StreamEvent::Error(err.to_string()));
             }
         });
@@ -233,16 +241,19 @@ impl InferenceEngine for LlamaCppEngine {
 fn run_generation(
     weights: &LlamaModel,
     messages: &[ChatMessage],
+    params: &GenerationParams,
     tx: &UnboundedSender<StreamEvent>,
 ) -> Result<()> {
+    // Format the conversation history and tokenize it against the loaded vocabulary.
     let backend = global_llama_backend()?;
-    let prompt = format_prompt(weights, messages);
+    let prompt = format_prompt(weights, messages, params.system_prompt.as_deref());
     let vocab = weights.vocab();
     let prompt_tokens = vocab.tokenize(prompt.as_bytes(), true, true);
     if prompt_tokens.is_empty() {
         anyhow::bail!("prompt produced zero tokens");
     }
 
+    // Size the inference context window to fit the prompt plus headroom without exceeding n_ctx_train.
     let train_ctx = weights.n_ctx_train().max(512);
     let target_ctx = train_ctx
         .min(4096)
@@ -282,16 +293,22 @@ fn run_generation(
             .context("failed to evaluate prompt batch")?;
     }
 
+    // Configure greedy or temperature/top-p sampling from persisted generation settings.
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(42);
-    let mut sampler = LlamaSampler::chain_simple([
-        LlamaSampler::temp(0.7),
-        LlamaSampler::top_p(0.9, 1),
-        LlamaSampler::dist(seed),
-    ]);
+    let mut sampler = if params.temperature <= 0.0 {
+        LlamaSampler::greedy()
+    } else {
+        LlamaSampler::chain_simple([
+            LlamaSampler::top_p(params.top_p, 1),
+            LlamaSampler::temp(params.temperature),
+            LlamaSampler::dist(seed),
+        ])
+    };
 
+    // Sample and stream UTF-8-safe token pieces until end-of-generation, context limit, or cancel.
     let mut utf8 = Utf8StreamDecoder::default();
     let mut last_idx = batch.n_tokens() - 1;
     let max_pos = target_ctx as i32;
@@ -325,6 +342,7 @@ fn run_generation(
         last_idx = 0;
     }
 
+    // Flush any remaining buffered UTF-8 bytes and emit the terminal Done event.
     if let Some(tail) = utf8.finish()
         && !tail.is_empty()
     {

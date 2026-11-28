@@ -6,7 +6,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{http_error::map_weight_error, state::AppState};
+use crate::{
+    http_error::{map_storage_error, map_weight_error},
+    state::AppState,
+};
 
 /// Handles `DELETE /api/weights/{id}`, delegating deletion and active/download guards to
 /// [`weights::WeightStore`] and returning the updated weights list.
@@ -22,6 +25,9 @@ pub(crate) async fn handle(
     let active_weights = state.active_weights_name();
     if let Err(err) = state.weights.delete(&id, &active_weights) {
         return map_weight_error(err);
+    }
+    if let Err(err) = state.storage.clear_active_weight_if_matches(&id).await {
+        return map_storage_error(err);
     }
     Json(state.weights_snapshot()).into_response()
 }

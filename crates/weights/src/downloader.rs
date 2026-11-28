@@ -33,6 +33,7 @@ async fn download_via_hf_hub(
     let started = Instant::now();
     let mut completed_bytes: u64 = 0;
 
+    // Download each checkpoint file in order while carrying cumulative completed bytes forward.
     for filename in &entry.files {
         let progress = StoreProgress::new(
             Arc::clone(store),
@@ -51,6 +52,7 @@ async fn download_via_hf_hub(
             .send()
             .await
             .map_err(|err| format!("Hugging Face download failed for `{filename}`: {err}"))?;
+        // Advance cumulative byte offset from the actual downloaded file size on disk.
         let file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         completed_bytes = completed_bytes.saturating_add(file_bytes);
     }

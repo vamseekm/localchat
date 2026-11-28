@@ -10,5 +10,6 @@ name = "protocol"
 path = "tests/protocol.rs"
 
 [dev-dependencies]
+garde.workspace = true
 protocol = { path = "../../crates/protocol" }
 serde_json.workspace = true

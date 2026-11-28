@@ -1,20 +1,47 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use inference::InferenceEngine;
+use storage::Storage;
 use weights::WeightStore;
 
-/// Configuration for building the `lchat` HTTP API backed by the embedded in-process engine.
+/// Configuration for building the `lchat` HTTP API backed by the embedded in-process engine,
+/// weights store, and local SQLite storage.
 #[derive(Default)]
 pub struct ApiConfig {
     pub(crate) weights: Option<Arc<WeightStore>>,
     pub(crate) engine: Option<Arc<dyn InferenceEngine>>,
+    pub(crate) storage: Option<Arc<Storage>>,
+    pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) use_default_storage: bool,
 }
 
 impl ApiConfig {
-    /// Creates an [`ApiConfig`] using the default [`WeightStore`] (shared Hugging Face Hub cache
-    /// and default catalog) and embedded [`inference::EngineRouter`].
+    /// Creates an [`ApiConfig`] using the default [`WeightStore`] and [`inference::EngineRouter`]
+    /// with an isolated in-memory [`Storage`] unless [`ApiConfig::with_storage`],
+    /// [`ApiConfig::with_data_dir`], or [`ApiConfig::with_default_storage`] is called.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the API server to open persistent SQLite storage at the default platform data
+    /// directory (or `LCHAT_DATA_DIR`).
+    pub fn with_default_storage(mut self) -> Self {
+        self.use_default_storage = true;
+        self
+    }
+
+    /// Configures the API server to open persistent SQLite storage (`lchat.db`) inside `dir`.
+    pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self.use_default_storage = false;
+        self
+    }
+
+    /// Supplies a custom [`Storage`] instance directly (for tests or custom lifecycle management).
+    pub fn with_storage(mut self, storage: Arc<Storage>) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     /// Supplies a custom [`WeightStore`] instead of constructing [`WeightStore::default`].

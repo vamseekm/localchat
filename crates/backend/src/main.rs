@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use api::{ApiConfig, ApiServer};
@@ -19,19 +20,35 @@ struct Args {
     /// Port for the server and web UI.
     #[arg(long, env = "LCHAT_PORT", default_value_t = 8080)]
     port: u16,
+
+    /// Directory for local SQLite settings and conversation history (defaults to platform app data).
+    #[arg(long, env = "LCHAT_DATA_DIR")]
+    data_dir: Option<PathBuf>,
 }
 
-/// Parses CLI/environment configuration, builds the HTTP API and embedded web asset router, and
-/// serves requests until `Ctrl-C`.
+/// Parses CLI/environment configuration, opens local SQLite storage, builds the HTTP API and
+/// embedded web asset router, kicks off optional background weights restore, and serves requests
+/// until `Ctrl-C`.
 ///
 /// # Errors
-/// Returns an error if TCP binding to `host:port` fails or the `axum` HTTP server exits with an
-/// I/O error.
+/// Returns an error if SQLite storage initialization fails, TCP binding to `host:port` fails, or
+/// the `axum` HTTP server exits with an I/O error.
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let api_router = ApiServer::build(ApiConfig::new());
+    // Open persistent local storage and kick off optional cached weights restore in the background.
+    let api_config = match args.data_dir {
+        Some(dir) => ApiConfig::new().with_data_dir(dir),
+        None => ApiConfig::new().with_default_storage(),
+    };
+    let (api_router, restore_task) = ApiServer::build_with_restore(api_config)
+        .await
+        .map_err(anyhow::Error::msg)
+        .context("failed to initialize local backend storage")?;
+    tokio::spawn(restore_task);
+
+    // Mount compiled-in GPUI WebAssembly assets onto the API router and bind the TCP listener.
     let router = WebAssets::attach(api_router);
 
     let addr = SocketAddr::new(args.host, args.port);
@@ -46,6 +63,7 @@ async fn main() -> Result<()> {
         println!("no web bundle found (run `just web-build` to embed the GPUI web app)");
     }
 
+    // Serve HTTP traffic until Ctrl-C triggers graceful shutdown.
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await

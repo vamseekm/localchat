@@ -12,12 +12,16 @@ mod wasm;
 
 #[cfg(not(target_family = "wasm"))]
 pub use native::{
-    AbortGuard, cancel_weight_download, delete_weight, fetch_health, fetch_weights, load_weight,
-    start_weight_download, stream_chat,
+    AbortGuard, cancel_weight_download, create_conversation, delete_conversation, delete_weight,
+    fetch_conversation, fetch_conversations, fetch_health, fetch_settings, fetch_weights,
+    load_weight, patch_settings, rename_conversation, start_weight_download,
+    stream_conversation_message,
 };
 pub use sse::{SseChunkParser, endpoint_url};
 #[cfg(target_family = "wasm")]
 pub use wasm::{
-    AbortGuard, cancel_weight_download, delete_weight, fetch_health, fetch_weights, load_weight,
-    start_weight_download, stream_chat,
+    AbortGuard, cancel_weight_download, create_conversation, delete_conversation, delete_weight,
+    fetch_conversation, fetch_conversations, fetch_health, fetch_settings, fetch_weights,
+    load_weight, patch_settings, rename_conversation, start_weight_download,
+    stream_conversation_message,
 };
