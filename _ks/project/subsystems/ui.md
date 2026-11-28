@@ -12,9 +12,23 @@ Design and interaction reference: [`../references/ui-guide.md`](../references/ui
 ## Module Layout
 - `src/app.rs` and `src/main.rs`: starts `gpui_platform::application()` on native and `gpui_platform::single_threaded_web()` with `gpui_platform::web_init()` on `wasm32`. Registers bundled SIL OFL-1.1 IBM Plex Sans fonts (`crates/ui/assets/fonts/`) on `wasm32`.
 - `src/theme.rs`: neutral dark charcoal palette tokens owned by [`../preferences/theme.md`](../preferences/theme.md).
-- `src/state.rs`: target-independent UI state (`ActivePage`, `ChatState`, `ConnectionState`, `ConversationsState`, `DisplayMessage`, `SettingsState`, `WeightsState`, `current_unix_ms`, byte/speed/progress formatters, and `thinking_tail_preview`).
-- `src/client/` (`mod.rs` facade; `sse.rs`, `native.rs`, `wasm.rs`): cross-target HTTP JSON and SSE streaming client sharing `SseChunkParser`:
-  - Native: `reqwest` on a 2-thread Tokio runtime (`LCHAT_BACKEND` / CLI URL defaulting to `http://127.0.0.1:8080`).
-  - Browser (`wasm32`): `web-sys` `fetch` + `ReadableStream` + `AbortController` against same-origin `/api/*`.
-- `src/input.rs`: minimal `EntityInputHandler` text input (`PromptInput`) supporting typing, `set_text`, cursor movement, selection, clipboard, `Enter` submit, and `Escape` cancel.
-- `src/views/` (`mod.rs` facade; `shell.rs`, `topbar.rs`, `sidebar.rs`, `chat.rs`, `weights.rs`, `settings.rs`): exports only `ChatView` for the top bar, collapsible conversation sidebar (`< 760 px` overlay drawer), chat thread, Weights page, and Settings page.
+- `src/client/` (`mod.rs` facade): cross-target HTTP JSON and SSE streaming client:
+  - `endpoints.rs`: single shared definition of all 14 typed API calls.
+  - `sse.rs`: `SseChunkParser`, `endpoint_url`, and shared SSE byte-forwarding/tail-flushing helpers.
+  - `native.rs`: `reqwest` + 2-thread Tokio runtime transport and `AbortGuard` (`LCHAT_BACKEND` / CLI URL defaulting to `http://127.0.0.1:8080`).
+  - `wasm.rs`: browser `fetch` + `ReadableStream` + `AbortController` transport and `AbortGuard` against same-origin `/api/*`.
+- `src/state/` (`mod.rs` facade): target-independent UI state split by domain:
+  - `navigation.rs`: `ActivePage`.
+  - `chat.rs`: `ChatState`, `ConnectionState`, `DisplayMessage`.
+  - `thinking.rs`: `ThinkingPreview`, `thinking_tail_preview`.
+  - `conversations.rs`: `ConversationsState`, `current_unix_ms`.
+  - `weights.rs`: `WeightsState`, `format_bytes`, `format_speed`, `download_progress_ratio`, `download_progress_percent`.
+  - `settings.rs`: `SettingsState`.
+- `src/input/` (`mod.rs` facade; `editing.rs`, `ime.rs`, `element.rs`): minimal `EntityInputHandler` text input (`PromptInput`) supporting typing, `set_text`, cursor movement, selection, clipboard, `Enter` submit, and `Escape` cancel.
+- `src/components/` (`mod.rs` facade; `primitives.rs`): reusable GPUI building blocks (cards, buttons, error banners, status dots, metadata chips, pill switches, numeric steppers, and centered page scroll containers).
+- `src/screens/` (`mod.rs` facade): exports `AppShell` and groups each screen's actions and rendering together:
+  - `shell.rs`: thin `AppShell` owning shared state, inputs, page switching, startup restore, health polling, and top-level `Render`.
+  - `topbar.rs`: top navigation bar, sidebar toggle, and connection status pill.
+  - `chat/` (`mod.rs`, `actions.rs`, `view.rs`, `sidebar.rs`): chat streaming, conversation CRUD, collapsible history sidebar (`< 760 px` overlay drawer), message thread, thinking disclosure, and composer.
+  - `weights/` (`mod.rs`, `actions.rs`, `view.rs`): weights catalog actions, 400 ms download polling, and catalog cards.
+  - `settings/` (`mod.rs`, `actions.rs`, `view.rs`): settings persistence actions and Startup, Generation, and Local storage cards.

@@ -3,7 +3,7 @@
 Covers end-to-end message submission, thinking control, SSE streaming, cancellation, and persistence across `crates/ui`, `crates/api`, `crates/storage`, `crates/protocol`, and `crates/inference`.
 
 ## 1. User Sends a Prompt
-1. `PromptInput` submits non-blank text on `Enter` or `Send` (`crates/ui/src/views/chat.rs`).
+1. `PromptInput` submits non-blank text on `Enter` or `Send` (`crates/ui/src/screens/chat/actions.rs`).
 2. If no conversation is active, the UI creates one via `POST /api/conversations` first.
 3. The UI opens an SSE stream to `POST /api/conversations/{id}/messages` with a cancellable `AbortGuard` (`crates/ui/src/client/`).
 

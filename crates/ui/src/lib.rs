@@ -6,9 +6,10 @@
 
 mod app;
 pub mod client;
+mod components;
 pub mod input;
+mod screens;
 pub mod state;
 mod theme;
-mod views;
 
 pub use app::LchatApp;

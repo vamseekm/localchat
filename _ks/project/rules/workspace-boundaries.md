@@ -9,7 +9,7 @@ Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/mo
 - `crates/inference`: Embedded in-process inference crate (`llama-cpp-2` for GGUF, `oxinfer` for MLX) exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, `EngineRouter`, `LlamaCppEngine`, and `OxinferEngine`.
 - `crates/api`: Pure HTTP/SSE adapter crate wiring Axum handlers (`crates/api/src/handlers/api/.../<verb>.rs`) to `storage`, `weights`, and `inference`, exporting `ApiConfig`, `ApiServer`, and `StartupTask` (no `reqwest`, `dirs`, `anyhow`, or `tokio` dependencies).
 - `crates/backend`: Thin self-contained server binary owning CLI flags, embedded static web asset serving (`WebAssets`), TCP listener setup, and graceful shutdown.
-- `crates/ui`: Shared GPUI desktop and browser frontend (`client`, `input`, `state`, `views/`, `theme.rs`) exporting `LchatApp` plus `client`, `input`, and `state`.
+- `crates/ui`: Shared GPUI desktop and browser frontend (`client/`, `state/`, `input/`, `components/`, `screens/`, `theme.rs`) exporting `LchatApp` plus `client`, `input`, and `state`.
 
 ## Dependency Direction
 - `protocol`: no runtime or UI dependencies.

@@ -1,10 +1,6 @@
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use js_sys::{Reflect, Uint8Array};
-use protocol::{
-    Conversation, ConversationSummary, CreateConversationRequest, HealthResponse,
-    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
-    UpdateConversationRequest, WeightsResponse,
-};
+use protocol::StreamEvent;
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -13,8 +9,9 @@ use web_sys::{
     Response,
 };
 
-use super::sse::{SseChunkParser, endpoint_url};
+use super::sse::{SseChunkParser, endpoint_url, flush_sse_tail, forward_sse_bytes};
 
+/// Cancellation handle that aborts the browser `fetch` stream via [`AbortController`] on drop.
 pub struct AbortGuard {
     controller: Option<AbortController>,
 }
@@ -92,154 +89,44 @@ async fn fetch_text<B: Serialize>(
 ///
 /// # Errors
 /// Returns an error string on fetch rejection, non-2xx HTTP status, or JSON decoding failure.
-async fn request_json<B: Serialize, T: DeserializeOwned>(
-    method: &str,
+pub(super) async fn request_json<B, T>(
+    method: &'static str,
     base_url: &str,
     path: &str,
-    body: Option<&B>,
-) -> Result<T, String> {
-    let text = fetch_text(method, base_url, path, body).await?;
+    body: Option<B>,
+) -> Result<T, String>
+where
+    B: Serialize + Send + 'static,
+    T: DeserializeOwned + Send + 'static,
+{
+    let text = fetch_text(method, base_url, path, body.as_ref()).await?;
     serde_json::from_str(&text).map_err(|err| format!("invalid response payload: {err}"))
 }
 
-/// Fetches `GET /api/health` from `base_url` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn fetch_health(base_url: &str) -> Result<HealthResponse, String> {
-    request_json::<(), _>("GET", base_url, "/api/health", None).await
-}
-
-/// Fetches `GET /api/weights` from `base_url` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn fetch_weights(base_url: &str) -> Result<WeightsResponse, String> {
-    request_json::<(), _>("GET", base_url, "/api/weights", None).await
-}
-
-/// Sends `POST /api/weights/{id}/download` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn start_weight_download(base_url: &str, id: &str) -> Result<WeightsResponse, String> {
-    request_json::<(), _>("POST", base_url, &format!("/api/weights/{id}/download"), None).await
-}
-
-/// Sends `POST /api/weights/{id}/cancel` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn cancel_weight_download(base_url: &str, id: &str) -> Result<WeightsResponse, String> {
-    request_json::<(), _>("POST", base_url, &format!("/api/weights/{id}/cancel"), None).await
-}
-
-/// Sends `DELETE /api/weights/{id}` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn delete_weight(base_url: &str, id: &str) -> Result<WeightsResponse, String> {
-    request_json::<(), _>("DELETE", base_url, &format!("/api/weights/{id}"), None).await
-}
-
-/// Sends `POST /api/weights/{id}/load` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn load_weight(base_url: &str, id: &str) -> Result<WeightsResponse, String> {
-    request_json::<(), _>("POST", base_url, &format!("/api/weights/{id}/load"), None).await
-}
-
-/// Fetches `GET /api/settings` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn fetch_settings(base_url: &str) -> Result<Settings, String> {
-    request_json::<(), _>("GET", base_url, "/api/settings", None).await
-}
-
-/// Sends `PATCH /api/settings` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn patch_settings(base_url: &str, patch: SettingsPatch) -> Result<Settings, String> {
-    request_json("PATCH", base_url, "/api/settings", Some(&patch)).await
-}
-
-/// Fetches `GET /api/conversations` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn fetch_conversations(base_url: &str) -> Result<Vec<ConversationSummary>, String> {
-    request_json::<(), _>("GET", base_url, "/api/conversations", None).await
-}
-
-/// Sends `POST /api/conversations` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, non-2xx HTTP status, or invalid JSON.
-pub async fn create_conversation(
-    base_url: &str,
-    title: Option<String>,
-) -> Result<Conversation, String> {
-    let payload = CreateConversationRequest { title };
-    request_json("POST", base_url, "/api/conversations", Some(&payload)).await
-}
-
-/// Fetches `GET /api/conversations/{id}` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, `404 Not Found`, or invalid JSON.
-pub async fn fetch_conversation(base_url: &str, id: &str) -> Result<Conversation, String> {
-    request_json::<(), _>("GET", base_url, &format!("/api/conversations/{id}"), None).await
-}
-
-/// Sends `PATCH /api/conversations/{id}` via browser `fetch`.
-///
-/// # Errors
-/// Returns an error string on fetch rejection, `400` / `404`, or invalid JSON.
-pub async fn rename_conversation(
-    base_url: &str,
-    id: &str,
-    title: String,
-) -> Result<Conversation, String> {
-    let payload = UpdateConversationRequest { title };
-    request_json(
-        "PATCH",
-        base_url,
-        &format!("/api/conversations/{id}"),
-        Some(&payload),
-    )
-    .await
-}
-
-/// Sends `DELETE /api/conversations/{id}` via browser `fetch`.
+/// Sends a same-origin browser `fetch` request expecting an empty 2xx response.
 ///
 /// # Errors
 /// Returns an error string on fetch rejection or non-2xx HTTP status.
-pub async fn delete_conversation(base_url: &str, id: &str) -> Result<(), String> {
-    let _ = fetch_text::<()>("DELETE", base_url, &format!("/api/conversations/{id}"), None).await?;
+pub(super) async fn request_empty(
+    method: &'static str,
+    base_url: &str,
+    path: &str,
+) -> Result<(), String> {
+    let _ = fetch_text::<()>(method, base_url, path, None).await?;
     Ok(())
 }
 
-/// Starts a `POST /api/conversations/{id}/messages` streaming request using `fetch`,
-/// `ReadableStreamDefaultReader`, and an [`AbortController`], returning the [`StreamEvent`]
-/// receiver and [`AbortGuard`].
-///
-/// Missing browser APIs, JSON serialization failures, fetch rejections, non-2xx HTTP statuses,
-/// stream reader errors, and invalid SSE frames are sent as [`StreamEvent::Error`].
-pub fn stream_conversation_message(
+/// Starts a JSON `POST` SSE stream using `fetch`, `ReadableStreamDefaultReader`, and an
+/// [`AbortController`], returning the [`StreamEvent`] receiver and [`AbortGuard`].
+pub(super) fn stream_json_sse<B: Serialize + Send + 'static>(
     base_url: String,
-    conversation_id: String,
-    request: SendConversationMessageRequest,
+    path: String,
+    body: B,
 ) -> (UnboundedReceiver<StreamEvent>, AbortGuard) {
     let (tx, rx) = mpsc::unbounded();
     let controller = AbortController::new().ok();
     let signal = controller.as_ref().map(AbortController::signal);
-    let url = endpoint_url(
-        &base_url,
-        &format!("/api/conversations/{conversation_id}/messages"),
-    );
+    let url = endpoint_url(&base_url, &path);
 
     spawn_local(async move {
         // Build the JSON POST Request bound to the AbortController signal for Stop cancellation.
@@ -249,8 +136,8 @@ pub fn stream_conversation_message(
             ));
             return;
         };
-        let body = match serde_json::to_string(&request) {
-            Ok(body) => body,
+        let encoded = match serde_json::to_string(&body) {
+            Ok(encoded) => encoded,
             Err(err) => {
                 let _ = tx.unbounded_send(StreamEvent::Error(err.to_string()));
                 return;
@@ -260,7 +147,7 @@ pub fn stream_conversation_message(
         let init = RequestInit::new();
         init.set_method("POST");
         init.set_mode(RequestMode::SameOrigin);
-        init.set_body(&JsValue::from_str(&body));
+        init.set_body(&JsValue::from_str(&encoded));
         if let Some(signal) = signal.as_ref() {
             init.set_signal(Some(signal));
         }
@@ -352,34 +239,11 @@ pub fn stream_conversation_message(
                 continue;
             }
             let bytes = Uint8Array::new(&value).to_vec();
-            let text = String::from_utf8_lossy(&bytes);
-            for parsed in parser.push_str(&text) {
-                match parsed {
-                    Ok(event) => {
-                        let is_done =
-                            matches!(event, StreamEvent::Done | StreamEvent::Error(_));
-                        if tx.unbounded_send(event).is_err() || is_done {
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.unbounded_send(StreamEvent::Error(err));
-                        return;
-                    }
-                }
+            if !forward_sse_bytes(&mut parser, &bytes, &tx) {
+                return;
             }
         }
-        // Flush any trailing unterminated SSE frame after the stream closes.
-        for parsed in parser.finish() {
-            match parsed {
-                Ok(event) => {
-                    let _ = tx.unbounded_send(event);
-                }
-                Err(err) => {
-                    let _ = tx.unbounded_send(StreamEvent::Error(err));
-                }
-            }
-        }
+        flush_sse_tail(&mut parser, &tx);
     });
 
     (rx, AbortGuard { controller })

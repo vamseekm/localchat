@@ -1,6 +1,6 @@
 use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
 
-use crate::{input, views};
+use crate::{input, screens};
 
 /// Loads bundled IBM Plex Sans font files into GPUI's WebAssembly text system.
 ///
@@ -50,7 +50,7 @@ impl LchatApp {
             }
             input::bind_keys(cx);
 
-            // Open the centered root ChatView window and bring the application to focus.
+            // Open the centered root AppShell window and bring the application to focus.
             let bounds = Bounds::centered(None, size(px(960.0), px(720.0)), cx);
             let url = api_base_url.clone();
             cx.open_window(
@@ -58,7 +58,7 @@ impl LchatApp {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| views::ChatView::new(url.clone(), window, cx)),
+                move |window, cx| cx.new(|cx| screens::AppShell::new(url.clone(), window, cx)),
             )
             .expect("failed to open lchat window");
             cx.activate(true);

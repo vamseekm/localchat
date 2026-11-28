@@ -1,6 +1,7 @@
+use futures::channel::mpsc::UnboundedSender;
 use protocol::{StreamEvent, sse::decode_sse_data_line};
 
-/// Incrementally splits arbitrary UTF-8 chunks into SSE `StreamEvent` items.
+/// Incrementally splits arbitrary UTF-8 chunks into SSE [`StreamEvent`] items.
 #[derive(Default)]
 pub struct SseChunkParser {
     buffer: String,
@@ -48,5 +49,46 @@ pub fn endpoint_url(base_url: &str, path: &str) -> String {
         path.trim_start_matches('/').to_string()
     } else {
         format!("{trimmed}{path}")
+    }
+}
+
+/// Decodes raw UTF-8 SSE chunk bytes via `parser` and forwards events to `tx`.
+///
+/// Returns `false` when the stream should terminate because a `Done` or `Error` frame arrived, a
+/// frame failed to parse, or the receiver was dropped.
+pub(super) fn forward_sse_bytes(
+    parser: &mut SseChunkParser,
+    bytes: &[u8],
+    tx: &UnboundedSender<StreamEvent>,
+) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    for parsed in parser.push_str(&text) {
+        match parsed {
+            Ok(event) => {
+                let is_done = matches!(event, StreamEvent::Done | StreamEvent::Error(_));
+                if tx.unbounded_send(event).is_err() || is_done {
+                    return false;
+                }
+            }
+            Err(err) => {
+                let _ = tx.unbounded_send(StreamEvent::Error(err));
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Flushes any trailing unterminated SSE frame remaining in `parser` after EOF and sends it to `tx`.
+pub(super) fn flush_sse_tail(parser: &mut SseChunkParser, tx: &UnboundedSender<StreamEvent>) {
+    for parsed in parser.finish() {
+        match parsed {
+            Ok(event) => {
+                let _ = tx.unbounded_send(event);
+            }
+            Err(err) => {
+                let _ = tx.unbounded_send(StreamEvent::Error(err));
+            }
+        }
     }
 }
