@@ -1,10 +1,11 @@
 //! Embedded in-process inference domain crate supporting GGUF weights via `llama-cpp-2` (with
-//! Apple Metal GPU offload on macOS) and MLX safetensors checkpoints via `oxinfer` (with runtime
-//! Metal GPU acceleration).
+//! Apple Metal GPU offload on macOS) and MLX safetensors plus `inkling2`/`inkling2_loop` GGUF
+//! weights via `oxinfer` (with runtime Metal GPU acceleration).
 //!
 //! Exports the minimal [`InferenceEngine`] trait, [`WeightsTarget`] descriptor, [`BoxFuture`]
 //! alias, [`EngineRouter`], [`LlamaCppEngine`], and [`OxinferEngine`].
 
+mod gguf;
 mod interface;
 mod llama_cpp;
 mod oxinfer;

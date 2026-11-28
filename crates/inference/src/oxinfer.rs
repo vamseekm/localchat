@@ -5,8 +5,7 @@ use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use oxinfer::engine::{Engine, EngineOptions, Flow, Message, SamplingParams};
 use protocol::{
     ChatMessage, DEFAULT_ENABLE_THINKING, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, GenerationParams,
-    WeightHealthResponse, ParsedMessage, Role, StreamEvent, THINK_CLOSE_TAG, THINK_OPEN_TAG,
-    WeightsFormat,
+    ParsedMessage, Role, StreamEvent, THINK_CLOSE_TAG, THINK_OPEN_TAG, WeightHealthResponse,
 };
 
 use crate::{
@@ -19,7 +18,7 @@ struct LoadedMlx {
     engine: Mutex<Engine>,
 }
 
-/// In-process MLX safetensors inference engine powered by `oxinfer` (with runtime Metal GPU
+/// In-process MLX and GGUF inference engine powered by `oxinfer` (with runtime Metal GPU
 /// acceleration on macOS).
 pub struct OxinferEngine {
     lifecycle: WeightsLifecycle<LoadedMlx>,
@@ -61,39 +60,37 @@ impl InferenceEngine for OxinferEngine {
         self.lifecycle.status(|loaded| &loaded.name)
     }
 
-    /// Serializes weights switches, releases any previously loaded MLX checkpoint, and loads the
-    /// MLX directory specified by `target` on a blocking worker thread.
+    /// Serializes weights switches, releases any previously loaded checkpoint, and loads the MLX
+    /// directory or GGUF file specified by `target` on a blocking worker thread.
     ///
     /// # Errors
-    /// Returns an error if `target.format` is not [`WeightsFormat::Mlx`], the directory or its
-    /// `config.json` is missing, `oxinfer` fails to load the checkpoint (recording the failure in
-    /// engine state), or the blocking load task panics.
+    /// Returns an error if the target file or MLX directory (`config.json`) is missing, `oxinfer`
+    /// fails to load the checkpoint (recording the failure in engine state), or the blocking load
+    /// task panics.
     ///
     /// # Panics
     /// Panics if the internal engine state mutex is poisoned.
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            anyhow::ensure!(
-                target.format == WeightsFormat::Mlx,
-                "OxinferEngine only supports MLX weights"
-            );
             let _guard = self.switch_lock.lock().await;
             validate_target(&target)?;
-            let WeightsTarget {
-                name, path: dir, ..
-            } = target;
+            let WeightsTarget { name, format, path } = target;
 
-            // Release any previously loaded MLX checkpoint before loading the next directory.
+            // Release any previously loaded checkpoint before loading the next target.
             self.lifecycle.begin_loading(name.clone());
 
-            // Load the MLX safetensors checkpoint and set baseline sampling on a blocking thread.
-            let dir_for_load = dir.clone();
+            // Load the checkpoint and set baseline sampling on a blocking thread.
+            let path_for_load = path.clone();
             let name_for_load = name.clone();
             let loaded = tokio::task::spawn_blocking(move || {
-                let dir_str = dir_for_load.to_string_lossy().into_owned();
+                let path_str = path_for_load.to_string_lossy().into_owned();
                 let mut engine =
-                    Engine::load(&dir_str, &EngineOptions::default()).with_context(|| {
-                        format!("failed to load MLX weights `{}`", dir_for_load.display())
+                    Engine::load(&path_str, &EngineOptions::default()).with_context(|| {
+                        format!(
+                            "failed to load {} weights `{}` with oxinfer",
+                            format.label(),
+                            path_for_load.display()
+                        )
                     })?;
                 let sampling = SamplingParams {
                     temperature: DEFAULT_TEMPERATURE,
@@ -108,7 +105,7 @@ impl InferenceEngine for OxinferEngine {
                 })
             })
             .await
-            .context("MLX weights load worker panicked")?;
+            .context("oxinfer weights load worker panicked")?;
 
             // Commit the Ready or Failed engine state visible to /api/weights/status and chat requests.
             self.lifecycle.finish_loading(name, loaded)

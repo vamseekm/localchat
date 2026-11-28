@@ -62,14 +62,14 @@ async fn oxinfer_engine_starts_unloaded_and_rejects_invalid_mlx_targets() {
     assert_eq!(status.status, EngineStatus::Unloaded);
     assert_eq!(status.weights_name, "No weights loaded");
 
-    let wrong_format = engine
+    let missing_gguf = engine
         .load_weights(WeightsTarget {
-            name: "Wrong".to_string(),
+            name: "Missing (GGUF)".to_string(),
             format: WeightsFormat::Gguf,
             path: PathBuf::from("/nonexistent/weights.gguf"),
         })
         .await;
-    assert!(wrong_format.is_err());
+    assert!(missing_gguf.is_err());
 
     let missing = engine
         .load_weights(WeightsTarget {
@@ -81,6 +81,23 @@ async fn oxinfer_engine_starts_unloaded_and_rejects_invalid_mlx_targets() {
     assert!(missing.is_err());
 
     let dir = tempfile::tempdir().unwrap();
+    let corrupt_gguf = dir.path().join("broken.gguf");
+    std::fs::write(&corrupt_gguf, b"not-a-real-gguf-file").unwrap();
+    let invalid_gguf = engine
+        .load_weights(WeightsTarget {
+            name: "Broken (GGUF)".to_string(),
+            format: WeightsFormat::Gguf,
+            path: corrupt_gguf,
+        })
+        .await;
+    let invalid_gguf_err = invalid_gguf.unwrap_err().to_string();
+    assert!(
+        invalid_gguf_err.contains("oxinfer"),
+        "expected oxinfer to attempt loading GGUF target, got: {invalid_gguf_err}"
+    );
+    assert_eq!(engine.status().status, EngineStatus::Failed);
+    assert_eq!(engine.status().weights_name, "Broken (GGUF)");
+
     std::fs::write(dir.path().join("config.json"), b"{not-json").unwrap();
     let invalid = engine
         .load_weights(WeightsTarget {
@@ -95,6 +112,77 @@ async fn oxinfer_engine_starts_unloaded_and_rejects_invalid_mlx_targets() {
     assert_eq!(failed_status.status, EngineStatus::Failed);
     assert_eq!(failed_status.weights_name, "Broken (MLX)");
     assert!(failed_status.error.is_some());
+}
+
+fn write_minimal_gguf_header(path: &std::path::Path, architecture: &str) {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+    buf.extend_from_slice(&3u64.to_le_bytes()); // kv_count
+
+    // Leading scalar and string KV entries before `general.architecture` verify header skipping.
+    let qver_key = b"general.quantization_version";
+    buf.extend_from_slice(&(qver_key.len() as u64).to_le_bytes());
+    buf.extend_from_slice(qver_key);
+    buf.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+    buf.extend_from_slice(&2u32.to_le_bytes());
+
+    let name_key = b"general.name";
+    buf.extend_from_slice(&(name_key.len() as u64).to_le_bytes());
+    buf.extend_from_slice(name_key);
+    buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+    let name_val = b"synthetic-fixture";
+    buf.extend_from_slice(&(name_val.len() as u64).to_le_bytes());
+    buf.extend_from_slice(name_val);
+
+    let key = b"general.architecture";
+    buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    buf.extend_from_slice(key);
+    buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+    buf.extend_from_slice(&(architecture.len() as u64).to_le_bytes());
+    buf.extend_from_slice(architecture.as_bytes());
+    std::fs::write(path, buf).unwrap();
+}
+
+#[tokio::test]
+async fn engine_router_routes_inkling2_loop_gguf_to_oxinfer_and_qwen35moe_to_llama_cpp() {
+    let router = EngineRouter::new();
+    let dir = tempfile::tempdir().unwrap();
+
+    let inkling_gguf = dir.path().join("inkling.gguf");
+    write_minimal_gguf_header(&inkling_gguf, "inkling2_loop");
+    let inkling_err = router
+        .load_weights(WeightsTarget {
+            name: "Inkling 2 Mini 4-bit (GGUF)".to_string(),
+            format: WeightsFormat::Gguf,
+            path: inkling_gguf,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        inkling_err.contains("oxinfer"),
+        "expected inkling2_loop GGUF to route to oxinfer, got: {inkling_err}"
+    );
+    assert_eq!(router.status().weights_name, "Inkling 2 Mini 4-bit (GGUF)");
+
+    let qwen_gguf = dir.path().join("qwen35moe.gguf");
+    write_minimal_gguf_header(&qwen_gguf, "qwen35moe");
+    let qwen_err = router
+        .load_weights(WeightsTarget {
+            name: "Qwen3.6 35B A3B 4-bit (GGUF)".to_string(),
+            format: WeightsFormat::Gguf,
+            path: qwen_gguf,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !qwen_err.contains("oxinfer"),
+        "expected qwen35moe GGUF to route to llama.cpp, got: {qwen_err}"
+    );
+    assert_eq!(router.status().weights_name, "Qwen3.6 35B A3B 4-bit (GGUF)");
 }
 
 #[tokio::test]

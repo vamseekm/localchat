@@ -5,6 +5,7 @@ use futures::channel::mpsc::UnboundedReceiver;
 use protocol::{ChatMessage, GenerationParams, WeightHealthResponse, StreamEvent, WeightsFormat};
 
 use crate::{
+    gguf::requires_oxinfer_gguf,
     interface::{BoxFuture, InferenceEngine, WeightsTarget},
     llama_cpp::LlamaCppEngine,
     oxinfer::OxinferEngine,
@@ -18,8 +19,9 @@ enum ActiveEngine {
     Oxinfer,
 }
 
-/// Multi-engine inference router dispatching GGUF weights to [`LlamaCppEngine`] and MLX weights to
-/// [`OxinferEngine`], unloading the inactive engine on every switch so unified memory is freed.
+/// Multi-engine inference router dispatching MLX weights and `inkling2`/`inkling2_loop` GGUF
+/// weights to [`OxinferEngine`] and other GGUF weights to [`LlamaCppEngine`], unloading the
+/// inactive engine on every switch so unified memory is freed.
 pub struct EngineRouter {
     llama_cpp: LlamaCppEngine,
     oxinfer: OxinferEngine,
@@ -77,19 +79,21 @@ impl InferenceEngine for EngineRouter {
             let _guard = self.switch_lock.lock().await;
             validate_target(&target)?;
 
-            match target.format {
-                WeightsFormat::Gguf => {
-                    self.oxinfer.unload();
-                    *self.active.lock().expect("active engine lock poisoned") =
-                        ActiveEngine::LlamaCpp;
-                    self.llama_cpp.load_weights(target).await
-                }
-                WeightsFormat::Mlx => {
-                    self.llama_cpp.unload();
-                    *self.active.lock().expect("active engine lock poisoned") =
-                        ActiveEngine::Oxinfer;
-                    self.oxinfer.load_weights(target).await
-                }
+            // Route MLX checkpoints and architectures not yet in llama-cpp-2 (`inkling2`/`inkling2_loop`)
+            // to OxinferEngine; route all other GGUF checkpoints to LlamaCppEngine.
+            let use_oxinfer = match target.format {
+                WeightsFormat::Mlx => true,
+                WeightsFormat::Gguf => requires_oxinfer_gguf(&target.path),
+            };
+
+            if use_oxinfer {
+                self.llama_cpp.unload();
+                *self.active.lock().expect("active engine lock poisoned") = ActiveEngine::Oxinfer;
+                self.oxinfer.load_weights(target).await
+            } else {
+                self.oxinfer.unload();
+                *self.active.lock().expect("active engine lock poisoned") = ActiveEngine::LlamaCpp;
+                self.llama_cpp.load_weights(target).await
             }
         })
     }

@@ -150,14 +150,23 @@ impl WeightStore {
     /// Panics if the internal download jobs mutex is poisoned.
     pub fn cancel_download(&self, weight_id: &str) -> Result<(), WeightError> {
         let entry = self.find_catalog(weight_id)?;
-        if let Some(job) = self.remove_job(weight_id)
-            && let DownloadJobState::Downloading {
-                abort: Some(abort), ..
-            } = job.state
-        {
+        let (abort, should_cleanup) = {
+            let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
+            let abort = jobs.remove(weight_id).and_then(|job| match job.state {
+                DownloadJobState::Downloading { abort, .. } => abort,
+                DownloadJobState::Failed { .. } => None,
+            });
+            let should_cleanup = !self.has_active_download_for_repo(&jobs, &entry.repo);
+            (abort, should_cleanup)
+        };
+        if let Some(abort) = abort {
             abort.abort();
         }
-        cleanup_repo_incomplete_files(&self.cache_dir, &entry.repo);
+        // Only remove repo-level `.incomplete` blobs when no sibling entry from the same repo is
+        // still actively downloading.
+        if should_cleanup {
+            cleanup_repo_incomplete_files(&self.cache_dir, &entry.repo);
+        }
         Ok(())
     }
 
@@ -227,11 +236,12 @@ impl WeightStore {
         }
         self.remove_job_if_not_downloading(weight_id)?;
 
-        // Remove cached snapshot pointers, unreferenced blobs, and any leftover .incomplete files.
+        // Remove cached snapshot pointers, unreferenced blobs, and leftover `.incomplete` files
+        // when no sibling download in the same repo is active.
         for filename in &entry.files {
             delete_cached_file(&self.cache_dir, &entry.repo, filename)?;
         }
-        cleanup_repo_incomplete_files(&self.cache_dir, &entry.repo);
+        self.cleanup_repo_incomplete_if_idle(&entry.repo);
         Ok(())
     }
 
@@ -419,27 +429,55 @@ impl WeightStore {
         generation: u64,
         result: Result<(), String>,
     ) {
-        // Ignore stale completions from cancelled or superseded download generations.
-        let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
-        let is_current = jobs
-            .get(weight_id)
-            .is_some_and(|job| job.generation == generation);
-        if !is_current {
-            cleanup_repo_incomplete_files(&self.cache_dir, repo);
-            return;
-        }
-
-        // Remove the tracked job on success, or record the failure and clean partial blobs.
-        match result {
-            Ok(()) => {
-                jobs.remove(weight_id);
-            }
-            Err(message) => {
-                cleanup_repo_incomplete_files(&self.cache_dir, repo);
-                if let Some(job) = jobs.get_mut(weight_id) {
-                    job.state = DownloadJobState::Failed { message };
+        // Update tracked job state under the lock, then clean `.incomplete` files only when no
+        // sibling download in the same repo remains active.
+        let should_cleanup = {
+            let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
+            let is_current = jobs
+                .get(weight_id)
+                .is_some_and(|job| job.generation == generation);
+            if !is_current {
+                !self.has_active_download_for_repo(&jobs, repo)
+            } else {
+                match result {
+                    Ok(()) => {
+                        jobs.remove(weight_id);
+                        false
+                    }
+                    Err(message) => {
+                        if let Some(job) = jobs.get_mut(weight_id) {
+                            job.state = DownloadJobState::Failed { message };
+                        }
+                        !self.has_active_download_for_repo(&jobs, repo)
+                    }
                 }
             }
+        };
+
+        if should_cleanup {
+            cleanup_repo_incomplete_files(&self.cache_dir, repo);
+        }
+    }
+
+    /// Returns `true` when any catalog entry sharing `repo` has an active download in `jobs`.
+    fn has_active_download_for_repo(&self, jobs: &HashMap<String, DownloadJob>, repo: &str) -> bool {
+        self.catalog.iter().any(|entry| {
+            entry.repo == repo
+                && jobs
+                    .get(&entry.id)
+                    .is_some_and(|job| job.state.is_downloading())
+        })
+    }
+
+    /// Removes leftover `*.incomplete` blob files for `repo` only when no catalog entry sharing
+    /// `repo` currently has an active download job.
+    fn cleanup_repo_incomplete_if_idle(&self, repo: &str) {
+        let should_cleanup = {
+            let jobs = self.jobs.lock().expect("download jobs lock poisoned");
+            !self.has_active_download_for_repo(&jobs, repo)
+        };
+        if should_cleanup {
+            cleanup_repo_incomplete_files(&self.cache_dir, repo);
         }
     }
 

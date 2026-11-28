@@ -14,7 +14,7 @@ Covers weight discovery, downloads, cancellation, deletion, loading, engine swit
 ## 3. Load and Engine Switch
 1. Clicking **Use in chat** calls `POST /api/weights/{id}/load`.
 2. `WeightStore` resolves local files into `ResolvedWeights`.
-3. `EngineRouter` (`crates/inference`) validates the target path first, then dispatches `WeightsFormat::Gguf` to `LlamaCppEngine` or `WeightsFormat::Mlx` to `OxinferEngine`, unloading the inactive backend to free unified memory.
+3. `EngineRouter` (`crates/inference`) validates the target path first, then dispatches `WeightsFormat::Mlx` and `inkling2`/`inkling2_loop` GGUF files to `OxinferEngine` or all other `WeightsFormat::Gguf` files to `LlamaCppEngine`, unloading the inactive backend to free unified memory.
 4. `crates/api` persists `active_weight_id` in `crates/storage` (`settings`).
 
 ## 4. Delete

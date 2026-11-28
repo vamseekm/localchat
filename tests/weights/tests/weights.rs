@@ -45,8 +45,17 @@ fn seed_hf_cached_file(cache_dir: &Path, repo: &str, filename: &str, etag: &str,
 }
 
 #[test]
-fn default_catalog_includes_qwen_0_8b_gguf_and_mlx() {
+fn default_catalog_includes_qwen35_qwen36_and_inkling2_variants_with_unique_identities() {
     let defaults = CatalogWeight::defaults();
+    assert_eq!(defaults.len(), 8);
+
+    // Every catalog entry must have a unique ID and unique display name so active-weight matching
+    // and delete protection stay unambiguous across 4-bit and 8-bit variants.
+    let ids: std::collections::HashSet<&str> = defaults.iter().map(|w| w.id.as_str()).collect();
+    let names: std::collections::HashSet<&str> = defaults.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(ids.len(), defaults.len());
+    assert_eq!(names.len(), defaults.len());
+
     assert!(defaults.iter().any(|w| {
         w.id == "qwen3.5-0.8b-gguf-q4_k_m"
             && w.format == WeightsFormat::Gguf
@@ -60,6 +69,182 @@ fn default_catalog_includes_qwen_0_8b_gguf_and_mlx() {
             && w.files.contains(&"config.json".to_string())
             && w.files.contains(&"model.safetensors".to_string())
     }));
+
+    // Qwen3.6 35B A3B: 4-bit GGUF, 8-bit GGUF, and 4-bit MLX.
+    assert!(defaults.iter().any(|w| {
+        w.id == "qwen3.6-35b-a3b-gguf-ud-q4_k_m"
+            && w.format == WeightsFormat::Gguf
+            && w.quantization == "UD-Q4_K_M"
+            && w.repo == "unsloth/Qwen3.6-35B-A3B-GGUF"
+            && w.files == vec!["Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"]
+    }));
+    assert!(defaults.iter().any(|w| {
+        w.id == "qwen3.6-35b-a3b-gguf-q8_0"
+            && w.format == WeightsFormat::Gguf
+            && w.quantization == "Q8_0"
+            && w.repo == "unsloth/Qwen3.6-35B-A3B-GGUF"
+            && w.files == vec!["Qwen3.6-35B-A3B-Q8_0.gguf"]
+    }));
+    assert!(defaults.iter().any(|w| {
+        w.id == "qwen3.6-35b-a3b-mlx-4bit"
+            && w.format == WeightsFormat::Mlx
+            && w.quantization == "4-bit"
+            && w.repo == "mlx-community/Qwen3.6-35B-A3B-4bit"
+            && w.files.len() == 9
+            && w.files.contains(&"model-00004-of-00004.safetensors".to_string())
+    }));
+
+    // Inkling 2 Mini: 4-bit GGUF, 8-bit GGUF, and 4-bit MLX.
+    assert!(defaults.iter().any(|w| {
+        w.id == "inkling-2-mini-gguf-ud-q4_k_m"
+            && w.format == WeightsFormat::Gguf
+            && w.quantization == "UD-Q4_K_M"
+            && w.repo == "unsloth/Inkling-2-Mini-GGUF"
+            && w.files == vec!["Inkling-2-Mini-UD-Q4_K_M.gguf"]
+    }));
+    assert!(defaults.iter().any(|w| {
+        w.id == "inkling-2-mini-gguf-ud-q8_k_xl"
+            && w.format == WeightsFormat::Gguf
+            && w.quantization == "UD-Q8_K_XL"
+            && w.repo == "unsloth/Inkling-2-Mini-GGUF"
+            && w.files == vec!["Inkling-2-Mini-UD-Q8_K_XL.gguf"]
+    }));
+    assert!(defaults.iter().any(|w| {
+        w.id == "inkling-2-mini-mlx-4bit"
+            && w.format == WeightsFormat::Mlx
+            && w.quantization == "4-bit"
+            && w.repo == "mlx-community/Inkling-2-Mini-4bit"
+            && w.files.len() == 9
+            && w.files.contains(&"model-00004-of-00004.safetensors".to_string())
+    }));
+}
+
+#[tokio::test]
+async fn shared_repo_cancel_and_delete_do_not_clobber_sibling_download_or_cache() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let mock_hf = spawn_router(
+        Router::new()
+            .route(
+                "/test/shared/resolve/main/q4.gguf",
+                head(|| async {
+                    [
+                        (header::CONTENT_LENGTH, "51200".to_string()),
+                        (header::ETAG, "\"q4-etag\"".to_string()),
+                        (
+                            header::HeaderName::from_static("x-repo-commit"),
+                            COMMIT_SHA.to_string(),
+                        ),
+                    ]
+                })
+                .get(|| async {
+                    let stream = futures::stream::unfold(0usize, |i| async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                        if i >= 200 {
+                            None
+                        } else {
+                            Some((Ok::<Vec<u8>, Infallible>(vec![b'4'; 256]), i + 1))
+                        }
+                    });
+                    (
+                        [
+                            (header::CONTENT_LENGTH, "51200".to_string()),
+                            (header::ETAG, "\"q4-etag\"".to_string()),
+                            (
+                                header::HeaderName::from_static("x-repo-commit"),
+                                COMMIT_SHA.to_string(),
+                            ),
+                        ],
+                        axum::body::Body::from_stream(stream),
+                    )
+                }),
+            )
+            .route(
+                "/test/shared/resolve/main/q8.gguf",
+                head(|| async { StatusCode::BAD_GATEWAY })
+                    .get(|| async { StatusCode::BAD_GATEWAY }),
+            ),
+    )
+    .await;
+
+    let catalog = vec![
+        CatalogWeight {
+            id: "shared-q4".to_string(),
+            name: "Shared 4-bit (GGUF)".to_string(),
+            format: WeightsFormat::Gguf,
+            parameters: "35B-A3B".to_string(),
+            quantization: "UD-Q4_K_M".to_string(),
+            license: "Apache 2.0".to_string(),
+            repo: "test/shared".to_string(),
+            files: vec!["q4.gguf".to_string()],
+            size_bytes: 51_200,
+        },
+        CatalogWeight {
+            id: "shared-q8".to_string(),
+            name: "Shared 8-bit (GGUF)".to_string(),
+            format: WeightsFormat::Gguf,
+            parameters: "35B-A3B".to_string(),
+            quantization: "Q8_0".to_string(),
+            license: "Apache 2.0".to_string(),
+            repo: "test/shared".to_string(),
+            files: vec!["q8.gguf".to_string()],
+            size_bytes: 102_400,
+        },
+    ];
+
+    let store = Arc::new(
+        WeightStore::new(cache_dir.path().to_path_buf(), catalog).with_endpoint(Some(mock_hf)),
+    );
+
+    // Start slow q4 download and wait until its .incomplete blob is created on disk.
+    store.start_download("shared-q4").unwrap();
+    let q4_incomplete = cache_dir
+        .path()
+        .join("models--test--shared")
+        .join("blobs")
+        .join("q4-etag.incomplete");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !q4_incomplete.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("q4 download should create .incomplete blob");
+
+    // A failing or cancelled sibling in the same repo must not delete q4's active .incomplete file.
+    store.start_download("shared-q8").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if matches!(
+                store.snapshot("").weights[1].download,
+                WeightDownloadState::Failed { .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("shared-q8 should fail");
+    assert!(
+        q4_incomplete.exists(),
+        "failed sibling download must not wipe active .incomplete blob in shared repo"
+    );
+
+    store.cancel_download("shared-q8").unwrap();
+    assert!(
+        q4_incomplete.exists(),
+        "cancelling sibling must not wipe active .incomplete blob in shared repo"
+    );
+
+    store.delete("shared-q8", "").unwrap();
+    assert!(
+        q4_incomplete.exists(),
+        "deleting sibling must not wipe active .incomplete blob in shared repo"
+    );
+
+    // Cancelling the last active download in the shared repo cleans up its .incomplete blob.
+    store.cancel_download("shared-q4").unwrap();
+    assert!(!q4_incomplete.exists());
 }
 
 #[test]
