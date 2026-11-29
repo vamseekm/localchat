@@ -12,6 +12,7 @@ mod error;
 mod progress;
 mod resolved;
 mod store;
+mod xet;
 
 pub use catalog::CatalogWeight;
 pub use error::WeightError;

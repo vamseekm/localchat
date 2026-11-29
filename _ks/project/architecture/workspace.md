@@ -20,6 +20,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 ## Toolchain and Build Notes
 - `rust-toolchain.toml` pins Rust `1.100.0` (matching pinned `zed-industries/zed` revision `11e4141daab052916566e2f617f128b15b5b7d1c`) with the `wasm32-unknown-unknown` target.
 - `justfile` unsets inherited `RUSTUP_TOOLCHAIN`, `CARGO`, `RUSTC`, and `CARGO_TARGET_DIR` so managed app instances launched from another Cargo process honor `rust-toolchain.toml` and the current worktree's `target/`.
+- `Cargo.toml` sets `[profile.dev.package."*"] opt-level = 2` so pure-Rust hot dependencies (`hf-xet`, `lz4_flex`, `blake3`, `rustls`, `oxinfer`) run optimized in `just dev` and tests while workspace crates stay fast to rebuild.
 - Building `crates/inference` compiles vendored `llama.cpp` via `cmake` + `clang` (with Apple Metal shaders on macOS).
 - `gpui_platform` disables the default `multithreaded` feature so `gpui_web` compiles on stable Rust without nightly WASM atomics.
 - macOS enables `gpui_platform`'s `runtime_shaders` feature so `gpui_apple` compiles Metal shaders at runtime.

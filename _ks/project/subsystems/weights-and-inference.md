@@ -6,14 +6,14 @@ Mirror tests: `tests/weights/tests/weights.rs`, `tests/inference/tests/inference
 ## `crates/weights`
 Local GGUF and MLX weights domain crate powered by `hf-hub 1.0` (with Xet chunk-deduplicated transfers) and zero HTTP server coupling.
 - `src/lib.rs` (facade) exports `CatalogWeight`, `ResolvedWeights`, `WeightError`, and `WeightStore`.
-- Internal modules: `catalog.rs`, `error.rs`, `resolved.rs`, `download_job.rs` (`DownloadJobState` enum), `progress.rs`, `downloader.rs`, `store.rs` (atomic `AtomicU64` job generations).
+- Internal modules: `catalog.rs`, `error.rs`, `resolved.rs`, `download_job.rs` (`DownloadJobState` enum carrying both `AbortHandle` and an isolated owned `XetSession`), `progress.rs`, `downloader.rs`, `xet.rs` (per-job owned `XetSession` with high-performance scaling + 64 MB minimum fetch window, concurrent `HEAD` probing, batched `XetDownloadStreamGroup` + `XetUnorderedDownloadStream` positional writes, rolling 10s speed window, RAII `OwnedXetSessionGuard`), `store.rs` (atomic `AtomicU64` job generations).
 - Uses the shared Hugging Face Hub cache (`HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`) via `WeightStore::default()`, and honors `HF_TOKEN` and `HF_ENDPOINT`.
 - Supports single-file GGUF and single/multi-shard MLX checkpoints across the built-in catalog:
   - `Qwen3.5 0.8B` (`unsloth/Qwen3.5-0.8B-GGUF` `Q4_K_M`, `mlx-community/Qwen3.5-0.8B-MLX-4bit`)
   - `Qwen3.6 35B A3B` (`unsloth/Qwen3.6-35B-A3B-GGUF` `UD-Q4_K_M` and `Q8_0`, `mlx-community/Qwen3.6-35B-A3B-4bit` 4 shards)
   - `Inkling 2 Mini` (`unsloth/Inkling-2-Mini-GGUF` `UD-Q4_K_M` and `UD-Q8_K_XL`, `mlx-community/Inkling-2-Mini-4bit` 4 shards)
-- Reuses pre-existing cached snapshots without network calls.
-- Streams live cumulative Xet/HTTP download progress, deletes `.incomplete` files on cancel/failure/delete only when no sibling entry from the same repository is actively downloading (plus on startup), and removes snapshot pointers plus unreferenced blobs on delete.
+- Reuses pre-existing cached snapshots and individual cached blobs without re-downloading.
+- Batches all Xet-advertised files for an entry into one isolated owned `XetSession` (`XetDownloadStreamGroup` + `XetUnorderedDownloadStream`), streams out-of-order chunks directly to disk offsets for smooth live speed without head-of-line stalls, falls back to `hf-hub` for non-Xet HTTP files, tears down the job's owned Xet runtime immediately on cancel or task drop (`XetSession::sigint_abort`, killing every in-flight socket without affecting sibling downloads), deletes `.incomplete` files on cancel/failure/delete only when no sibling entry from the same repository is actively downloading (plus on startup), and removes snapshot pointers plus unreferenced blobs on delete.
 
 ## `crates/inference`
 Embedded in-process inference crate with zero HTTP server or storage coupling.

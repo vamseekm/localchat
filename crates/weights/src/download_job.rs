@@ -1,5 +1,6 @@
 use protocol::WeightDownloadState;
 use tokio::task::AbortHandle;
+use xet::xet_session::XetSession;
 
 /// Discriminated state of one tracked download job inside [`crate::WeightStore`].
 pub(crate) enum DownloadJobState {
@@ -8,6 +9,7 @@ pub(crate) enum DownloadJobState {
         total_bytes: Option<u64>,
         bytes_per_sec: u64,
         abort: Option<AbortHandle>,
+        xet_session: Option<XetSession>,
     },
     Failed {
         message: String,

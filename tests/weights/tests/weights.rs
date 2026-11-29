@@ -247,6 +247,111 @@ async fn shared_repo_cancel_and_delete_do_not_clobber_sibling_download_or_cache(
     assert!(!q4_incomplete.exists());
 }
 
+#[tokio::test]
+async fn xet_advertised_files_use_direct_xet_token_endpoint_and_clean_up_on_error() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let token_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let token_hits_route = Arc::clone(&token_hits);
+
+    let mock_hf = spawn_router(
+        Router::new()
+            .route(
+                "/test/xetrepo/resolve/main/shard-1.safetensors",
+                head(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [
+                            (header::LOCATION, "https://cdn.example.invalid/shard-1"),
+                            (header::HeaderName::from_static("x-linked-etag"), "\"xet-shard-1\""),
+                            (header::HeaderName::from_static("x-linked-size"), "4096"),
+                            (header::HeaderName::from_static("x-repo-commit"), COMMIT_SHA),
+                            (
+                                header::HeaderName::from_static("x-xet-hash"),
+                                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                            ),
+                        ],
+                    )
+                }),
+            )
+            .route(
+                "/test/xetrepo/resolve/main/shard-2.safetensors",
+                head(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [
+                            (header::LOCATION, "https://cdn.example.invalid/shard-2"),
+                            (header::HeaderName::from_static("x-linked-etag"), "\"xet-shard-2\""),
+                            (header::HeaderName::from_static("x-linked-size"), "4096"),
+                            (header::HeaderName::from_static("x-repo-commit"), COMMIT_SHA),
+                            (
+                                header::HeaderName::from_static("x-xet-hash"),
+                                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                            ),
+                        ],
+                    )
+                }),
+            )
+            .route(
+                "/api/models/test/xetrepo/xet-read-token/{rev}",
+                get(move || {
+                    let hits = Arc::clone(&token_hits_route);
+                    async move {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let catalog = vec![CatalogWeight {
+        id: "xet-model".to_string(),
+        name: "Xet Model (MLX)".to_string(),
+        format: WeightsFormat::Mlx,
+        parameters: "35B-A3B".to_string(),
+        quantization: "4-bit".to_string(),
+        license: "Apache 2.0".to_string(),
+        repo: "test/xetrepo".to_string(),
+        files: vec![
+            "shard-1.safetensors".to_string(),
+            "shard-2.safetensors".to_string(),
+        ],
+        size_bytes: 8192,
+    }];
+
+    let store = Arc::new(
+        WeightStore::new(cache_dir.path().to_path_buf(), catalog).with_endpoint(Some(mock_hf)),
+    );
+
+    store.start_download("xet-model").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if matches!(
+                store.snapshot("").weights[0].download,
+                WeightDownloadState::Failed { .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("xet-model should fail cleanly when xet-read-token fails");
+
+    assert_eq!(
+        token_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "direct Xet download path should request xet-read-token once from the Hub"
+    );
+    let WeightDownloadState::Failed { message } = &store.snapshot("").weights[0].download else {
+        panic!("expected Failed state");
+    };
+    assert!(
+        message.contains("Xet"),
+        "expected Xet error message, got: {message}"
+    );
+}
+
 #[test]
 fn weight_store_reuses_preexisting_shared_hf_cache_without_network() {
     let cache_dir = tempfile::tempdir().unwrap();

@@ -8,6 +8,7 @@ use std::sync::{
 use hf_hub::HFClient;
 use protocol::{WeightDownloadState, WeightRecord, WeightsFormat, WeightsResponse};
 use tokio::task::AbortHandle;
+use xet::xet_session::XetSession;
 
 use crate::{
     catalog::CatalogWeight,
@@ -15,6 +16,7 @@ use crate::{
     downloader::run_download_task,
     error::WeightError,
     resolved::ResolvedWeights,
+    xet::abort_xet_session_async,
 };
 
 /// Domain manager owning the GGUF and MLX weights catalog and shared Hugging Face Hub cache downloads.
@@ -150,15 +152,22 @@ impl WeightStore {
     /// Panics if the internal download jobs mutex is poisoned.
     pub fn cancel_download(&self, weight_id: &str) -> Result<(), WeightError> {
         let entry = self.find_catalog(weight_id)?;
-        let (abort, should_cleanup) = {
+        let (abort, xet_session, should_cleanup) = {
             let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
-            let abort = jobs.remove(weight_id).and_then(|job| match job.state {
-                DownloadJobState::Downloading { abort, .. } => abort,
-                DownloadJobState::Failed { .. } => None,
-            });
+            let (abort, xet_session) = match jobs.remove(weight_id).map(|job| job.state) {
+                Some(DownloadJobState::Downloading {
+                    abort, xet_session, ..
+                }) => (abort, xet_session),
+                _ => (None, None),
+            };
             let should_cleanup = !self.has_active_download_for_repo(&jobs, &entry.repo);
-            (abort, should_cleanup)
+            (abort, xet_session, should_cleanup)
         };
+        // Shut down the download's owned Xet runtime on a non-Tokio thread so every in-flight
+        // Xet HTTP range socket terminates immediately without affecting sibling downloads.
+        if let Some(session) = xet_session {
+            abort_xet_session_async(session);
+        }
         if let Some(abort) = abort {
             abort.abort();
         }
@@ -364,10 +373,51 @@ impl WeightStore {
                     total_bytes: Some(entry.size_bytes),
                     bytes_per_sec: 0,
                     abort: None,
+                    xet_session: None,
                 },
             },
         );
         Ok(Some(generation))
+    }
+
+    /// Returns the Hugging Face cache directory owned by this store.
+    pub(crate) fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// Resolves the active Hugging Face Hub base URL (`self.endpoint` -> `HF_ENDPOINT` -> default).
+    pub(crate) fn endpoint_base(&self) -> String {
+        if let Some(endpoint) = &self.endpoint {
+            return endpoint.clone();
+        }
+        std::env::var("HF_ENDPOINT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "https://huggingface.co".to_string())
+    }
+
+    /// Attaches an isolated per-job owned [`XetSession`] to `(weight_id, generation)` so
+    /// [`Self::cancel_download`] can immediately tear down its runtime and sockets. Returns
+    /// `false` (and tears down `session`) if the job was already cancelled or superseded.
+    pub(crate) fn attach_xet_session(
+        &self,
+        weight_id: &str,
+        generation: u64,
+        session: XetSession,
+    ) -> bool {
+        let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
+        if let Some(job) = jobs.get_mut(weight_id)
+            && job.generation == generation
+            && let DownloadJobState::Downloading { xet_session, .. } = &mut job.state
+        {
+            *xet_session = Some(session);
+            true
+        } else {
+            drop(jobs);
+            abort_xet_session_async(session);
+            false
+        }
     }
 
     /// Stores `abort` on the active download job matching `(weight_id, generation)`, or immediately
@@ -530,7 +580,7 @@ fn cached_files_total_size(rev_dir: &Path, files: &[String]) -> Option<u64> {
 
 /// Computes the Hugging Face cache directory path (`<cache_dir>/models--<owner>--<name>`) for a
 /// repository identifier.
-fn repo_cache_dir(cache_dir: &Path, repo: &str) -> PathBuf {
+pub(crate) fn repo_cache_dir(cache_dir: &Path, repo: &str) -> PathBuf {
     let folder = std::iter::once("models")
         .chain(repo.split('/'))
         .collect::<Vec<_>>()
