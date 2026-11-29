@@ -12,12 +12,12 @@ Covers end-to-end message submission, thinking control, SSE streaming, cancellat
 2. `crates/storage` persists the user turn, auto-titles `"New chat"` threads from the first user message, and loads saved conversation history plus singleton `settings` (`system_prompt`, `temperature`, `top_p`, `enable_thinking`).
 
 ## 3. Inference and Thinking Handling
-1. `EngineRouter` routes generation to the active engine (`LlamaCppEngine` for GGUF or `OxinferEngine` for MLX).
-2. Both engines strip prior-turn `<think>...</think>` blocks from prompt history and honor `GenerationParams::enable_thinking` (GGUF prefills/skips `<think>`; MLX wraps `delta.thinking` in `<think>...</think>` so wire output matches).
+1. `LlamaCppEngine` runs generation for the active GGUF weights.
+2. `LlamaCppEngine` strips prior-turn `<think>...</think>` blocks from prompt history and honors `GenerationParams::enable_thinking` by prefilling or skipping `<think>`.
 3. Tokens stream back as `StreamEvent` SSE frames (`crates/api/src/sse.rs`, `crates/protocol/src/sse.rs`).
 
 ## 4. UI Rendering, Cancellation, and Completion
 1. `protocol::ParsedMessage::parse` splits `<think>...</think>` text from the final answer and hides empty `<think></think>` blocks.
 2. Non-empty thinking renders beside a minimal left rail showing the last 3 visual lines by default (`thinking_tail_preview`), expandable on click.
 3. Toggling the composer `Think` pill updates `enable_thinking` immediately via `PATCH /api/settings` and stays synced with the Settings page.
-4. Clicking `Stop` or switching conversations aborts the active stream via `AbortGuard`; the backend cancels generation (`Flow::Stop` / disconnect cancel) and persists any non-empty partial assistant reply to SQLite so history stays consistent across reloads.
+4. Clicking `Stop` or switching conversations aborts the active stream via `AbortGuard`; the backend cancels generation on disconnect and persists any non-empty partial assistant reply to SQLite so history stays consistent across reloads.

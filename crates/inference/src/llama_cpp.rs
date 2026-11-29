@@ -11,7 +11,7 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use protocol::{
-    ChatMessage, GenerationParams, WeightHealthResponse, StreamEvent, THINK_OPEN_TAG, WeightsFormat,
+    ChatMessage, GenerationParams, StreamEvent, THINK_OPEN_TAG, WeightHealthResponse,
 };
 
 use crate::{
@@ -65,14 +65,6 @@ impl LlamaCppEngine {
             switch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
-
-    /// Releases any currently loaded GGUF weights and resets the engine to the unloaded state.
-    ///
-    /// # Panics
-    /// Panics if the internal engine state mutex is poisoned.
-    pub(crate) fn unload(&self) {
-        self.lifecycle.unload();
-    }
 }
 
 impl InferenceEngine for LlamaCppEngine {
@@ -90,19 +82,14 @@ impl InferenceEngine for LlamaCppEngine {
     /// requested.
     ///
     /// # Errors
-    /// Returns an error if `target.format` is not [`WeightsFormat::Gguf`], the file is missing,
-    /// `llama.cpp` backend initialization or GGUF loading fails (recording the failure in engine
-    /// state), or the blocking load task panics.
+    /// Returns an error if the GGUF file is missing, `llama.cpp` backend initialization or GGUF
+    /// loading fails (recording the failure in engine state), or the blocking load task panics.
     ///
     /// # Panics
     /// Panics if the internal engine state mutex is poisoned.
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            // Validate format and file path under the switch lock before unloading current weights.
-            anyhow::ensure!(
-                target.format == WeightsFormat::Gguf,
-                "LlamaCppEngine only supports GGUF weights"
-            );
+            // Validate file path under the switch lock before unloading current weights.
             let _guard = self.switch_lock.lock().await;
             validate_target(&target)?;
             let WeightsTarget { name, path, .. } = target;

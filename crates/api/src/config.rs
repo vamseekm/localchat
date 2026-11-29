@@ -25,7 +25,7 @@ pub struct ApiConfig {
 }
 
 impl ApiConfig {
-    /// Creates an [`ApiConfig`] using the default [`WeightStore`] and [`inference::EngineRouter`]
+    /// Creates an [`ApiConfig`] using the default [`WeightStore`] and [`inference::LlamaCppEngine`]
     /// with an isolated in-memory [`Storage`] unless [`ApiConfig::with_storage`],
     /// [`ApiConfig::with_data_dir`], or [`ApiConfig::with_default_storage`] is called.
     pub fn new() -> Self {
@@ -58,7 +58,7 @@ impl ApiConfig {
     }
 
     /// Supplies a custom [`InferenceEngine`] implementation instead of constructing a default
-    /// [`inference::EngineRouter`].
+    /// [`inference::LlamaCppEngine`].
     pub fn with_engine(mut self, engine: Arc<dyn InferenceEngine>) -> Self {
         self.engine = Some(engine);
         self

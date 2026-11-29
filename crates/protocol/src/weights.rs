@@ -1,13 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-/// Checkpoint packaging format supported by the local inference engines.
+/// Checkpoint packaging format supported by the local inference engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WeightsFormat {
     /// Single-file GGUF weights executed by `LlamaCppEngine`.
     Gguf,
-    /// Multi-file MLX safetensors checkpoint directory executed by `OxinferEngine`.
-    Mlx,
 }
 
 impl WeightsFormat {
@@ -15,7 +13,6 @@ impl WeightsFormat {
     pub fn label(self) -> &'static str {
         match self {
             Self::Gguf => "GGUF",
-            Self::Mlx => "MLX",
         }
     }
 }

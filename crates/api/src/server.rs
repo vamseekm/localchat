@@ -6,7 +6,7 @@ use axum::{
     Router,
     routing::{delete, get, post},
 };
-use inference::{EngineRouter, InferenceEngine, WeightsTarget};
+use inference::{InferenceEngine, LlamaCppEngine, WeightsTarget};
 use storage::Storage;
 use weights::WeightStore;
 
@@ -46,7 +46,7 @@ impl ApiServer {
         let storage = resolve_storage(&config).await?;
         let engine: Arc<dyn InferenceEngine> = config
             .engine
-            .unwrap_or_else(|| Arc::new(EngineRouter::new()));
+            .unwrap_or_else(|| Arc::new(LlamaCppEngine::new()));
         let weights = config
             .weights
             .unwrap_or_else(|| Arc::new(WeightStore::default()));

@@ -250,7 +250,7 @@ impl AppShell {
                         div()
                             .text_size(px(12.5))
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Applied to new replies for both GGUF and MLX inference engines."),
+                            .child("Applied to new replies for local GGUF inference."),
                     ),
             )
             .child(

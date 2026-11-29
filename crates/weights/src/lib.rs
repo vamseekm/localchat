@@ -1,5 +1,5 @@
-//! Local GGUF and MLX weights domain crate backed by `hf-hub` (with Xet chunk-deduplicated
-//! transfers) and the standard shared Hugging Face Hub cache (`HF_HUB_CACHE` / `$HF_HOME/hub` /
+//! Local GGUF weights domain crate backed by `hf-hub` (with Xet chunk-deduplicated transfers)
+//! and the standard shared Hugging Face Hub cache (`HF_HUB_CACHE` / `$HF_HOME/hub` /
 //! `~/.cache/huggingface/hub`).
 //!
 //! Exports [`CatalogWeight`], [`ResolvedWeights`], [`WeightStore`], and [`WeightError`] with zero

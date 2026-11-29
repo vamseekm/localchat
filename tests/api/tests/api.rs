@@ -453,6 +453,8 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
     let client = reqwest::Client::new();
 
     let defaults = CatalogWeight::defaults();
+    assert_eq!(defaults.len(), 5);
+    assert!(defaults.iter().all(|w| w.format == WeightsFormat::Gguf));
     assert!(defaults.iter().any(|w| {
         w.id == "qwen3.5-0.8b-gguf-q4_k_m"
             && w.format == WeightsFormat::Gguf
@@ -460,9 +462,10 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
             && w.files == vec!["Qwen3.5-0.8B-Q4_K_M.gguf"]
     }));
     assert!(defaults.iter().any(|w| {
-        w.id == "qwen3.5-0.8b-mlx-4bit"
-            && w.format == WeightsFormat::Mlx
-            && w.repo == "mlx-community/Qwen3.5-0.8B-MLX-4bit"
+        w.id == "inkling-2-mini-gguf-ud-q4_k_m"
+            && w.format == WeightsFormat::Gguf
+            && w.repo == "unsloth/Inkling-2-Mini-GGUF"
+            && w.files == vec!["Inkling-2-Mini-UD-Q4_K_M.gguf"]
     }));
 
     assert!(!stale_incomplete.exists());
@@ -603,51 +606,30 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
     )
     .unwrap();
 
-    let mlx_repo_dir = weights_dir.path().join("models--test--ready-mlx");
-    std::fs::create_dir_all(mlx_repo_dir.join("blobs")).unwrap();
-    std::fs::create_dir_all(mlx_repo_dir.join("snapshots").join(COMMIT_SHA)).unwrap();
-    std::fs::create_dir_all(mlx_repo_dir.join("refs")).unwrap();
-    std::fs::write(mlx_repo_dir.join("blobs").join("mlx-cfg"), b"{}").unwrap();
-    std::fs::write(mlx_repo_dir.join("blobs").join("mlx-st"), b"mlx-bytes").unwrap();
-    std::fs::write(mlx_repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
+    let alt_repo_dir = weights_dir.path().join("models--test--ready-alt");
+    std::fs::create_dir_all(alt_repo_dir.join("blobs")).unwrap();
+    std::fs::create_dir_all(alt_repo_dir.join("snapshots").join(COMMIT_SHA)).unwrap();
+    std::fs::create_dir_all(alt_repo_dir.join("refs")).unwrap();
+    std::fs::write(alt_repo_dir.join("blobs").join("alt-etag"), b"gguf-alt-bytes").unwrap();
+    std::fs::write(alt_repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(
-            "../../blobs/mlx-cfg",
-            mlx_repo_dir
-                .join("snapshots")
-                .join(COMMIT_SHA)
-                .join("config.json"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            "../../blobs/mlx-st",
-            mlx_repo_dir
-                .join("snapshots")
-                .join(COMMIT_SHA)
-                .join("model.safetensors"),
-        )
-        .unwrap();
-    }
+    std::os::unix::fs::symlink(
+        "../../blobs/alt-etag",
+        alt_repo_dir
+            .join("snapshots")
+            .join(COMMIT_SHA)
+            .join("ready-alt.gguf"),
+    )
+    .unwrap();
     #[cfg(windows)]
-    {
-        std::fs::copy(
-            mlx_repo_dir.join("blobs").join("mlx-cfg"),
-            mlx_repo_dir
-                .join("snapshots")
-                .join(COMMIT_SHA)
-                .join("config.json"),
-        )
-        .unwrap();
-        std::fs::copy(
-            mlx_repo_dir.join("blobs").join("mlx-st"),
-            mlx_repo_dir
-                .join("snapshots")
-                .join(COMMIT_SHA)
-                .join("model.safetensors"),
-        )
-        .unwrap();
-    }
+    std::fs::copy(
+        alt_repo_dir.join("blobs").join("alt-etag"),
+        alt_repo_dir
+            .join("snapshots")
+            .join(COMMIT_SHA)
+            .join("ready-alt.gguf"),
+    )
+    .unwrap();
 
     let catalog = vec![
         CatalogWeight {
@@ -662,15 +644,15 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
             size_bytes: 10,
         },
         CatalogWeight {
-            id: "ready-mlx".to_string(),
-            name: "Ready Test (MLX)".to_string(),
-            format: WeightsFormat::Mlx,
-            parameters: "0.8B".to_string(),
-            quantization: "4-bit".to_string(),
+            id: "ready-alt".to_string(),
+            name: "Ready Alt (GGUF)".to_string(),
+            format: WeightsFormat::Gguf,
+            parameters: "26.4B-A3.4B".to_string(),
+            quantization: "UD-Q4_K_M".to_string(),
             license: "Apache 2.0".to_string(),
-            repo: "test/ready-mlx".to_string(),
-            files: vec!["config.json".to_string(), "model.safetensors".to_string()],
-            size_bytes: 11,
+            repo: "test/ready-alt".to_string(),
+            files: vec!["ready-alt.gguf".to_string()],
+            size_bytes: 14,
         },
     ];
 
@@ -702,13 +684,13 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
     assert_eq!(health.status, EngineStatus::Ready);
     assert_eq!(health.weights_name, "Ready Test (GGUF)");
 
-    let load_mlx = client
-        .post(format!("{local_url}/api/weights/ready-mlx/load"))
+    let load_alt = client
+        .post(format!("{local_url}/api/weights/ready-alt/load"))
         .send()
         .await
         .unwrap();
-    assert_eq!(load_mlx.status(), StatusCode::OK);
-    let weights: WeightsResponse = load_mlx.json().await.unwrap();
+    assert_eq!(load_alt.status(), StatusCode::OK);
+    let weights: WeightsResponse = load_alt.json().await.unwrap();
     assert!(!weights.weights[0].active);
     assert!(weights.weights[1].active);
 
@@ -721,7 +703,7 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
         .await
         .unwrap();
     assert_eq!(health.status, EngineStatus::Ready);
-    assert_eq!(health.weights_name, "Ready Test (MLX)");
+    assert_eq!(health.weights_name, "Ready Alt (GGUF)");
 
     let body = client
         .post(format!("{local_url}/api/chat"))
@@ -751,7 +733,7 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
     );
 
     let delete_active = client
-        .delete(format!("{local_url}/api/weights/ready-mlx"))
+        .delete(format!("{local_url}/api/weights/ready-alt"))
         .send()
         .await
         .unwrap();
@@ -1049,6 +1031,28 @@ async fn startup_restore_auto_loads_saved_cached_weights_and_ignores_missing_cac
     .unwrap();
     restore_missing.await;
     assert_eq!(fresh_engine.status().status, EngineStatus::Unloaded);
+
+    // A stale removed catalog ID (such as a previously saved MLX ID) must also be ignored cleanly.
+    let stale_storage = Arc::new(Storage::in_memory().await.unwrap());
+    stale_storage
+        .set_active_weight_id(Some("qwen3.5-0.8b-mlx-4bit".to_string()))
+        .await
+        .unwrap();
+    let stale_weights = Arc::new(WeightStore::new(
+        weights_dir.path().to_path_buf(),
+        CatalogWeight::defaults(),
+    ));
+    let stale_engine = Arc::new(MockEngine::unloaded());
+    let (_router3, restore_stale) = ApiServer::build_with_restore(
+        ApiConfig::new()
+            .with_storage(stale_storage)
+            .with_weights(stale_weights)
+            .with_engine(Arc::clone(&stale_engine) as Arc<dyn InferenceEngine>),
+    )
+    .await
+    .unwrap();
+    restore_stale.await;
+    assert_eq!(stale_engine.status().status, EngineStatus::Unloaded);
 }
 
 #[tokio::test]

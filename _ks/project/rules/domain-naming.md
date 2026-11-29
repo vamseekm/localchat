@@ -3,7 +3,7 @@
 Extends [`_ks/code/general/rules/consistent-naming.md`](../../code/general/rules/consistent-naming.md) for `lchat`.
 
 ## Canonical Terminology
-- Use **`weights`** as the canonical domain term for local GGUF and MLX model weights across every layer of the repository:
+- Use **`weights`** as the canonical domain term for local GGUF model weights across every layer of the repository:
   - **Crates and code**: `crates/weights`, `WeightStore`, `CatalogWeight`, `ResolvedWeights`, `WeightError`, `WeightsFormat`, `WeightRecord`, `WeightsTarget`, `active_weight_id`, `auto_load_last_weights`.
   - **HTTP routes**: `/api/weights`, `/api/weights/{id}`, `/api/weights/{id}/{download,cancel,load}`.
   - **UI copy**: `Weights` navigation tab, weights catalog cards, and status text.

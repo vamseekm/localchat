@@ -17,7 +17,7 @@ use crate::{
 /// # Error responses
 /// - `404 Not Found` if `id` is not in the catalog.
 /// - `409 Conflict` if the weights entry is currently active/loading or has an active download job.
-/// - `500 Internal Server Error` if deleting the cached GGUF or MLX files fails.
+/// - `500 Internal Server Error` if deleting the cached GGUF file fails.
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,

@@ -13,8 +13,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct WeightsTarget {
     pub name: String,
     pub format: WeightsFormat,
-    /// Single `.gguf` file path for [`WeightsFormat::Gguf`], or checkpoint directory for
-    /// [`WeightsFormat::Mlx`].
+    /// Single `.gguf` file path for [`WeightsFormat::Gguf`].
     pub path: PathBuf,
 }
 

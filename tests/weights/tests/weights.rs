@@ -45,9 +45,10 @@ fn seed_hf_cached_file(cache_dir: &Path, repo: &str, filename: &str, etag: &str,
 }
 
 #[test]
-fn default_catalog_includes_qwen35_qwen36_and_inkling2_variants_with_unique_identities() {
+fn default_catalog_includes_only_gguf_variants_with_unique_identities() {
     let defaults = CatalogWeight::defaults();
-    assert_eq!(defaults.len(), 8);
+    assert_eq!(defaults.len(), 5);
+    assert!(defaults.iter().all(|w| w.format == WeightsFormat::Gguf));
 
     // Every catalog entry must have a unique ID and unique display name so active-weight matching
     // and delete protection stay unambiguous across 4-bit and 8-bit variants.
@@ -62,15 +63,8 @@ fn default_catalog_includes_qwen35_qwen36_and_inkling2_variants_with_unique_iden
             && w.repo == "unsloth/Qwen3.5-0.8B-GGUF"
             && w.files == vec!["Qwen3.5-0.8B-Q4_K_M.gguf"]
     }));
-    assert!(defaults.iter().any(|w| {
-        w.id == "qwen3.5-0.8b-mlx-4bit"
-            && w.format == WeightsFormat::Mlx
-            && w.repo == "mlx-community/Qwen3.5-0.8B-MLX-4bit"
-            && w.files.contains(&"config.json".to_string())
-            && w.files.contains(&"model.safetensors".to_string())
-    }));
 
-    // Qwen3.6 35B A3B: 4-bit GGUF, 8-bit GGUF, and 4-bit MLX.
+    // Qwen3.6 35B A3B: 4-bit and 8-bit GGUF.
     assert!(defaults.iter().any(|w| {
         w.id == "qwen3.6-35b-a3b-gguf-ud-q4_k_m"
             && w.format == WeightsFormat::Gguf
@@ -85,16 +79,8 @@ fn default_catalog_includes_qwen35_qwen36_and_inkling2_variants_with_unique_iden
             && w.repo == "unsloth/Qwen3.6-35B-A3B-GGUF"
             && w.files == vec!["Qwen3.6-35B-A3B-Q8_0.gguf"]
     }));
-    assert!(defaults.iter().any(|w| {
-        w.id == "qwen3.6-35b-a3b-mlx-4bit"
-            && w.format == WeightsFormat::Mlx
-            && w.quantization == "4-bit"
-            && w.repo == "mlx-community/Qwen3.6-35B-A3B-4bit"
-            && w.files.len() == 9
-            && w.files.contains(&"model-00004-of-00004.safetensors".to_string())
-    }));
 
-    // Inkling 2 Mini: 4-bit GGUF, 8-bit GGUF, and 4-bit MLX.
+    // Inkling 2 Mini: 4-bit and 8-bit GGUF.
     assert!(defaults.iter().any(|w| {
         w.id == "inkling-2-mini-gguf-ud-q4_k_m"
             && w.format == WeightsFormat::Gguf
@@ -108,14 +94,6 @@ fn default_catalog_includes_qwen35_qwen36_and_inkling2_variants_with_unique_iden
             && w.quantization == "UD-Q8_K_XL"
             && w.repo == "unsloth/Inkling-2-Mini-GGUF"
             && w.files == vec!["Inkling-2-Mini-UD-Q8_K_XL.gguf"]
-    }));
-    assert!(defaults.iter().any(|w| {
-        w.id == "inkling-2-mini-mlx-4bit"
-            && w.format == WeightsFormat::Mlx
-            && w.quantization == "4-bit"
-            && w.repo == "mlx-community/Inkling-2-Mini-4bit"
-            && w.files.len() == 9
-            && w.files.contains(&"model-00004-of-00004.safetensors".to_string())
     }));
 }
 
@@ -256,13 +234,13 @@ async fn xet_advertised_files_use_direct_xet_token_endpoint_and_clean_up_on_erro
     let mock_hf = spawn_router(
         Router::new()
             .route(
-                "/test/xetrepo/resolve/main/shard-1.safetensors",
+                "/test/xetrepo/resolve/main/part-1.gguf",
                 head(|| async {
                     (
                         StatusCode::FOUND,
                         [
-                            (header::LOCATION, "https://cdn.example.invalid/shard-1"),
-                            (header::HeaderName::from_static("x-linked-etag"), "\"xet-shard-1\""),
+                            (header::LOCATION, "https://cdn.example.invalid/part-1"),
+                            (header::HeaderName::from_static("x-linked-etag"), "\"xet-part-1\""),
                             (header::HeaderName::from_static("x-linked-size"), "4096"),
                             (header::HeaderName::from_static("x-repo-commit"), COMMIT_SHA),
                             (
@@ -274,13 +252,13 @@ async fn xet_advertised_files_use_direct_xet_token_endpoint_and_clean_up_on_erro
                 }),
             )
             .route(
-                "/test/xetrepo/resolve/main/shard-2.safetensors",
+                "/test/xetrepo/resolve/main/part-2.gguf",
                 head(|| async {
                     (
                         StatusCode::FOUND,
                         [
-                            (header::LOCATION, "https://cdn.example.invalid/shard-2"),
-                            (header::HeaderName::from_static("x-linked-etag"), "\"xet-shard-2\""),
+                            (header::LOCATION, "https://cdn.example.invalid/part-2"),
+                            (header::HeaderName::from_static("x-linked-etag"), "\"xet-part-2\""),
                             (header::HeaderName::from_static("x-linked-size"), "4096"),
                             (header::HeaderName::from_static("x-repo-commit"), COMMIT_SHA),
                             (
@@ -305,17 +283,14 @@ async fn xet_advertised_files_use_direct_xet_token_endpoint_and_clean_up_on_erro
     .await;
 
     let catalog = vec![CatalogWeight {
-        id: "xet-model".to_string(),
-        name: "Xet Model (MLX)".to_string(),
-        format: WeightsFormat::Mlx,
+        id: "xet-weights".to_string(),
+        name: "Xet Weights (GGUF)".to_string(),
+        format: WeightsFormat::Gguf,
         parameters: "35B-A3B".to_string(),
-        quantization: "4-bit".to_string(),
+        quantization: "UD-Q4_K_M".to_string(),
         license: "Apache 2.0".to_string(),
         repo: "test/xetrepo".to_string(),
-        files: vec![
-            "shard-1.safetensors".to_string(),
-            "shard-2.safetensors".to_string(),
-        ],
+        files: vec!["part-1.gguf".to_string(), "part-2.gguf".to_string()],
         size_bytes: 8192,
     }];
 
@@ -323,7 +298,7 @@ async fn xet_advertised_files_use_direct_xet_token_endpoint_and_clean_up_on_erro
         WeightStore::new(cache_dir.path().to_path_buf(), catalog).with_endpoint(Some(mock_hf)),
     );
 
-    store.start_download("xet-model").unwrap();
+    store.start_download("xet-weights").unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             if matches!(
@@ -362,45 +337,18 @@ fn weight_store_reuses_preexisting_shared_hf_cache_without_network() {
         "preexisting-etag",
         b"cached-gguf-payload",
     );
-    seed_hf_cached_file(
-        cache_dir.path(),
-        "test/preexisting-mlx",
-        "config.json",
-        "mlx-cfg-etag",
-        b"{}",
-    );
-    seed_hf_cached_file(
-        cache_dir.path(),
-        "test/preexisting-mlx",
-        "model.safetensors",
-        "mlx-st-etag",
-        b"safetensors-bytes",
-    );
 
-    let catalog = vec![
-        CatalogWeight {
-            id: "preexisting".to_string(),
-            name: "Preexisting (GGUF)".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            quantization: "Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/preexisting".to_string(),
-            files: vec!["preexisting.gguf".to_string()],
-            size_bytes: 19,
-        },
-        CatalogWeight {
-            id: "preexisting-mlx".to_string(),
-            name: "Preexisting (MLX)".to_string(),
-            format: WeightsFormat::Mlx,
-            parameters: "0.8B".to_string(),
-            quantization: "4-bit".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/preexisting-mlx".to_string(),
-            files: vec!["config.json".to_string(), "model.safetensors".to_string()],
-            size_bytes: 19,
-        },
-    ];
+    let catalog = vec![CatalogWeight {
+        id: "preexisting".to_string(),
+        name: "Preexisting (GGUF)".to_string(),
+        format: WeightsFormat::Gguf,
+        parameters: "0.8B".to_string(),
+        quantization: "Q4_K_M".to_string(),
+        license: "Apache 2.0".to_string(),
+        repo: "test/preexisting".to_string(),
+        files: vec!["preexisting.gguf".to_string()],
+        size_bytes: 19,
+    }];
 
     let store = WeightStore::new(cache_dir.path().to_path_buf(), catalog);
     let snap = store.snapshot("");
@@ -408,25 +356,11 @@ fn weight_store_reuses_preexisting_shared_hf_cache_without_network() {
         snap.weights[0].download,
         WeightDownloadState::Downloaded { size_bytes: 19 }
     );
-    assert_eq!(
-        snap.weights[1].download,
-        WeightDownloadState::Downloaded { size_bytes: 19 }
-    );
 
     let gguf = store.resolve_loadable("preexisting").unwrap();
     assert_eq!(gguf.format, WeightsFormat::Gguf);
     assert_eq!(gguf.name, "Preexisting (GGUF)");
     assert_eq!(std::fs::read(&gguf.path).unwrap(), b"cached-gguf-payload");
-
-    let mlx = store.resolve_loadable("preexisting-mlx").unwrap();
-    assert_eq!(mlx.format, WeightsFormat::Mlx);
-    assert_eq!(mlx.name, "Preexisting (MLX)");
-    assert!(mlx.path.is_dir());
-    assert_eq!(std::fs::read(mlx.path.join("config.json")).unwrap(), b"{}");
-    assert_eq!(
-        std::fs::read(mlx.path.join("model.safetensors")).unwrap(),
-        b"safetensors-bytes"
-    );
 }
 
 #[tokio::test]
@@ -498,40 +432,6 @@ async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
                 }),
             )
             .route(
-                "/test/mlx/resolve/main/config.json",
-                get(|| async {
-                    let body = b"{\"model_type\":\"qwen3_5\"}".to_vec();
-                    (
-                        [
-                            (header::CONTENT_LENGTH, body.len().to_string()),
-                            (header::ETAG, "\"mlx-cfg-etag\"".to_string()),
-                            (
-                                header::HeaderName::from_static("x-repo-commit"),
-                                COMMIT_SHA.to_string(),
-                            ),
-                        ],
-                        body,
-                    )
-                }),
-            )
-            .route(
-                "/test/mlx/resolve/main/model.safetensors",
-                get(|| async {
-                    let body = vec![b'M'; 1024];
-                    (
-                        [
-                            (header::CONTENT_LENGTH, body.len().to_string()),
-                            (header::ETAG, "\"mlx-st-etag\"".to_string()),
-                            (
-                                header::HeaderName::from_static("x-repo-commit"),
-                                COMMIT_SHA.to_string(),
-                            ),
-                        ],
-                        body,
-                    )
-                }),
-            )
-            .route(
                 "/test/fail/resolve/main/fail.gguf",
                 head(|| async { StatusCode::BAD_GATEWAY })
                     .get(|| async { StatusCode::BAD_GATEWAY }),
@@ -572,17 +472,6 @@ async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
             repo: "test/fail".to_string(),
             files: vec!["fail.gguf".to_string()],
             size_bytes: 1024,
-        },
-        CatalogWeight {
-            id: "mlx-weights".to_string(),
-            name: "MLX Test".to_string(),
-            format: WeightsFormat::Mlx,
-            parameters: "0.8B".to_string(),
-            quantization: "4-bit".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/mlx".to_string(),
-            files: vec!["config.json".to_string(), "model.safetensors".to_string()],
-            size_bytes: 1048,
         },
     ];
 
@@ -638,32 +527,6 @@ async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
     store.delete("fast-weights", "").unwrap();
     assert!(!loadable.path.exists());
     assert!(!blob_path.exists());
-
-    // Multi-file MLX download fetches every checkpoint file and resolves to the snapshot directory.
-    store.start_download("mlx-weights").unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let snap = store.snapshot("");
-            if matches!(
-                snap.weights[3].download,
-                WeightDownloadState::Downloaded { size_bytes } if size_bytes == 1048
-            ) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("mlx-weights should finish downloading");
-
-    let mlx_loadable = store.resolve_loadable("mlx-weights").unwrap();
-    assert_eq!(mlx_loadable.format, WeightsFormat::Mlx);
-    assert!(mlx_loadable.path.is_dir());
-    assert!(mlx_loadable.path.join("config.json").is_file());
-    assert!(mlx_loadable.path.join("model.safetensors").is_file());
-    store.delete("mlx-weights", "").unwrap();
-    assert!(!mlx_loadable.path.join("config.json").exists());
-    assert!(!mlx_loadable.path.join("model.safetensors").exists());
 
     // Slow download rejects delete/load while active, then cancels and deletes .incomplete.
     store.start_download("slow-weights").unwrap();

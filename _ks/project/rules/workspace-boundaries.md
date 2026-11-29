@@ -5,8 +5,8 @@ Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/mo
 ## Crate Ownership
 - `crates/protocol`: Shared target-agnostic wire DTOs, `<think>` parser, `garde` IO validators, and `sse` parser (`native` and `wasm32`).
 - `crates/storage`: Async embedded SQLite (`diesel` + `diesel-async`) persistence crate exporting `Storage` and `StorageError` (zero HTTP server or UI coupling).
-- `crates/weights`: Local GGUF and MLX weights crate owning `CatalogWeight`, `WeightStore`, `ResolvedWeights`, and `WeightError` (zero HTTP server coupling).
-- `crates/inference`: Embedded in-process inference crate (`llama-cpp-2` for GGUF, `oxinfer` for MLX) exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, `EngineRouter`, `LlamaCppEngine`, and `OxinferEngine`.
+- `crates/weights`: Local GGUF weights crate owning `CatalogWeight`, `WeightStore`, `ResolvedWeights`, and `WeightError` (zero HTTP server coupling).
+- `crates/inference`: Embedded in-process GGUF inference crate (`llama-cpp-2`) exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, and `LlamaCppEngine`.
 - `crates/api`: Pure HTTP/SSE adapter crate wiring Axum handlers (`crates/api/src/handlers/api/.../<verb>.rs`) to `storage`, `weights`, and `inference`, exporting `ApiConfig`, `ApiServer`, and `StartupTask` (no `reqwest`, `dirs`, `anyhow`, or `tokio` dependencies).
 - `crates/backend`: Thin self-contained server binary owning CLI flags, embedded static web asset serving (`WebAssets`), TCP listener setup, and graceful shutdown.
 - `crates/ui`: Shared GPUI desktop and browser frontend (`client/`, `state/`, `input/`, `components/`, `screens/`, `theme.rs`) exporting `LchatApp` plus `client`, `input`, and `state`.

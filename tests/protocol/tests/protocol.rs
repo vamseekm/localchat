@@ -86,15 +86,15 @@ fn weights_response_and_download_states_round_trip_json() {
                 active: false,
             },
             WeightRecord {
-                id: "qwen3.5-0.8b-mlx-4bit".to_string(),
-                name: "Qwen3.5 0.8B (MLX)".to_string(),
-                format: WeightsFormat::Mlx,
-                parameters: "0.8B".to_string(),
-                quantization: "4-bit".to_string(),
+                id: "qwen3.6-35b-a3b-gguf-ud-q4_k_m".to_string(),
+                name: "Qwen3.6 35B A3B 4-bit (GGUF)".to_string(),
+                format: WeightsFormat::Gguf,
+                parameters: "35B-A3B".to_string(),
+                quantization: "UD-Q4_K_M".to_string(),
                 license: "Apache 2.0".to_string(),
-                repo: "mlx-community/Qwen3.5-0.8B-MLX-4bit".to_string(),
-                files: vec!["config.json".to_string(), "model.safetensors".to_string()],
-                size_bytes: 645_302_309,
+                repo: "unsloth/Qwen3.6-35B-A3B-GGUF".to_string(),
+                files: vec!["Qwen3.6-35B-A3B-UD-Q4_K_M.gguf".to_string()],
+                size_bytes: 22_134_528_992,
                 download: WeightDownloadState::Failed {
                     message: "network error".to_string(),
                 },
@@ -105,6 +105,8 @@ fn weights_response_and_download_states_round_trip_json() {
     let encoded = serde_json::to_string(&resp).unwrap();
     let decoded: WeightsResponse = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded, resp);
+    assert_eq!(WeightsFormat::Gguf.label(), "GGUF");
+    assert!(serde_json::from_str::<WeightsFormat>("\"mlx\"").is_err());
 }
 
 #[test]

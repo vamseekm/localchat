@@ -19,7 +19,7 @@ use crate::{
     xet::abort_xet_session_async,
 };
 
-/// Domain manager owning the GGUF and MLX weights catalog and shared Hugging Face Hub cache downloads.
+/// Domain manager owning the GGUF weights catalog and shared Hugging Face Hub cache downloads.
 pub struct WeightStore {
     cache_dir: PathBuf,
     endpoint: Option<String>,
@@ -179,9 +179,8 @@ impl WeightStore {
         Ok(())
     }
 
-    /// Resolves the verified local cache location for `weight_id` before loading into inference:
-    /// a single `.gguf` file path for [`WeightsFormat::Gguf`], or a complete snapshot directory
-    /// for [`WeightsFormat::Mlx`].
+    /// Resolves the verified local `.gguf` cache file path for `weight_id` before loading into
+    /// inference.
     ///
     /// # Errors
     /// Returns [`WeightError::NotFound`] if `weight_id` is not in the catalog, or
@@ -205,23 +204,18 @@ impl WeightStore {
                 )
             })?;
 
-        // Map GGUF entries to their single checkpoint file and MLX entries to the snapshot directory.
-        let path = match entry.format {
-            WeightsFormat::Gguf => {
-                let filename = entry.files.first().ok_or_else(|| {
-                    WeightError::Internal(format!(
-                        "Catalog entry `{}` has no GGUF file configured.",
-                        entry.id
-                    ))
-                })?;
-                rev_dir.join(filename)
-            }
-            WeightsFormat::Mlx => rev_dir,
-        };
+        // Resolve the entry's cached `.gguf` checkpoint file inside the snapshot directory.
+        let WeightsFormat::Gguf = entry.format;
+        let filename = entry.files.first().ok_or_else(|| {
+            WeightError::Internal(format!(
+                "Catalog entry `{}` has no GGUF file configured.",
+                entry.id
+            ))
+        })?;
         Ok(ResolvedWeights {
             name: entry.name,
             format: entry.format,
-            path,
+            path: rev_dir.join(filename),
         })
     }
 

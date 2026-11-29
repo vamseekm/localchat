@@ -1,4 +1,4 @@
-//! Shared weights lifecycle state and target path validation for embedded inference engines.
+//! Shared weights lifecycle state and GGUF target path validation for embedded inference.
 
 use std::sync::{Arc, Mutex};
 
@@ -8,11 +8,11 @@ use protocol::{EngineStatus, WeightHealthResponse, WeightsFormat};
 use crate::interface::WeightsTarget;
 
 /// Default error message returned when chat is requested before any weights are loaded.
-pub(crate) const UNLOADED_STREAM_ERROR: &str =
+const UNLOADED_STREAM_ERROR: &str =
     "No weights loaded. Download weights on the Weights page.";
 
 /// Builds the canonical unloaded [`WeightHealthResponse`] reported before any weights are loaded.
-pub(crate) fn unloaded_health() -> WeightHealthResponse {
+fn unloaded_health() -> WeightHealthResponse {
     WeightHealthResponse {
         status: EngineStatus::Unloaded,
         weights_name: "No weights loaded".to_string(),
@@ -20,36 +20,21 @@ pub(crate) fn unloaded_health() -> WeightHealthResponse {
     }
 }
 
-/// Validates that `target.path` exists on disk and matches the expected layout for `target.format`.
+/// Validates that `target.path` points to an existing GGUF file on disk.
 ///
 /// # Errors
-/// Returns an error if a GGUF file is missing or an MLX directory or its `config.json` is missing.
+/// Returns an error if the GGUF file does not exist or is not a regular file.
 pub(crate) fn validate_target(target: &WeightsTarget) -> Result<()> {
-    match target.format {
-        WeightsFormat::Gguf => {
-            anyhow::ensure!(
-                target.path.is_file(),
-                "GGUF weights file does not exist: {}",
-                target.path.display()
-            );
-        }
-        WeightsFormat::Mlx => {
-            anyhow::ensure!(
-                target.path.is_dir(),
-                "MLX weights directory does not exist: {}",
-                target.path.display()
-            );
-            anyhow::ensure!(
-                target.path.join("config.json").is_file(),
-                "MLX weights directory is missing config.json: {}",
-                target.path.display()
-            );
-        }
-    }
+    let WeightsFormat::Gguf = target.format;
+    anyhow::ensure!(
+        target.path.is_file(),
+        "GGUF weights file does not exist: {}",
+        target.path.display()
+    );
     Ok(())
 }
 
-/// Internal lifecycle state held for one embedded inference engine's loaded weights.
+/// Internal lifecycle state held for the embedded inference engine's loaded weights.
 enum LifecycleState<T> {
     Unloaded,
     Loading { weights_name: String },
@@ -57,7 +42,7 @@ enum LifecycleState<T> {
     Failed { weights_name: String, error: String },
 }
 
-/// Synchronized weights lifecycle shared by [`crate::LlamaCppEngine`] and [`crate::OxinferEngine`].
+/// Synchronized weights lifecycle owned by [`crate::LlamaCppEngine`].
 pub(crate) struct WeightsLifecycle<T> {
     state: Mutex<LifecycleState<T>>,
 }
@@ -68,15 +53,6 @@ impl<T> WeightsLifecycle<T> {
         Self {
             state: Mutex::new(LifecycleState::Unloaded),
         }
-    }
-
-    /// Releases any loaded weights and resets the lifecycle to [`LifecycleState::Unloaded`].
-    ///
-    /// # Panics
-    /// Panics if the internal state mutex is poisoned.
-    pub(crate) fn unload(&self) {
-        let mut state = self.state.lock().expect("inference state lock poisoned");
-        *state = LifecycleState::Unloaded;
     }
 
     /// Transitions the lifecycle to [`LifecycleState::Loading`], dropping any previously loaded weights.

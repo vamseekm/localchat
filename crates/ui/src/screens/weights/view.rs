@@ -21,7 +21,7 @@ impl AppShell {
     pub(in crate::screens) fn render_weights_body(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut header = page_header(
             "Weights",
-            "Download GGUF or MLX weights from Hugging Face to run locally.",
+            "Download GGUF weights from Hugging Face to run locally.",
         );
         if !self.weights.weights_dir.is_empty() {
             header = header.child(

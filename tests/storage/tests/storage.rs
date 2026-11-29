@@ -124,7 +124,7 @@ async fn conversations_crud_auto_title_ordering_and_soft_delete() {
     assert!(first.messages.is_empty());
 
     let second = store
-        .create_conversation(Some("Custom Title"), Some("qwen3.5-0.8b-mlx-4bit"))
+        .create_conversation(Some("Custom Title"), Some("qwen3.6-35b-a3b-gguf-ud-q4_k_m"))
         .await
         .unwrap();
     assert_eq!(second.title, "Custom Title");
