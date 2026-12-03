@@ -26,7 +26,7 @@ use protocol::{
 };
 use storage::Storage;
 use tokio::net::TcpListener;
-use weights::{CatalogWeight, WeightStore};
+use weights::{CatalogVariant, CatalogWeight, WeightStore};
 
 const COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -203,11 +203,14 @@ fn test_weight(id: &str, name: &str, repo: &str, file: &str, size_bytes: u64) ->
         name: name.to_string(),
         format: WeightsFormat::Gguf,
         parameters: "0.8B".to_string(),
-        quantization: "Q4_K_M".to_string(),
         license: "Apache 2.0".to_string(),
-        repo: repo.to_string(),
-        files: vec![file.to_string()],
-        size_bytes,
+        variants: vec![CatalogVariant {
+            id: id.to_string(),
+            quantization: "Q4_K_M".to_string(),
+            repo: repo.to_string(),
+            files: vec![file.to_string()],
+            size_bytes,
+        }],
     }
 }
 
@@ -512,26 +515,21 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
     let api = TestApi::spawn(ApiConfig::new().with_weights(store)).await;
 
     let defaults = CatalogWeight::defaults();
-    assert_eq!(defaults.len(), 5);
-    assert!(defaults.iter().all(|w| w.format == WeightsFormat::Gguf));
-    assert!(defaults.iter().any(|w| {
-        w.id == "qwen3.5-0.8b-gguf-q4_k_m"
-            && w.format == WeightsFormat::Gguf
-            && w.repo == "unsloth/Qwen3.5-0.8B-GGUF"
-            && w.files == vec!["Qwen3.5-0.8B-Q4_K_M.gguf"]
-    }));
-    assert!(defaults.iter().any(|w| {
-        w.id == "inkling-2-mini-gguf-ud-q4_k_m"
-            && w.format == WeightsFormat::Gguf
-            && w.repo == "unsloth/Inkling-2-Mini-GGUF"
-            && w.files == vec!["Inkling-2-Mini-UD-Q4_K_M.gguf"]
-    }));
+    assert_eq!(defaults.len(), 1);
+    assert_eq!(defaults[0].id, "qwen3.5-0.8b");
+    assert_eq!(defaults[0].name, "Qwen3.5 0.8B");
+    assert_eq!(defaults[0].format, WeightsFormat::Gguf);
+    assert_eq!(defaults[0].variants.len(), 2);
+    assert_eq!(defaults[0].variants[0].id, "qwen3.5-0.8b-gguf-q4_k_m");
+    assert_eq!(defaults[0].variants[0].quantization, "Q4_K_M");
+    assert_eq!(defaults[0].variants[1].id, "qwen3.5-0.8b-gguf-q8_0");
+    assert_eq!(defaults[0].variants[1].quantization, "Q8_0");
 
     assert!(!stale_incomplete.exists());
     let initial: WeightsResponse = get_json!(api, "/api/weights");
     assert_eq!(initial.weights.len(), 3);
     assert_eq!(
-        initial.weights[0].download,
+        initial.weights[0].variants[0].download,
         WeightDownloadState::NotDownloaded
     );
 
@@ -544,7 +542,7 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
     wait_until(3, "fast-weights should finish downloading", || async {
         let list: WeightsResponse = get_json!(api, "/api/weights");
         matches!(
-            list.weights[0].download,
+            list.weights[0].variants[0].download,
             WeightDownloadState::Downloaded { size_bytes } if size_bytes == expected_len
         )
     })
@@ -559,7 +557,7 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
 
     let after_del: WeightsResponse = json_ok!(api.delete("/api/weights/fast-weights").await);
     assert_eq!(
-        after_del.weights[0].download,
+        after_del.weights[0].variants[0].download,
         WeightDownloadState::NotDownloaded
     );
     assert!(!cached_snapshot.exists());
@@ -571,7 +569,7 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
     tokio::time::sleep(Duration::from_millis(120)).await;
     let after_cancel: WeightsResponse = post_ok_json!(api, "/api/weights/slow-weights/cancel");
     assert_eq!(
-        after_cancel.weights[1].download,
+        after_cancel.weights[1].variants[0].download,
         WeightDownloadState::NotDownloaded
     );
 
@@ -581,7 +579,10 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
     );
     wait_until(3, "fail-weights should report Failed", || async {
         let list: WeightsResponse = get_json!(api, "/api/weights");
-        matches!(list.weights[2].download, WeightDownloadState::Failed { .. })
+        matches!(
+            list.weights[2].variants[0].download,
+            WeightDownloadState::Failed { .. }
+        )
     })
     .await;
 
@@ -635,20 +636,20 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
     .await;
 
     let weights: WeightsResponse = post_ok_json!(api, "/api/weights/ready-weights/load");
-    assert!(weights.weights[0].active);
-    assert!(!weights.weights[1].active);
+    assert!(weights.weights[0].variants[0].active);
+    assert!(!weights.weights[1].variants[0].active);
 
     let health: WeightHealthResponse = get_json!(api, "/api/weights/status");
     assert_eq!(health.status, EngineStatus::Ready);
-    assert_eq!(health.weights_name, "Ready Test (GGUF)");
+    assert_eq!(health.weights_name, "Ready Test (GGUF) · Q4_K_M");
 
     let weights: WeightsResponse = post_ok_json!(api, "/api/weights/ready-alt/load");
-    assert!(!weights.weights[0].active);
-    assert!(weights.weights[1].active);
+    assert!(!weights.weights[0].variants[0].active);
+    assert!(weights.weights[1].variants[0].active);
 
     let health: WeightHealthResponse = get_json!(api, "/api/weights/status");
     assert_eq!(health.status, EngineStatus::Ready);
-    assert_eq!(health.weights_name, "Ready Alt (GGUF)");
+    assert_eq!(health.weights_name, "Ready Alt (GGUF) · Q4_K_M");
 
     let events = post_sse!(api, "/api/chat", &user_chat("Hi"));
     assert_eq!(events, mock_reply_events());
@@ -850,7 +851,7 @@ async fn startup_restore_auto_loads_saved_cached_weights_and_ignores_missing_cac
     )
     .await;
     assert_eq!(restored.status, EngineStatus::Ready);
-    assert_eq!(restored.weights_name, "Restore Test (GGUF)");
+    assert_eq!(restored.weights_name, "Restore Test (GGUF) · Q4_K_M");
 
     // Missing cached weights must leave the engine unloaded cleanly without failing.
     let empty_weights_dir = tempfile::tempdir().unwrap();
@@ -910,7 +911,7 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
     ));
     let loading_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
         status: EngineStatus::Loading,
-        weights_name: "Broken Test (GGUF)".to_string(),
+        weights_name: "Broken Test (GGUF) · Q4_K_M".to_string(),
         error: Some("Loading weights...".to_string()),
     }));
     let loading_api = TestApi::spawn(
@@ -921,7 +922,7 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
     .await;
 
     let loading_snap: WeightsResponse = get_json!(loading_api, "/api/weights");
-    assert!(!loading_snap.weights[0].active);
+    assert!(!loading_snap.weights[0].variants[0].active);
     assert_eq!(
         loading_api
             .delete_status("/api/weights/broken-weights")
@@ -933,7 +934,7 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
     let failed_store = Arc::new(WeightStore::new(weights_dir.path().to_path_buf(), catalog));
     let failed_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
         status: EngineStatus::Failed,
-        weights_name: "Broken Test (GGUF)".to_string(),
+        weights_name: "Broken Test (GGUF) · Q4_K_M".to_string(),
         error: Some("failed to load GGUF weights".to_string()),
     }));
     let failed_api = TestApi::spawn(
@@ -944,12 +945,12 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
     .await;
 
     let failed_snap: WeightsResponse = get_json!(failed_api, "/api/weights");
-    assert!(!failed_snap.weights[0].active);
+    assert!(!failed_snap.weights[0].variants[0].active);
 
     let after_delete: WeightsResponse =
         json_ok!(failed_api.delete("/api/weights/broken-weights").await);
     assert_eq!(
-        after_delete.weights[0].download,
+        after_delete.weights[0].variants[0].download,
         WeightDownloadState::NotDownloaded
     );
 }
@@ -1134,12 +1135,18 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
             license: Some("apache-2.0".to_string()),
         }
     );
-    assert!(started.weights.iter().any(|w| w.id == target.weight_id));
+    assert!(
+        started
+            .weights
+            .iter()
+            .flat_map(|m| m.variants.iter())
+            .any(|v| v.id == target.weight_id)
+    );
 
     wait_until(3, "custom API download should finish", || async {
         let snap: WeightsResponse = get_json!(api, "/api/weights");
-        snap.weights.iter().any(|w| {
-            w.id == target.weight_id && matches!(w.download, WeightDownloadState::Downloaded { .. })
+        snap.weights.iter().flat_map(|m| m.variants.iter()).any(|v| {
+            v.id == target.weight_id && matches!(v.download, WeightDownloadState::Downloaded { .. })
         })
     })
     .await;
@@ -1150,7 +1157,8 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
         loaded
             .weights
             .iter()
-            .any(|w| w.id == target.weight_id && w.active)
+            .flat_map(|m| m.variants.iter())
+            .any(|v| v.id == target.weight_id && v.active)
     );
 
     // Fresh server restart with empty built-in catalog auto-restores the custom GGUF weight.

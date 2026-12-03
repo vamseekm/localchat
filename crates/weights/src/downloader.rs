@@ -4,7 +4,7 @@ use std::time::Instant;
 use hf_hub::{HFClient, split_id};
 
 use crate::{
-    catalog::CatalogWeight,
+    catalog::CatalogVariant,
     progress::StoreProgress,
     store::{WeightStore, repo_cache_dir},
     xet::{
@@ -18,7 +18,7 @@ use crate::{
 pub(crate) async fn run_download_task(
     store: Arc<WeightStore>,
     client: HFClient,
-    entry: CatalogWeight,
+    entry: CatalogVariant,
     generation: u64,
 ) {
     let result = download_entry(&store, &client, &entry, generation).await;
@@ -30,7 +30,7 @@ pub(crate) async fn run_download_task(
 async fn download_entry(
     store: &Arc<WeightStore>,
     client: &HFClient,
-    entry: &CatalogWeight,
+    entry: &CatalogVariant,
     generation: u64,
 ) -> Result<(), String> {
     let started = Instant::now();

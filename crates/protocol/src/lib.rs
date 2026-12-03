@@ -24,5 +24,5 @@ pub use thinking::{ParsedMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG};
 pub use weights::{
     DownloadHubWeightRequest, HubWeightCard, HubWeightFilesResponse, HubWeightGroup,
     HubWeightSearchResponse, HubWeightSort, HubWeightSource, HubWeightVariant, WeightDownloadState,
-    WeightRecord, WeightsFormat, WeightsResponse,
+    WeightRecord, WeightVariant, WeightsFormat, WeightsResponse,
 };

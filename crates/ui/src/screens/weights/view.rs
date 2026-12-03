@@ -1,15 +1,15 @@
 use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, px, relative, rgb};
 use protocol::{
     HubWeightCard, HubWeightGroup, HubWeightSort, HubWeightVariant, WeightDownloadState,
-    WeightRecord,
+    WeightRecord, WeightVariant,
 };
 
 use crate::{
     components::{
         ClickExt, DivExt, active_badge, bold_label, compact_button, error_banner, hstack,
-        metadata_chip, muted_label, outline_button, page_header, page_scroll_container,
-        primary_button, secondary_button, segmented_button, segmented_group, status_dot,
-        surface_card, text_label, vstack,
+        muted_label, outline_button, page_header, page_scroll_container, primary_button,
+        secondary_button, segmented_button, segmented_group, status_dot, surface_card, text_label,
+        vstack,
     },
     state::{
         GroupDetailState, HubSearchStatus, LoadStatus, WeightAction, card_source_repo,
@@ -29,10 +29,10 @@ const SORT_OPTIONS: [HubWeightSort; 4] = [
     HubWeightSort::Recent,
 ];
 
-/// Target model entry rendered by [`AppShell::render_weight_controls`].
+/// Target variant entry rendered by [`AppShell::render_weight_controls`].
 enum WeightControlTarget<'a> {
     Precision(&'a HubWeightVariant, bool),
-    Card(&'a WeightRecord),
+    Variant(&'a WeightVariant),
 }
 
 /// Renders a surface card containing a single muted status message.
@@ -70,7 +70,7 @@ impl AppShell {
         let body_section = match self.weights.load_status {
             LoadStatus::Loading => muted_label(13.0, "Loading weights catalog..."),
             LoadStatus::Failed => muted_label(13.0, "Unable to load weights catalog."),
-            LoadStatus::Loaded => self.render_your_weights_section(cx),
+            LoadStatus::Loaded => self.render_your_weights_section(narrow, cx),
         };
         let split = self.render_split_search_results(narrow, compact, cx);
         let col = vstack(20.0)
@@ -498,9 +498,8 @@ impl AppShell {
         let repo_opt = (!variant.repo.trim().is_empty()).then(|| variant.repo.clone());
         let is_active = self
             .weights
-            .weights
-            .iter()
-            .any(|w| w.id == variant.weight_id && w.active);
+            .variants()
+            .any(|v| v.id == variant.weight_id && v.active);
 
         let quant_el = bold_label(13.0, theme::TEXT_PRIMARY, variant.quantization.clone());
         let (size_font, size_w) = if compact { (12.0, 68.0) } else { (12.5, 80.0) };
@@ -553,11 +552,11 @@ impl AppShell {
         )
     }
 
-    /// Renders Download, Cancel, Use in chat (+ optional Delete), or Active controls shared
-    /// between precision table rows and `Your weights` cards.
+    /// Renders Download, Cancel, Use in chat (+ Delete on local variant rows), or Active controls
+    /// shared between Hugging Face precision rows and `Your weights` variant rows.
     fn render_weight_controls(
         &self,
-        idx: usize,
+        row_key: usize,
         target: WeightControlTarget<'_>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -569,20 +568,19 @@ impl AppShell {
                 active,
                 Some(v),
             ),
-            WeightControlTarget::Card(w) => {
-                (w.id.as_str(), &w.download, w.size_bytes, w.active, None)
+            WeightControlTarget::Variant(v) => {
+                (v.id.as_str(), &v.download, v.size_bytes, v.active, None)
             }
         };
-        let compact = hub_variant.is_some();
+        let is_search_row = hub_variant.is_some();
         let pending = self.weights.pending_action(weight_id);
         let container = hstack(8.0).flex_shrink_0();
-        let btn_id = |c: &'static str, f: &'static str| (if compact { c } else { f }, idx);
-        let size_btn = |btn: Stateful<Div>| {
-            if compact {
-                btn.h(px(28.0)).px(px(10.0)).text_size(px(12.0))
-            } else {
-                btn
-            }
+        let btn_id = |c: &'static str, f: &'static str| (if is_search_row { c } else { f }, row_key);
+        let compact_btn = |btn: Stateful<Div>| {
+            btn.h(px(28.0))
+                .px(px(11.0))
+                .rounded(px(6.0))
+                .text_size(px(12.0))
         };
         let bind = |btn: Stateful<Div>, act: WeightAction, cx: &mut Context<Self>| {
             let id = weight_id.to_string();
@@ -601,7 +599,7 @@ impl AppShell {
                 if let Some(variant) = hub_variant {
                     let variant = variant.clone();
                     container.child(
-                        compact_button(("hub-prec-dl", idx), label, 28.0, 11.0, 6.0, 12.0)
+                        compact_button(("hub-prec-dl", row_key), label, 28.0, 11.0, 6.0, 12.0)
                             .bg(rgb(theme::BG_ELEVATED))
                             .border_rgb(theme::BORDER_STRONG)
                             .font_weight(FontWeight::SEMIBOLD)
@@ -615,7 +613,7 @@ impl AppShell {
                             }),
                     )
                 } else {
-                    let btn = primary_button(("weight-download-btn", idx), label);
+                    let btn = compact_btn(primary_button(("weight-download-btn", row_key), label));
                     container.child(bind(btn, WeightAction::Downloading, cx))
                 }
             }
@@ -626,54 +624,57 @@ impl AppShell {
             } => {
                 let label = if pending == Some(WeightAction::Cancelling) {
                     "Cancelling...".to_string()
-                } else if compact {
+                } else if is_search_row {
                     let pct =
                         download_progress_percent(*downloaded_bytes, *total_bytes, fallback_total);
                     format!("{pct}% · Cancel")
                 } else {
                     "Cancel".to_string()
                 };
-                let btn = size_btn(secondary_button(btn_id(
+                let btn = compact_btn(secondary_button(btn_id(
                     "hub-prec-cancel",
                     "weight-cancel-btn",
                 )))
                 .child(label);
                 container.child(bind(btn, WeightAction::Cancelling, cx))
             }
-            WeightDownloadState::Downloaded { .. } if active => {
-                container.child(active_badge(compact))
-            }
+            WeightDownloadState::Downloaded { .. } if active => container.child(active_badge()),
             WeightDownloadState::Downloaded { .. } => {
                 let load_label = if pending == Some(WeightAction::Loading) {
                     "Loading..."
                 } else {
                     "Use in chat"
                 };
-                let load_btn = size_btn(primary_button(
+                let load_btn = compact_btn(primary_button(
                     btn_id("hub-prec-load", "weight-load-btn"),
                     load_label,
                 ));
                 let load_btn = bind(load_btn, WeightAction::Loading, cx);
-                container.child(load_btn).when(!compact, |el| {
+                container.child(load_btn).when(!is_search_row, |el| {
                     let del_label = if pending == Some(WeightAction::Deleting) {
                         "Deleting..."
                     } else {
                         "Delete"
                     };
-                    let btn = outline_button(("weight-delete-btn", idx), del_label, 11.0);
+                    let btn = compact_btn(outline_button(
+                        ("weight-delete-btn", row_key),
+                        del_label,
+                        10.0,
+                    ));
                     el.child(bind(btn, WeightAction::Deleting, cx))
                 })
             }
         }
     }
 
-    /// Renders the `Your weights` section ordered with active downloads first, then downloaded
-    /// weights, then remaining starter catalog entries.
-    fn render_your_weights_section(&self, cx: &mut Context<Self>) -> Div {
-        let count =
-            |f: fn(&WeightRecord) -> bool| self.weights.weights.iter().filter(|w| f(w)).count();
-        let dl_ing = count(|w| matches!(w.download, WeightDownloadState::Downloading { .. }));
-        let dl_ed = count(|w| matches!(w.download, WeightDownloadState::Downloaded { .. }));
+    /// Renders the `Your weights` section with one card per model and inline quantization variant
+    /// rows, ordered with active downloads first, then active/downloaded models, then starter models.
+    fn render_your_weights_section(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        let count = |f: fn(&WeightVariant) -> bool| {
+            self.weights.variants().filter(|variant| f(variant)).count()
+        };
+        let dl_ing = count(|v| matches!(v.download, WeightDownloadState::Downloading { .. }));
+        let dl_ed = count(|v| matches!(v.download, WeightDownloadState::Downloaded { .. }));
         let summary_text = [
             (dl_ing > 0).then(|| format!("{dl_ing} downloading")),
             (dl_ed > 0).then(|| format!("{dl_ed} downloaded")),
@@ -684,16 +685,7 @@ impl AppShell {
         .join(" · ");
 
         let mut indices: Vec<usize> = (0..self.weights.weights.len()).collect();
-        indices.sort_by_key(|&idx| {
-            let weight = &self.weights.weights[idx];
-            match weight.download {
-                WeightDownloadState::Downloading { .. } => (0u8, idx),
-                WeightDownloadState::Downloaded { .. } if weight.active => (1u8, idx),
-                WeightDownloadState::Downloaded { .. } => (2u8, idx),
-                WeightDownloadState::Failed { .. } => (3u8, idx),
-                WeightDownloadState::NotDownloaded => (4u8, idx),
-            }
-        });
+        indices.sort_by_key(|&idx| (model_sort_rank(&self.weights.weights[idx]), idx));
 
         let header = hstack(12.0)
             .w_full()
@@ -707,93 +699,182 @@ impl AppShell {
         vstack(12.0).w_full().child(header).children(
             indices
                 .into_iter()
-                .map(|idx| self.render_weight_card(idx, &self.weights.weights[idx], cx)),
+                .map(|idx| self.render_weight_card(idx, &self.weights.weights[idx], narrow, cx)),
         )
     }
 
-    /// Renders one weights card showing metadata chips, download/active status, action buttons,
-    /// live progress bar while downloading, and any failure banner.
-    fn render_weight_card(&self, idx: usize, weight: &WeightRecord, cx: &mut Context<Self>) -> Div {
-        let mut chips = vec![weight.format.label().to_string()];
-        if matches!(weight.download, WeightDownloadState::Downloading { .. }) {
-            chips.push("Downloading".to_string());
-        } else {
-            for field in [&weight.parameters, &weight.quantization] {
-                if !field.trim().is_empty() {
-                    chips.push(field.clone());
-                }
-            }
-            if weight.size_bytes > 0 {
-                chips.push(format_bytes(weight.size_bytes));
-            }
-            if !weight.license.trim().is_empty() {
-                chips.push(weight.license.clone());
-            }
+    /// Renders one grouped model card with its header metadata and compact inline variant rows
+    /// (Option B) for downloading, cancelling, deleting, or loading individual quantizations.
+    fn render_weight_card(
+        &self,
+        model_idx: usize,
+        model: &WeightRecord,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut meta_parts = Vec::new();
+        if !model.parameters.trim().is_empty() {
+            meta_parts.push(model.parameters.as_str());
+        }
+        meta_parts.push(model.format.label());
+        if !model.license.trim().is_empty() {
+            meta_parts.push(model.license.as_str());
         }
 
-        let name_row = hstack(8.0)
-            .flex_wrap()
-            .child(bold_label(15.0, theme::TEXT_PRIMARY, weight.name.clone()))
-            .children(chips.into_iter().map(metadata_chip));
+        let shared_repo = shared_model_repo(model);
+        let header = vstack(3.0)
+            .child(
+                hstack(10.0)
+                    .flex_wrap()
+                    .items_baseline()
+                    .child(bold_label(15.0, theme::TEXT_PRIMARY, model.name.clone()))
+                    .child(muted_label(12.5, meta_parts.join(" · "))),
+            )
+            .when_some(shared_repo, |el, repo| {
+                el.child(muted_label(12.5, repo.to_string()))
+            });
 
-        let files_summary = match weight.files.as_slice() {
-            [single] => single.clone(),
-            many => format!("{} files", many.len()),
+        let show_variant_repo = shared_repo.is_none();
+        let rows = vstack(6.0).w_full().children(
+            model
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(variant_idx, variant)| {
+                    self.render_variant_row(
+                        model_idx * 1024 + variant_idx,
+                        variant,
+                        show_variant_repo,
+                        narrow,
+                        cx,
+                    )
+                }),
+        );
+
+        surface_card(12.0).child(header).child(rows)
+    }
+
+    /// Renders one quantization variant row inside a grouped model card.
+    fn render_variant_row(
+        &self,
+        row_key: usize,
+        variant: &WeightVariant,
+        show_repo: bool,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let display_bytes = match variant.download {
+            WeightDownloadState::Downloaded { size_bytes } => size_bytes,
+            _ => variant.size_bytes,
         };
-        let subtitle = match &weight.download {
-            WeightDownloadState::Downloaded { size_bytes } => {
-                let state_str = if weight.active {
-                    "Active in chat"
+        let quant_label = bold_label(13.0, theme::TEXT_PRIMARY, variant.quantization.clone())
+            .when(!narrow, |el| el.min_w(px(76.0)));
+        let size_label = text_label(12.5, theme::TEXT_SECONDARY, format_bytes(display_bytes))
+            .when(!narrow, |el| el.min_w(px(64.0)));
+
+        let status_el = match &variant.download {
+            WeightDownloadState::Downloaded { .. } => {
+                let text = if variant.active {
+                    "Downloaded · Active"
                 } else {
-                    "Ready to load"
+                    "Downloaded"
                 };
-                hstack(7.0)
+                hstack(6.0)
                     .text_size(px(12.5))
                     .text_color(rgb(theme::TEXT_SECONDARY))
                     .child(status_dot(theme::STATUS_READY, 6.0))
-                    .child(format!(
-                        "Downloaded ({}) · {state_str}",
-                        format_bytes(*size_bytes)
-                    ))
+                    .child(text)
             }
-            _ => muted_label(12.5, format!("{} · {files_summary}", weight.repo)),
+            WeightDownloadState::Downloading {
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let pct =
+                    download_progress_percent(*downloaded_bytes, *total_bytes, variant.size_bytes);
+                muted_label(12.5, format!("Downloading {pct}%"))
+            }
+            WeightDownloadState::Failed { .. } => muted_label(12.5, "Download failed"),
+            WeightDownloadState::NotDownloaded => muted_label(12.5, "Not downloaded"),
         };
 
-        let info = vstack(6.0)
+        let info = hstack(if narrow { 8.0 } else { 14.0 })
+            .flex_wrap()
             .flex_1()
-            .min_w(px(220.0))
-            .child(name_row)
-            .child(subtitle);
-        let controls = self.render_weight_controls(idx, WeightControlTarget::Card(weight), cx);
-        let card = surface_card(12.0).child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_start()
-                .justify_between()
-                .gap(px(12.0))
-                .child(info)
-                .child(controls),
-        );
+            .min_w(px(180.0))
+            .child(quant_label)
+            .child(size_label)
+            .child(status_el)
+            .when(show_repo && !variant.repo.trim().is_empty(), |el| {
+                el.child(muted_label(12.0, variant.repo.clone()))
+            });
 
-        // Append the live download progress bar or failure banner beneath the card header when active.
-        match &weight.download {
+        let controls =
+            self.render_weight_controls(row_key, WeightControlTarget::Variant(variant), cx);
+
+        let main_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(info)
+            .child(controls);
+
+        let row = vstack(8.0)
+            .w_full()
+            .px(px(10.0))
+            .py(px(9.0))
+            .rounded(px(8.0))
+            .bg(rgb(theme::BG_CANVAS))
+            .child(main_row);
+
+        match &variant.download {
             WeightDownloadState::Downloading {
                 downloaded_bytes,
                 total_bytes,
                 bytes_per_sec,
-            } => card.child(render_download_progress(
+            } => row.child(render_download_progress(
                 *downloaded_bytes,
                 *total_bytes,
-                weight.size_bytes,
+                variant.size_bytes,
                 *bytes_per_sec,
             )),
-            WeightDownloadState::Failed { message } => card.child(error_banner(message.clone())),
-            _ => card,
+            WeightDownloadState::Failed { message } => row.child(error_banner(message.clone())),
+            _ => row,
         }
     }
+}
+
+/// Computes the display sort priority for a grouped model card based on its highest-priority variant.
+fn model_sort_rank(model: &WeightRecord) -> u8 {
+    model
+        .variants
+        .iter()
+        .map(|variant| match variant.download {
+            WeightDownloadState::Downloading { .. } => 0,
+            WeightDownloadState::Downloaded { .. } if variant.active => 1,
+            WeightDownloadState::Downloaded { .. } => 2,
+            WeightDownloadState::Failed { .. } => 3,
+            WeightDownloadState::NotDownloaded => 4,
+        })
+        .min()
+        .unwrap_or(4)
+}
+
+/// Returns the shared repository string when every variant in `model` belongs to the same repo.
+fn shared_model_repo(model: &WeightRecord) -> Option<&str> {
+    let first = model.variants.first()?.repo.trim();
+    if first.is_empty() {
+        return None;
+    }
+    model
+        .variants
+        .iter()
+        .all(|v| v.repo.trim() == first)
+        .then_some(first)
 }
 
 /// Returns `(display_text, can_expand)` for a cleaned model card summary, clipping cleanly on a

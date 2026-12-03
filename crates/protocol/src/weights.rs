@@ -39,19 +39,28 @@ pub enum WeightDownloadState {
     },
 }
 
+/// One downloadable quantization variant belonging to a grouped [`WeightRecord`] model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightVariant {
+    pub id: String,
+    pub quantization: String,
+    pub repo: String,
+    pub files: Vec<String>,
+    pub size_bytes: u64,
+    pub download: WeightDownloadState,
+    pub active: bool,
+}
+
+/// One grouped weights model entry returned by `GET /api/weights`, containing one or more
+/// selectable quantization [`WeightVariant`]s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightRecord {
     pub id: String,
     pub name: String,
     pub format: WeightsFormat,
     pub parameters: String,
-    pub quantization: String,
     pub license: String,
-    pub repo: String,
-    pub files: Vec<String>,
-    pub size_bytes: u64,
-    pub download: WeightDownloadState,
-    pub active: bool,
+    pub variants: Vec<WeightVariant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

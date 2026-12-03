@@ -20,7 +20,7 @@ use xet::xet_session::{
 };
 
 use crate::{
-    catalog::CatalogWeight,
+    catalog::CatalogVariant,
     hub::{USER_AGENT, hub_http_client, non_empty_trimmed},
     store::{WeightStore, repo_cache_dir},
 };
@@ -204,7 +204,7 @@ async fn probe_one_file(
 /// finalizes blobs plus standard Hugging Face cache symlinks on success.
 pub(crate) async fn download_xet_batch(
     store: &Arc<WeightStore>,
-    entry: &CatalogWeight,
+    entry: &CatalogVariant,
     generation: u64,
     xet_files: &[RemoteFileMeta],
     base_bytes: u64,

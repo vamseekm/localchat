@@ -243,32 +243,18 @@ pub(crate) fn compact_button(
     button_box(id, height_px, pad_x, radius_px, text_size).child(label.into())
 }
 
-/// Renders the green-dot `Active` badge in compact table (`compact = true`) or full card size.
-pub(crate) fn active_badge(compact: bool) -> Div {
-    let (gap, h, pad, r, size, color) = if compact {
-        (6.0, 28.0, 10.0, 6.0, 12.0, theme::STATUS_READY)
-    } else {
-        (7.0, 34.0, 12.0, 8.0, 12.5, theme::TEXT_PRIMARY)
-    };
-    hstack(gap)
-        .h(px(h))
-        .px(px(pad))
-        .rounded(px(r))
+/// Renders the compact green-dot `Active` badge for loaded precision and variant rows.
+pub(crate) fn active_badge() -> Div {
+    hstack(6.0)
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
         .bg(rgb(theme::BG_ELEVATED))
-        .when(!compact, |el| el.border_rgb(theme::BORDER_SUBTLE))
-        .text_size(px(size))
+        .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(color))
+        .text_color(rgb(theme::STATUS_READY))
         .child(status_dot(theme::STATUS_READY, 6.0))
         .child("Active")
-}
-
-/// Renders a compact elevated metadata chip used on Weights catalog cards.
-pub(crate) fn metadata_chip(text: impl Into<SharedString>) -> Div {
-    text_label(11.5, theme::TEXT_SECONDARY, text)
-        .px(px(7.0))
-        .py(px(2.0))
-        .box_style(theme::BG_ELEVATED, theme::BORDER_SUBTLE, 6.0)
 }
 
 /// Renders a pill toggle switch wired to `on_toggle`.

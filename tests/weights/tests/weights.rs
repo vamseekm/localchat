@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -16,7 +16,7 @@ use axum::{
 };
 use protocol::{DownloadHubWeightRequest, HubWeightSort, WeightDownloadState, WeightsFormat};
 use tokio::net::TcpListener;
-use weights::{CatalogWeight, WeightError, WeightStore};
+use weights::{CatalogVariant, CatalogWeight, WeightError, WeightStore};
 
 const COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -66,19 +66,33 @@ fn test_store(cache_dir: &Path, catalog: Vec<CatalogWeight>, endpoint: String) -
     Arc::new(WeightStore::new(cache_dir.to_path_buf(), catalog).with_endpoint(Some(endpoint)))
 }
 
-/// Builds a GGUF [`CatalogWeight`] fixture with standard test defaults.
+/// Builds a single-variant GGUF [`CatalogWeight`] fixture with standard test defaults.
 fn test_weight(id: &str, repo: &str, files: &[&str], size_bytes: u64) -> CatalogWeight {
     CatalogWeight {
         id: id.to_string(),
         name: id.to_string(),
         format: WeightsFormat::Gguf,
         parameters: "0.8B".to_string(),
-        quantization: "Q4_K_M".to_string(),
         license: "Apache 2.0".to_string(),
-        repo: repo.to_string(),
-        files: files.iter().map(|f| (*f).to_string()).collect(),
-        size_bytes,
+        variants: vec![CatalogVariant {
+            id: id.to_string(),
+            quantization: "Q4_K_M".to_string(),
+            repo: repo.to_string(),
+            files: files.iter().map(|f| (*f).to_string()).collect(),
+            size_bytes,
+        }],
     }
+}
+
+/// Finds a [`protocol::WeightVariant`] by variant `id` across all grouped models in `snap`.
+fn find_variant<'a>(
+    snap: &'a protocol::WeightsResponse,
+    weight_id: &str,
+) -> Option<&'a protocol::WeightVariant> {
+    snap.weights
+        .iter()
+        .flat_map(|model| model.variants.iter())
+        .find(|variant| variant.id == weight_id)
 }
 
 /// Polls `cond` every 20 ms until it returns `true`, failing with `msg` after 3 seconds.
@@ -95,11 +109,8 @@ async fn wait_until(msg: &str, mut cond: impl FnMut() -> bool) {
 /// Polls `store.snapshot("")` until `weight_id` reaches `Failed`.
 async fn wait_failed(store: &WeightStore, weight_id: &str) {
     wait_until(&format!("{weight_id} should fail"), || {
-        store
-            .snapshot("")
-            .weights
-            .iter()
-            .any(|w| w.id == weight_id && matches!(w.download, WeightDownloadState::Failed { .. }))
+        find_variant(&store.snapshot(""), weight_id)
+            .is_some_and(|v| matches!(v.download, WeightDownloadState::Failed { .. }))
     })
     .await;
 }
@@ -107,9 +118,8 @@ async fn wait_failed(store: &WeightStore, weight_id: &str) {
 /// Polls `store.snapshot("")` until `weight_id` finishes downloading `size_bytes`.
 async fn wait_downloaded(store: &WeightStore, weight_id: &str, size_bytes: u64) {
     wait_until(&format!("{weight_id} should finish downloading"), || {
-        store.snapshot("").weights.iter().any(|w| {
-            w.id == weight_id && w.download == WeightDownloadState::Downloaded { size_bytes }
-        })
+        find_variant(&store.snapshot(""), weight_id)
+            .is_some_and(|v| v.download == WeightDownloadState::Downloaded { size_bytes })
     })
     .await;
 }
@@ -168,59 +178,29 @@ fn json_route(payload: serde_json::Value) -> MethodRouter {
 }
 
 #[test]
-fn default_catalog_includes_only_gguf_variants_with_unique_identities() {
+fn default_catalog_groups_qwen35_0_8b_variants_under_one_model() {
     let defaults = CatalogWeight::defaults();
-    assert_eq!(defaults.len(), 5);
-    assert!(defaults.iter().all(|w| w.format == WeightsFormat::Gguf));
+    assert_eq!(defaults.len(), 1);
 
-    // Every catalog entry must have a unique ID and unique display name so active-weight matching
-    // and delete protection stay unambiguous across 4-bit and 8-bit variants.
-    let ids: HashSet<&str> = defaults.iter().map(|w| w.id.as_str()).collect();
-    let names: HashSet<&str> = defaults.iter().map(|w| w.name.as_str()).collect();
-    assert_eq!(ids.len(), defaults.len());
-    assert_eq!(names.len(), defaults.len());
+    let model = &defaults[0];
+    assert_eq!(model.id, "qwen3.5-0.8b");
+    assert_eq!(model.name, "Qwen3.5 0.8B");
+    assert_eq!(model.format, WeightsFormat::Gguf);
+    assert_eq!(model.parameters, "0.8B");
+    assert_eq!(model.license, "Apache 2.0");
+    assert_eq!(model.variants.len(), 2);
 
-    let expected = [
-        (
-            "qwen3.5-0.8b-gguf-q4_k_m",
-            "Q4_K_M",
-            "unsloth/Qwen3.5-0.8B-GGUF",
-            "Qwen3.5-0.8B-Q4_K_M.gguf",
-        ),
-        (
-            "qwen3.6-35b-a3b-gguf-ud-q4_k_m",
-            "UD-Q4_K_M",
-            "unsloth/Qwen3.6-35B-A3B-GGUF",
-            "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
-        ),
-        (
-            "qwen3.6-35b-a3b-gguf-q8_0",
-            "Q8_0",
-            "unsloth/Qwen3.6-35B-A3B-GGUF",
-            "Qwen3.6-35B-A3B-Q8_0.gguf",
-        ),
-        (
-            "inkling-2-mini-gguf-ud-q4_k_m",
-            "UD-Q4_K_M",
-            "unsloth/Inkling-2-Mini-GGUF",
-            "Inkling-2-Mini-UD-Q4_K_M.gguf",
-        ),
-        (
-            "inkling-2-mini-gguf-ud-q8_k_xl",
-            "UD-Q8_K_XL",
-            "unsloth/Inkling-2-Mini-GGUF",
-            "Inkling-2-Mini-UD-Q8_K_XL.gguf",
-        ),
-    ];
-    for (id, quant, repo, file) in expected {
-        assert!(defaults.iter().any(|w| {
-            w.id == id
-                && w.format == WeightsFormat::Gguf
-                && w.quantization == quant
-                && w.repo == repo
-                && w.files == vec![file]
-        }));
-    }
+    assert_eq!(model.variants[0].id, "qwen3.5-0.8b-gguf-q4_k_m");
+    assert_eq!(model.variants[0].quantization, "Q4_K_M");
+    assert_eq!(model.variants[0].repo, "unsloth/Qwen3.5-0.8B-GGUF");
+    assert_eq!(model.variants[0].files, vec!["Qwen3.5-0.8B-Q4_K_M.gguf"]);
+    assert_eq!(model.variants[0].size_bytes, 532_517_120);
+
+    assert_eq!(model.variants[1].id, "qwen3.5-0.8b-gguf-q8_0");
+    assert_eq!(model.variants[1].quantization, "Q8_0");
+    assert_eq!(model.variants[1].repo, "unsloth/Qwen3.5-0.8B-GGUF");
+    assert_eq!(model.variants[1].files, vec!["Qwen3.5-0.8B-Q8_0.gguf"]);
+    assert_eq!(model.variants[1].size_bytes, 811_843_840);
 }
 
 #[tokio::test]
@@ -321,7 +301,8 @@ async fn xet_advertised_files_use_direct_xet_token_endpoint_and_clean_up_on_erro
         1,
         "direct Xet download path should request xet-read-token once from the Hub"
     );
-    let WeightDownloadState::Failed { message } = &store.snapshot("").weights[0].download else {
+    let snap = store.snapshot("");
+    let WeightDownloadState::Failed { message } = &snap.weights[0].variants[0].download else {
         panic!("expected Failed state");
     };
     assert!(
@@ -342,17 +323,17 @@ fn weight_store_reuses_preexisting_shared_hf_cache_without_network() {
     );
 
     let mut entry = test_weight("preexisting", "test/preexisting", &["preexisting.gguf"], 19);
-    entry.name = "Preexisting (GGUF)".to_string();
+    entry.name = "Preexisting".to_string();
     let store = WeightStore::new(cache_dir.path().to_path_buf(), vec![entry]);
     let snap = store.snapshot("");
     assert_eq!(
-        snap.weights[0].download,
+        snap.weights[0].variants[0].download,
         WeightDownloadState::Downloaded { size_bytes: 19 }
     );
 
     let gguf = store.resolve_loadable("preexisting").unwrap();
     assert_eq!(gguf.format, WeightsFormat::Gguf);
-    assert_eq!(gguf.name, "Preexisting (GGUF)");
+    assert_eq!(gguf.name, "Preexisting · Q4_K_M");
     assert_eq!(std::fs::read(&gguf.path).unwrap(), b"cached-gguf-payload");
 }
 
@@ -416,7 +397,7 @@ async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
 
     // Active weights cannot be deleted; inactive weights delete both snapshot pointer and blob.
     assert!(matches!(
-        store.delete("fast-weights", "Fast Test"),
+        store.delete("fast-weights", "Fast Test · Q4_K_M"),
         Err(WeightError::Conflict(_))
     ));
     store.delete("fast-weights", "").unwrap();
@@ -436,7 +417,7 @@ async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
     ));
     store.cancel_download("slow-weights").unwrap();
     assert_eq!(
-        store.snapshot("").weights[1].download,
+        store.snapshot("").weights[1].variants[0].download,
         WeightDownloadState::NotDownloaded
     );
     assert!(!blob_path(cache_dir.path(), "test/slow", "slow-etag-sha.incomplete").exists());
@@ -554,25 +535,25 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
 #[tokio::test]
 async fn list_hub_variants_excludes_aux_groups_split_shards_and_sorts_by_size() {
     let mock_hf = spawn_routes([(
-        "/api/models/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main",
+        "/api/models/unsloth/Qwen3.5-0.8B-GGUF/tree/main",
         json_route(serde_json::json!([
-            { "type": "file", "path": "mmproj-BF16.gguf", "size": 902_822_624 },
+            { "type": "file", "path": "mmproj-BF16.gguf", "size": 207_346_528 },
             { "type": "file", "path": "imatrix_unsloth.gguf", "size": 12_000_000 },
             {
                 "type": "file",
-                "path": "BF16/Qwen3.6-35B-A3B-BF16-00002-of-00002.gguf",
-                "size": 19_462_922_752u64,
-                "lfs": { "size": 19_462_922_752u64 }
+                "path": "BF16/Qwen3.5-0.8B-BF16-00002-of-00002.gguf",
+                "size": 516_744_736u64,
+                "lfs": { "size": 516_744_736u64 }
             },
             {
                 "type": "file",
-                "path": "BF16/Qwen3.6-35B-A3B-BF16-00001-of-00002.gguf",
-                "size": 49_913_715_424u64,
-                "lfs": { "size": 49_913_715_424u64 }
+                "path": "BF16/Qwen3.5-0.8B-BF16-00001-of-00002.gguf",
+                "size": 1_000_000_000u64,
+                "lfs": { "size": 1_000_000_000u64 }
             },
-            { "type": "file", "path": "Qwen3.6-35B-A3B-Q8_0.gguf", "size": 36_903_140_320u64 },
-            { "type": "file", "path": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "size": 22_134_528_992u64 },
-            { "type": "file", "path": "Qwen3.6-35B-A3B-IQ2_XXS.gguf", "size": 10_756_586_464u64 },
+            { "type": "file", "path": "Qwen3.5-0.8B-Q8_0.gguf", "size": 811_843_840u64 },
+            { "type": "file", "path": "Qwen3.5-0.8B-Q4_K_M.gguf", "size": 532_517_120u64 },
+            { "type": "file", "path": "Qwen3.5-0.8B-UD-IQ2_XXS.gguf", "size": 338_227_456u64 },
             { "type": "file", "path": "broken/model-00001-of-00003.gguf", "size": 1_000 }
         ])),
     )])
@@ -582,15 +563,15 @@ async fn list_hub_variants_excludes_aux_groups_split_shards_and_sorts_by_size() 
     // Pre-cache Q8_0 locally so its live status reflects Downloaded.
     seed_hf_cached_file(
         cache_dir.path(),
-        "unsloth/Qwen3.6-35B-A3B-GGUF",
-        "Qwen3.6-35B-A3B-Q8_0.gguf",
+        "unsloth/Qwen3.5-0.8B-GGUF",
+        "Qwen3.5-0.8B-Q8_0.gguf",
         "q8-etag",
         b"cached-q8-bytes",
     );
 
     let store = test_store(cache_dir.path(), CatalogWeight::defaults(), mock_hf);
     let files = store
-        .list_hub_variants(&["unsloth/Qwen3.6-35B-A3B-GGUF".to_string()], None)
+        .list_hub_variants(&["unsloth/Qwen3.5-0.8B-GGUF".to_string()], None)
         .await
         .unwrap();
 
@@ -599,14 +580,13 @@ async fn list_hub_variants_excludes_aux_groups_split_shards_and_sorts_by_size() 
         .iter()
         .map(|v| v.quantization.as_str())
         .collect();
-    assert_eq!(quants, vec!["IQ2_XXS", "UD-Q4_K_M", "Q8_0", "BF16"]);
+    assert_eq!(quants, vec!["UD-IQ2_XXS", "Q4_K_M", "Q8_0", "BF16"]);
 
-    // Matching built-in entry reuses its canonical built-in catalog ID.
-    assert_eq!(
-        files.variants[1].weight_id,
-        "qwen3.6-35b-a3b-gguf-ud-q4_k_m"
-    );
-    assert_eq!(files.variants[2].weight_id, "qwen3.6-35b-a3b-gguf-q8_0");
+    // Built-in starter precisions reuse canonical catalog IDs while other precisions get
+    // deterministic dynamic IDs.
+    assert!(files.variants[0].weight_id.starts_with("hf--"));
+    assert_eq!(files.variants[1].weight_id, "qwen3.5-0.8b-gguf-q4_k_m");
+    assert_eq!(files.variants[2].weight_id, "qwen3.5-0.8b-gguf-q8_0");
     assert!(matches!(
         files.variants[2].download,
         WeightDownloadState::Downloaded { size_bytes: 15 }
@@ -616,14 +596,11 @@ async fn list_hub_variants_excludes_aux_groups_split_shards_and_sorts_by_size() 
     assert_eq!(
         files.variants[3].files,
         vec![
-            "BF16/Qwen3.6-35B-A3B-BF16-00001-of-00002.gguf".to_string(),
-            "BF16/Qwen3.6-35B-A3B-BF16-00002-of-00002.gguf".to_string(),
+            "BF16/Qwen3.5-0.8B-BF16-00001-of-00002.gguf".to_string(),
+            "BF16/Qwen3.5-0.8B-BF16-00002-of-00002.gguf".to_string(),
         ]
     );
-    assert_eq!(
-        files.variants[3].size_bytes,
-        49_913_715_424 + 19_462_922_752
-    );
+    assert_eq!(files.variants[3].size_bytes, 1_000_000_000 + 516_744_736);
 }
 
 #[tokio::test]
@@ -667,30 +644,37 @@ async fn custom_hub_download_persists_across_restart_and_cleans_up_on_cancel_and
 
     wait_downloaded(&store, &started_id, payload.len() as u64).await;
 
-    // Simulate restart with an empty built-in catalog: cached custom GGUF is rediscovered with the same ID.
+    // Simulate restart with an empty built-in catalog: cached custom GGUF is rediscovered as one
+    // grouped model with the same variant ID.
     let restarted = test_store(cache_dir.path(), vec![], mock_hf);
     let restarted_snap = restarted.snapshot("");
     assert_eq!(restarted_snap.weights.len(), 1);
-    assert_eq!(restarted_snap.weights[0].id, started_id);
-    assert_eq!(restarted_snap.weights[0].quantization, "Q4_K_M");
+    assert_eq!(restarted_snap.weights[0].name, "Demo 3B");
+    assert_eq!(restarted_snap.weights[0].variants.len(), 1);
+    assert_eq!(restarted_snap.weights[0].variants[0].id, started_id);
+    assert_eq!(restarted_snap.weights[0].variants[0].quantization, "Q4_K_M");
     let resolved = restarted.resolve_loadable(&started_id).unwrap();
     assert_eq!(std::fs::read(&resolved.path).unwrap(), payload);
 
-    // Start a slow custom download and cancel it: dynamic entry disappears cleanly.
+    // Start a second quantization for the same model: both variants group under one model card.
     let slow_id = restarted
         .start_hub_download(&demo_req("Demo-3B-Q8_0.gguf", 51_200, "Q8_0", None))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    restarted.cancel_download(&slow_id).unwrap();
-    assert!(
-        restarted
-            .snapshot("")
-            .weights
-            .iter()
-            .all(|w| w.id != slow_id)
-    );
+    let grouped_snap = restarted.snapshot(&resolved.name);
+    assert_eq!(grouped_snap.weights.len(), 1);
+    assert_eq!(grouped_snap.weights[0].variants.len(), 2);
+    assert!(grouped_snap.weights[0].variants[0].active);
+    assert!(!grouped_snap.weights[0].variants[1].active);
 
-    // Deleting the downloaded custom entry removes it from both disk and snapshot.
+    // Cancelling the second quantization drops only that variant while preserving the model card.
+    restarted.cancel_download(&slow_id).unwrap();
+    let after_cancel = restarted.snapshot("");
+    assert_eq!(after_cancel.weights.len(), 1);
+    assert_eq!(after_cancel.weights[0].variants.len(), 1);
+    assert!(find_variant(&after_cancel, &slow_id).is_none());
+
+    // Deleting the last remaining variant removes the custom model from both disk and snapshot.
     restarted.delete(&started_id, "").unwrap();
     assert!(restarted.snapshot("").weights.is_empty());
     assert!(!resolved.path.exists());
@@ -787,4 +771,39 @@ async fn list_hub_variants_merges_multiple_uploaders_and_fetches_cleaned_model_c
     assert!(!card.summary.contains("<div>"));
     assert!(!card.summary.contains("license: gemma"));
     assert!(!card.summary.contains("badge"));
+}
+
+#[tokio::test]
+async fn custom_quantization_for_builtin_model_merges_into_same_model_group() {
+    let payload = b"qwen-q5-gguf-payload".to_vec();
+    let mock_hf = spawn_routes([(
+        "/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q5_K_M.gguf",
+        static_file_route("qwen-q5-etag", payload.clone()),
+    )])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let store = test_store(cache_dir.path(), CatalogWeight::defaults(), mock_hf);
+
+    let custom_id = store
+        .start_hub_download(&DownloadHubWeightRequest {
+            repo: "unsloth/Qwen3.5-0.8B-GGUF".to_string(),
+            display_name: Some("Qwen3.5 0.8B".to_string()),
+            files: vec!["Qwen3.5-0.8B-Q5_K_M.gguf".to_string()],
+            size_bytes: 590_057_728,
+            quantization: Some("Q5_K_M".to_string()),
+            license: Some("Apache 2.0".to_string()),
+        })
+        .unwrap();
+    wait_downloaded(&store, &custom_id, payload.len() as u64).await;
+
+    let snap = store.snapshot("");
+    assert_eq!(snap.weights.len(), 1);
+    assert_eq!(snap.weights[0].name, "Qwen3.5 0.8B");
+    let quants: Vec<&str> = snap.weights[0]
+        .variants
+        .iter()
+        .map(|v| v.quantization.as_str())
+        .collect();
+    assert_eq!(quants, vec!["Q4_K_M", "Q5_K_M", "Q8_0"]);
 }

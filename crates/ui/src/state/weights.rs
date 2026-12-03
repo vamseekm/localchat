@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use protocol::{
     HubWeightCard, HubWeightFilesResponse, HubWeightGroup, HubWeightSearchResponse, HubWeightSort,
-    HubWeightVariant, WeightDownloadState, WeightRecord, WeightsResponse,
+    HubWeightVariant, WeightDownloadState, WeightRecord, WeightVariant, WeightsResponse,
 };
 
 use super::navigation::LoadStatus;
@@ -84,21 +84,34 @@ impl WeightsState {
             .any(|action| *action == WeightAction::Loading)
     }
 
-    /// Returns `true` if at least one weights entry in the catalog is currently downloading.
-    pub fn has_active_downloads(&self) -> bool {
-        self.weights
-            .iter()
-            .any(|weight| matches!(weight.download, WeightDownloadState::Downloading { .. }))
+    /// Iterates over every [`WeightVariant`] across all grouped models in the loaded catalog.
+    pub fn variants(&self) -> impl Iterator<Item = &WeightVariant> {
+        self.weights.iter().flat_map(|model| model.variants.iter())
     }
 
-    /// Finds the display name and cached status for `weight_id` from the loaded catalog.
+    /// Returns `true` if at least one weights variant in the catalog is currently downloading.
+    pub fn has_active_downloads(&self) -> bool {
+        self.variants()
+            .any(|variant| matches!(variant.download, WeightDownloadState::Downloading { .. }))
+    }
+
+    /// Finds the display name (`Model · Quantization`) and cached status for `weight_id` from the
+    /// loaded grouped catalog.
     pub fn describe_weight(&self, weight_id: &str) -> Option<WeightSummary> {
-        self.weights.iter().find(|w| w.id == weight_id).map(|w| {
-            let cached = matches!(w.download, WeightDownloadState::Downloaded { .. });
-            WeightSummary {
-                name: w.name.clone(),
-                cached,
-            }
+        self.weights.iter().find_map(|model| {
+            model
+                .variants
+                .iter()
+                .find(|v| v.id == weight_id)
+                .map(|variant| {
+                    let cached = matches!(variant.download, WeightDownloadState::Downloaded { .. });
+                    let name = if variant.quantization.trim().is_empty() {
+                        model.name.clone()
+                    } else {
+                        format!("{} · {}", model.name, variant.quantization)
+                    };
+                    WeightSummary { name, cached }
+                })
         })
     }
 }
@@ -369,7 +382,8 @@ impl WeightsSearchState {
     pub fn sync_from_weights(&mut self, weights: &[WeightRecord]) {
         let live_by_id: HashMap<&str, &WeightDownloadState> = weights
             .iter()
-            .map(|weight| (weight.id.as_str(), &weight.download))
+            .flat_map(|model| model.variants.iter())
+            .map(|variant| (variant.id.as_str(), &variant.download))
             .collect();
         for state in self.details_by_group.values_mut() {
             let GroupDetailState::Loaded { variants, .. } = state else {

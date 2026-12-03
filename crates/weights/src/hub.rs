@@ -966,6 +966,22 @@ fn strip_gguf_ext(path: &str) -> Option<&str> {
         .then(|| &path[..split_at])
 }
 
+/// Converts `text` into a lowercase ASCII hyphen-delimited slug capped at `max_len` bytes.
+pub(crate) fn ascii_slug(text: &str, max_len: usize) -> String {
+    let mut slug = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+        if slug.len() >= max_len {
+            break;
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
 /// Derives a deterministic, URL-safe custom weights ID (`hf--<slug>--<hash8>`) from `(repo, files)`
 /// so custom downloads stay stable across app restarts and startup auto-restore.
 pub(crate) fn deterministic_weight_id(repo: &str, files: &[String], quantization: &str) -> String {
@@ -981,22 +997,8 @@ pub(crate) fn deterministic_weight_id(repo: &str, files: &[String], quantization
         mix(file.as_bytes());
     }
 
-    let mut slug = String::new();
-    for ch in format!("{repo}-{quantization}").chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-        } else if !slug.is_empty() && !slug.ends_with('-') {
-            slug.push('-');
-        }
-        if slug.len() >= 48 {
-            break;
-        }
-    }
-    format!(
-        "hf--{}--{:08x}",
-        slug.trim_matches('-'),
-        (hash ^ (hash >> 32)) as u32
-    )
+    let slug = ascii_slug(&format!("{repo}-{quantization}"), 48);
+    format!("hf--{slug}--{:08x}", (hash ^ (hash >> 32)) as u32)
 }
 
 /// Returns the trimmed string slice when `value` is present and non-empty.

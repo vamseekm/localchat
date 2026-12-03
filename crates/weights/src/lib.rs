@@ -2,8 +2,8 @@
 //! and the standard shared Hugging Face Hub cache (`HF_HUB_CACHE` / `$HF_HOME/hub` /
 //! `~/.cache/huggingface/hub`).
 //!
-//! Exports [`CatalogWeight`], [`ResolvedWeights`], [`WeightStore`], and [`WeightError`] with zero
-//! HTTP-server or UI dependencies.
+//! Exports [`CatalogVariant`], [`CatalogWeight`], [`ResolvedWeights`], [`WeightStore`], and
+//! [`WeightError`] with zero HTTP-server or UI dependencies.
 
 mod catalog;
 mod download_job;
@@ -15,7 +15,7 @@ mod resolved;
 mod store;
 mod xet;
 
-pub use catalog::CatalogWeight;
+pub use catalog::{CatalogVariant, CatalogWeight};
 pub use error::WeightError;
 pub use resolved::ResolvedWeights;
 pub use store::WeightStore;

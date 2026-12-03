@@ -25,7 +25,7 @@ Design and interaction reference: [`../references/ui-guide.md`](../references/ui
   - `weights.rs`: `WeightsState`, `WeightAction`, `WeightSummary`, `WeightsSearchState`, `HubSearchStatus`, `GroupDetailState`, `format_bytes`, `format_compact_count`, `format_context_length`, `format_speed`, `download_progress_ratio`, `download_progress_percent`.
   - `settings.rs`: `SettingsState`, `SettingsSaveState`, `ToggleSettingField`.
 - `src/input/` (`mod.rs` facade; `editing.rs`, `ime.rs`, `element.rs`): minimal `EntityInputHandler` text input (`PromptInput`) supporting typing, `set_text`, cursor movement, selection, clipboard, `Enter` submit, and `Escape` cancel.
-- `src/components/` (`mod.rs` facade; `primitives.rs`): reusable GPUI building blocks (cards, buttons, error banners, status dots, metadata chips, pill switches, `StepperConfig` numeric steppers, and centered page scroll containers).
+- `src/components/` (`mod.rs` facade; `primitives.rs`): reusable GPUI building blocks (cards, buttons, error banners, status dots, pill switches, `StepperConfig` numeric steppers, and centered page scroll containers).
 - `src/screens/` (`mod.rs` facade): exports `AppShell` and groups each screen's actions and rendering together:
   - `shell.rs`: thin `AppShell` owning shared state, inputs, browser URL routing (`/chat`, `/chat/{id}`, `/weights`, `/settings` with `popstate` sync), page switching, startup restore, weights-status polling (`GET /api/weights/status`), separate read/mutation task slots with request generation guards, and top-level `Render`.
   - `topbar.rs`: top navigation bar, sidebar toggle, and connection status pill.

@@ -9,13 +9,14 @@ use garde::Validate;
 use hf_hub::HFClient;
 use protocol::{
     DownloadHubWeightRequest, HubWeightFilesResponse, HubWeightSearchResponse, HubWeightSort,
-    HubWeightVariant, WeightDownloadState, WeightRecord, WeightsFormat, WeightsResponse,
+    HubWeightVariant, WeightDownloadState, WeightRecord, WeightVariant, WeightsFormat,
+    WeightsResponse,
 };
 use tokio::task::AbortHandle;
 use xet::xet_session::XetSession;
 
 use crate::{
-    catalog::CatalogWeight,
+    catalog::{CatalogVariant, CatalogWeight, VariantEntry, model_group_id, model_group_key},
     download_job::{ActiveDownload, DownloadJob, DownloadJobState},
     downloader::run_download_task,
     error::WeightError,
@@ -33,7 +34,7 @@ pub struct WeightStore {
     cache_dir: PathBuf,
     endpoint: Option<String>,
     catalog: Vec<CatalogWeight>,
-    dynamic: Mutex<HashMap<String, CatalogWeight>>,
+    dynamic: Mutex<HashMap<String, VariantEntry>>,
     jobs: Mutex<HashMap<String, DownloadJob>>,
     next_generation: AtomicU64,
 }
@@ -196,7 +197,7 @@ impl WeightStore {
                     .first()
                     .map_or_else(|| "GGUF".to_string(), |f| extract_quantization(f))
             });
-        let entry = CatalogWeight::custom_gguf(
+        let entry = VariantEntry::custom_gguf(
             request.repo.clone(),
             request.display_name.as_deref(),
             quantization,
@@ -206,7 +207,7 @@ impl WeightStore {
             request.files.clone(),
             request.size_bytes,
         );
-        let id = entry.id.clone();
+        let id = entry.variant.id.clone();
         self.lock_dynamic().insert(id.clone(), entry);
 
         if let Err(err) = self.start_download(&id) {
@@ -217,39 +218,83 @@ impl WeightStore {
         Ok(id)
     }
 
-    /// Builds a [`WeightsResponse`] reflecting in-flight download jobs, files present in the
-    /// shared Hugging Face cache without making network requests, and which entry matches
-    /// `active_weights_name`.
+    /// Builds a [`WeightsResponse`] grouping built-in and custom variants by model, reflecting
+    /// in-flight download jobs, files present in the shared Hugging Face cache without network
+    /// requests, and which variant matches `active_weights_name`.
     ///
     /// # Panics
-    /// Panics if the internal download jobs mutex is poisoned.
+    /// Panics if internal store mutexes are poisoned.
     pub fn snapshot(&self, active_weights_name: &str) -> WeightsResponse {
-        // Discover any newly cached custom GGUFs and snapshot all entries before locking jobs.
+        // Discover any newly cached custom GGUFs and clone dynamic entries before locking jobs.
         self.sync_cached_dynamic_entries();
-        let entries = self.all_entries();
+        let mut custom: Vec<VariantEntry> = self.lock_dynamic().values().cloned().collect();
+        custom.sort_by(|a, b| {
+            a.model_name
+                .cmp(&b.model_name)
+                .then_with(|| a.variant.id.cmp(&b.variant.id))
+        });
 
-        // Combine in-flight download job state with offline local HF cache checks for every entry.
         let jobs = self.lock_jobs();
-        let weights = entries
-            .into_iter()
-            .map(|entry| {
-                let download = self.download_state_for(&jobs, &entry.id, &entry.repo, &entry.files);
-                let active = active_weights_name == entry.name;
-                WeightRecord {
-                    id: entry.id,
-                    name: entry.name,
-                    format: entry.format,
-                    parameters: entry.parameters,
-                    quantization: entry.quantization,
-                    license: entry.license,
-                    repo: entry.repo,
-                    files: entry.files,
-                    size_bytes: entry.size_bytes,
-                    download,
-                    active,
+        let build_variant = |variant: &CatalogVariant, active_label: &str| WeightVariant {
+            id: variant.id.clone(),
+            quantization: variant.quantization.clone(),
+            repo: variant.repo.clone(),
+            files: variant.files.clone(),
+            size_bytes: variant.size_bytes,
+            download: self.download_state_for(&jobs, &variant.id, &variant.repo, &variant.files),
+            active: active_weights_name == active_label,
+        };
+
+        let mut weights: Vec<WeightRecord> = Vec::new();
+        let mut group_index: HashMap<String, usize> = HashMap::new();
+
+        for model in &self.catalog {
+            let variants = model
+                .variants
+                .iter()
+                .map(|variant| build_variant(variant, &model.active_label(variant)))
+                .collect();
+            let key = model_group_key(&model.name);
+            group_index.insert(key, weights.len());
+            weights.push(WeightRecord {
+                id: model.id.clone(),
+                name: model.name.clone(),
+                format: model.format,
+                parameters: model.parameters.clone(),
+                license: model.license.clone(),
+                variants,
+            });
+        }
+
+        for entry in custom {
+            let wire_variant = build_variant(&entry.variant, &entry.active_label);
+            let key = model_group_key(&entry.model_name);
+            if let Some(&idx) = group_index.get(&key) {
+                if weights[idx].license.is_empty() && !entry.license.is_empty() {
+                    weights[idx].license = entry.license;
                 }
-            })
-            .collect();
+                weights[idx].variants.push(wire_variant);
+            } else {
+                group_index.insert(key, weights.len());
+                weights.push(WeightRecord {
+                    id: model_group_id(&entry.model_name),
+                    name: entry.model_name,
+                    format: entry.format,
+                    parameters: String::new(),
+                    license: entry.license,
+                    variants: vec![wire_variant],
+                });
+            }
+        }
+
+        for model in &mut weights {
+            model.variants.sort_by(|a, b| {
+                a.size_bytes
+                    .cmp(&b.size_bytes)
+                    .then_with(|| a.quantization.cmp(&b.quantization))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
 
         WeightsResponse {
             weights_dir: self.cache_dir.display().to_string(),
@@ -270,9 +315,10 @@ impl WeightStore {
     /// # Panics
     /// Panics if called outside a Tokio runtime or if internal job locks are poisoned.
     pub fn start_download(self: &Arc<Self>, weight_id: &str) -> Result<(), WeightError> {
-        // Validate the catalog entry and register a new job generation (no-op if already cached or active).
-        let entry = self.find_catalog(weight_id)?;
-        let Some(generation) = self.begin_download_job(&entry)? else {
+        // Validate the variant entry and register a new job generation (no-op if already cached or active).
+        let entry = self.find_variant(weight_id)?;
+        let variant = entry.variant;
+        let Some(generation) = self.begin_download_job(&variant)? else {
             return Ok(());
         };
 
@@ -280,18 +326,18 @@ impl WeightStore {
         let client = match self.build_hf_client() {
             Ok(client) => client,
             Err(err) => {
-                self.lock_jobs().remove(&entry.id);
+                self.lock_jobs().remove(&variant.id);
                 return Err(err);
             }
         };
 
         // Spawn the background download task and attach its abort handle for cancellation.
         let store = Arc::clone(self);
-        let entry_for_task = entry.clone();
+        let variant_id = variant.id.clone();
         let join = tokio::spawn(async move {
-            run_download_task(store, client, entry_for_task, generation).await;
+            run_download_task(store, client, variant, generation).await;
         });
-        self.attach_abort_handle(&entry.id, generation, join.abort_handle());
+        self.attach_abort_handle(&variant_id, generation, join.abort_handle());
         Ok(())
     }
 
@@ -304,8 +350,8 @@ impl WeightStore {
     /// # Panics
     /// Panics if the internal download jobs mutex is poisoned.
     pub fn cancel_download(&self, weight_id: &str) -> Result<(), WeightError> {
-        let entry = self.find_catalog(weight_id)?;
-        let repo_ids = self.entry_ids_for_repo(&entry.repo);
+        let entry = self.find_variant(weight_id)?;
+        let repo_ids = self.entry_ids_for_repo(&entry.variant.repo);
         let (abort, xet_session, should_cleanup) = {
             let mut jobs = self.lock_jobs();
             let (abort, xet_session) = match jobs.remove(weight_id).map(|job| job.state) {
@@ -329,7 +375,7 @@ impl WeightStore {
         }
         // Only remove repo-level `.incomplete` blobs when no sibling entry from the same repo is active.
         if should_cleanup {
-            cleanup_blobs_incomplete(&repo_cache_dir(&self.cache_dir, &entry.repo));
+            cleanup_blobs_incomplete(&repo_cache_dir(&self.cache_dir, &entry.variant.repo));
         }
         self.remove_dynamic_if_uncached(weight_id);
         Ok(())
@@ -346,30 +392,30 @@ impl WeightStore {
     /// Panics if the internal download jobs mutex is poisoned.
     pub fn resolve_loadable(&self, weight_id: &str) -> Result<ResolvedWeights, WeightError> {
         // Guard against unknown entries, in-flight downloads, and uncached checkpoints.
-        let entry = self.find_catalog(weight_id)?;
+        let entry = self.find_variant(weight_id)?;
         if is_job_downloading(&self.lock_jobs(), weight_id) {
             return Err(WeightError::Conflict(
                 "Wait for the download to finish before loading these weights.".to_string(),
             ));
         }
         let rev_dir = self
-            .cached_snapshot_dir(&entry.repo, &entry.files)
+            .cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
             .ok_or_else(|| {
                 WeightError::Conflict(
                     "Download these weights before loading them in chat.".to_string(),
                 )
             })?;
 
-        // Resolve the entry's cached `.gguf` checkpoint file inside the snapshot directory.
+        // Resolve the variant's cached `.gguf` checkpoint file inside the snapshot directory.
         let WeightsFormat::Gguf = entry.format;
-        let filename = entry.files.first().ok_or_else(|| {
+        let filename = entry.variant.files.first().ok_or_else(|| {
             WeightError::Internal(format!(
-                "Catalog entry `{}` has no GGUF file configured.",
-                entry.id
+                "Catalog variant `{}` has no GGUF file configured.",
+                entry.variant.id
             ))
         })?;
         Ok(ResolvedWeights {
-            name: entry.name,
+            name: entry.active_label,
             format: entry.format,
             path: rev_dir.join(filename),
         })
@@ -387,8 +433,8 @@ impl WeightStore {
     /// Panics if the internal download jobs mutex is poisoned.
     pub fn delete(&self, weight_id: &str, active_weights_name: &str) -> Result<(), WeightError> {
         // Block deletion when the weights are currently loaded in chat or actively downloading.
-        let entry = self.find_catalog(weight_id)?;
-        if active_weights_name == entry.name {
+        let entry = self.find_variant(weight_id)?;
+        if active_weights_name == entry.active_label {
             return Err(WeightError::Conflict(
                 "Cannot delete the weights currently loaded in chat.".to_string(),
             ));
@@ -405,10 +451,10 @@ impl WeightStore {
 
         // Remove cached snapshot pointers, unreferenced blobs, and leftover `.incomplete` files
         // when no sibling download in the same repo is active.
-        for filename in &entry.files {
-            delete_cached_file(&self.cache_dir, &entry.repo, filename)?;
+        for filename in &entry.variant.files {
+            delete_cached_file(&self.cache_dir, &entry.variant.repo, filename)?;
         }
-        self.cleanup_repo_incomplete_if_idle(&entry.repo);
+        self.cleanup_repo_incomplete_if_idle(&entry.variant.repo);
         self.lock_dynamic().remove(weight_id);
         Ok(())
     }
@@ -419,7 +465,7 @@ impl WeightStore {
     }
 
     /// Locks the dynamically registered custom weights map (panics if poisoned).
-    fn lock_dynamic(&self) -> MutexGuard<'_, HashMap<String, CatalogWeight>> {
+    fn lock_dynamic(&self) -> MutexGuard<'_, HashMap<String, VariantEntry>> {
         self.dynamic.lock().expect("dynamic weights lock poisoned")
     }
 
@@ -439,14 +485,16 @@ impl WeightStore {
             .map_err(|err| WeightError::Internal(format!("Failed to build HF client: {err}")))
     }
 
-    /// Looks up a built-in or dynamic weights entry by `weight_id`, refreshing local cache
+    /// Looks up a built-in or dynamic variant entry by `weight_id`, refreshing local cache
     /// discovery once on miss so externally cached custom GGUFs still resolve.
     ///
     /// # Errors
     /// Returns [`WeightError::NotFound`] if `weight_id` is neither built-in nor discovered locally.
-    fn find_catalog(&self, weight_id: &str) -> Result<CatalogWeight, WeightError> {
-        if let Some(entry) = self.catalog.iter().find(|entry| entry.id == weight_id) {
-            return Ok(entry.clone());
+    fn find_variant(&self, weight_id: &str) -> Result<VariantEntry, WeightError> {
+        for model in &self.catalog {
+            if let Some(variant) = model.variants.iter().find(|v| v.id == weight_id) {
+                return Ok(model.variant_entry(variant));
+            }
         }
         if let Some(entry) = self.lock_dynamic().get(weight_id).cloned() {
             return Ok(entry);
@@ -458,11 +506,10 @@ impl WeightStore {
             .ok_or_else(|| WeightError::NotFound(format!("Unknown weights `{weight_id}`")))
     }
 
-    /// Finds a built-in catalog entry matching `(repo, files)`.
-    fn find_catalog_by_repo_files(&self, repo: &str, files: &[String]) -> Option<&CatalogWeight> {
-        self.catalog
-            .iter()
-            .find(|entry| entry.repo == repo && entry.files == files)
+    /// Finds a built-in catalog variant matching `(repo, files)`.
+    fn find_catalog_by_repo_files(&self, repo: &str, files: &[String]) -> Option<&CatalogVariant> {
+        catalog_variants(&self.catalog)
+            .find(|variant| variant.repo == repo && variant.files == files)
     }
 
     /// Computes wire download state for one entry from tracked `jobs` or offline HF cache inspection.
@@ -484,28 +531,17 @@ impl WeightStore {
         }
     }
 
-    /// Returns all built-in catalog entries followed by sorted dynamic custom entries.
-    fn all_entries(&self) -> Vec<CatalogWeight> {
-        let mut entries = self.catalog.clone();
-        let mut custom: Vec<CatalogWeight> = self.lock_dynamic().values().cloned().collect();
-        custom.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        entries.extend(custom);
-        entries
-    }
-
-    /// Collects all built-in and dynamic entry IDs belonging to `repo` without holding `jobs`.
+    /// Collects all built-in and dynamic variant IDs belonging to `repo` without holding `jobs`.
     fn entry_ids_for_repo(&self, repo: &str) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .catalog
-            .iter()
-            .filter(|entry| entry.repo == repo)
-            .map(|entry| entry.id.clone())
+        let mut ids: Vec<String> = catalog_variants(&self.catalog)
+            .filter(|variant| variant.repo == repo)
+            .map(|variant| variant.id.clone())
             .collect();
         ids.extend(
             self.lock_dynamic()
                 .values()
-                .filter(|entry| entry.repo == repo)
-                .map(|entry| entry.id.clone()),
+                .filter(|entry| entry.variant.repo == repo)
+                .map(|entry| entry.variant.id.clone()),
         );
         ids
     }
@@ -515,7 +551,7 @@ impl WeightStore {
         let entry = self.lock_dynamic().get(weight_id).cloned();
         if let Some(entry) = entry
             && self
-                .cached_snapshot_dir(&entry.repo, &entry.files)
+                .cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
                 .is_none()
         {
             self.lock_dynamic().remove(weight_id);
@@ -534,7 +570,7 @@ impl WeightStore {
             active_job_ids.contains(id)
                 || discovered.contains_key(id)
                 || self
-                    .cached_snapshot_dir(&entry.repo, &entry.files)
+                    .cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
                     .is_some()
         });
         // Add newly discovered cached custom GGUFs without overwriting richer in-session metadata.
@@ -562,7 +598,7 @@ impl WeightStore {
     ///
     /// # Panics
     /// Panics if the internal jobs mutex is poisoned.
-    fn begin_download_job(&self, entry: &CatalogWeight) -> Result<Option<u64>, WeightError> {
+    fn begin_download_job(&self, entry: &CatalogVariant) -> Result<Option<u64>, WeightError> {
         // Skip spawning a download when all required files already exist in the local HF cache.
         if self
             .cached_snapshot_dir(&entry.repo, &entry.files)
@@ -840,12 +876,17 @@ fn cached_repo_dirs(cache_dir: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// Iterates over every [`CatalogVariant`] across all models in `catalog`.
+fn catalog_variants(catalog: &[CatalogWeight]) -> impl Iterator<Item = &CatalogVariant> {
+    catalog.iter().flat_map(|model| model.variants.iter())
+}
+
 /// Scans `cache_dir/models--<owner>--<name>` directories for cached GGUF weights outside `catalog`
 /// so custom Hugging Face downloads survive server restarts without external metadata files.
 fn discover_cached_dynamic_entries(
     cache_dir: &Path,
     catalog: &[CatalogWeight],
-) -> HashMap<String, CatalogWeight> {
+) -> HashMap<String, VariantEntry> {
     let mut found = HashMap::new();
     for (repo, repo_path) in cached_repo_dirs(cache_dir) {
         let mut seen = HashMap::new();
@@ -856,13 +897,12 @@ fn discover_cached_dynamic_entries(
             continue;
         }
         for grouped in group_gguf_entries(seen.into_iter().collect()) {
-            if catalog
-                .iter()
-                .any(|entry| entry.repo == repo && entry.files == grouped.files)
+            if catalog_variants(catalog)
+                .any(|variant| variant.repo == repo && variant.files == grouped.files)
             {
                 continue;
             }
-            let entry = CatalogWeight::custom_gguf(
+            let entry = VariantEntry::custom_gguf(
                 repo.clone(),
                 None,
                 grouped.quantization,
@@ -870,7 +910,7 @@ fn discover_cached_dynamic_entries(
                 grouped.files,
                 grouped.size_bytes,
             );
-            found.insert(entry.id.clone(), entry);
+            found.insert(entry.variant.id.clone(), entry);
         }
     }
     found

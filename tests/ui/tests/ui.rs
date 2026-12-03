@@ -2,7 +2,8 @@ use protocol::{
     Conversation, ConversationSummary, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, EngineStatus,
     HubWeightCard, HubWeightFilesResponse, HubWeightGroup, HubWeightSearchResponse, HubWeightSort,
     HubWeightSource, HubWeightVariant, Role, Settings, StoredMessage, StreamEvent,
-    WeightDownloadState, WeightHealthResponse, WeightRecord, WeightsFormat, WeightsResponse,
+    WeightDownloadState, WeightHealthResponse, WeightRecord, WeightVariant, WeightsFormat,
+    WeightsResponse,
 };
 use ui::{
     client::{SseChunkParser, endpoint_url},
@@ -28,24 +29,27 @@ fn summary(id: &str, title: &str, message_count: u64, ts: i64) -> ConversationSu
     }
 }
 
-/// Builds an active-downloading [`WeightRecord`] fixture.
-fn dl_record(id: &str, name: &str, size: u64, done: u64, bps: u64) -> WeightRecord {
+/// Builds a grouped [`WeightRecord`] fixture containing one active-downloading [`WeightVariant`].
+fn dl_record(id: &str, name: &str, quant: &str, size: u64, done: u64, bps: u64) -> WeightRecord {
     WeightRecord {
-        id: id.into(),
+        id: format!("model--{id}"),
         name: name.into(),
         format: WeightsFormat::Gguf,
-        parameters: String::new(),
-        quantization: "Q4_K_M".into(),
+        parameters: "0.8B".into(),
         license: "Apache 2.0".into(),
-        repo: format!("org/{id}"),
-        files: vec![format!("{id}.gguf")],
-        size_bytes: size,
-        download: WeightDownloadState::Downloading {
-            downloaded_bytes: done,
-            total_bytes: Some(size),
-            bytes_per_sec: bps,
-        },
-        active: false,
+        variants: vec![WeightVariant {
+            id: id.into(),
+            quantization: quant.into(),
+            repo: format!("org/{id}"),
+            files: vec![format!("{id}.gguf")],
+            size_bytes: size,
+            download: WeightDownloadState::Downloading {
+                downloaded_bytes: done,
+                total_bytes: Some(size),
+                bytes_per_sec: bps,
+            },
+            active: false,
+        }],
     }
 }
 
@@ -372,18 +376,18 @@ fn weights_state_tracks_active_downloads_and_formats_progress() {
     assert_eq!(weights.load_status, LoadStatus::Failed);
 
     let id = "qwen3.5-0.8b-gguf-q4_k_m";
-    let name = "Qwen3.5 0.8B (GGUF)";
+    let name = "Qwen3.5 0.8B";
     let size = 532_517_120;
     let done = 223_657_190;
     let bps = 19_293_798;
     weights.apply_response(Ok(WeightsResponse {
         weights_dir: "/weights".into(),
-        weights: vec![dl_record(id, name, size, done, bps)],
+        weights: vec![dl_record(id, name, "Q4_K_M", size, done, bps)],
     }));
 
     assert_eq!(weights.load_status, LoadStatus::Loaded);
     let expected = WeightSummary {
-        name: name.into(),
+        name: "Qwen3.5 0.8B · Q4_K_M".into(),
         cached: false,
     };
     assert_eq!(weights.describe_weight(id), Some(expected));
@@ -488,7 +492,8 @@ fn weights_search_state_manages_sort_split_view_model_card_and_live_sync() {
 
     let rec = dl_record(
         "hf--gemma-f16",
-        "Gemma 3 4B IT · F16",
+        "Gemma 3 4B IT",
+        "F16",
         7_800_000_000,
         1_000_000_000,
         50_000_000,
