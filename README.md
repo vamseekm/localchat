@@ -51,9 +51,12 @@ just desktop
 ```
 Connects to `http://127.0.0.1:8080` by default (override with `just desktop http://127.0.0.1:9090` or `LCHAT_BACKEND`).
 
-### 5. Test, type-check, and audit licenses
+### 5. Lint, detect dead code, test, and install Git hooks
 ```bash
-just verify          # runs cargo test --workspace, native + wasm32 checks, and cargo deny check licenses
+just install-hooks   # sets git core.hooksPath to .githooks (runs `just check-all` on commit)
+just lint            # runs cargo fmt --check, Clippy + dead-code checks (native + wasm32), and cargo machete
+just dead-code       # runs dead-code, unused-item, and unused-dependency checks
+just check-all       # runs lint, dead-code, check, licenses, and test (also aliased as `just verify`)
 just web-build       # dev WASM bundle into crates/ui/dist/
 just web-build-release
 ```

@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
+exec just check-all

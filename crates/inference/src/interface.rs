@@ -4,7 +4,7 @@ use std::pin::Pin;
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedReceiver;
-use protocol::{ChatMessage, GenerationParams, WeightHealthResponse, StreamEvent, WeightsFormat};
+use protocol::{ChatMessage, GenerationParams, StreamEvent, WeightHealthResponse, WeightsFormat};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

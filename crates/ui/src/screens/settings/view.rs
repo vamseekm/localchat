@@ -196,7 +196,11 @@ impl AppShell {
                     .justify_between()
                     .text_size(px(12.5))
                     .child(div().text_color(rgb(theme::TEXT_MUTED)).child("Database"))
-                    .child(div().text_color(rgb(theme::TEXT_SECONDARY)).child(storage_path)),
+                    .child(
+                        div()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(storage_path),
+                    ),
             )
     }
 }

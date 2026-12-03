@@ -11,6 +11,24 @@ default:
 test:
     cargo test --workspace
 
+# Check Rust formatting without modifying files.
+fmt-check:
+    cargo fmt --all -- --check
+
+# Detect dead code, unused items, and unused dependencies.
+dead-code:
+    cargo clippy --workspace --all-targets -- -D warnings -D dead_code -D unused -D unreachable_code
+    cargo clippy -p ui --target wasm32-unknown-unknown -- -D warnings -D dead_code -D unused -D unreachable_code
+    cargo machete
+
+# Check formatting, Clippy lints, dead code, and unused dependencies.
+lint: fmt-check dead-code
+
+# Activate the repository's tracked Git hooks in .githooks/.
+install-hooks:
+    chmod +x .githooks/pre-commit
+    git config core.hooksPath .githooks
+
 # Type-check native workspace crates and the browser WASM UI target.
 check:
     cargo check --workspace
@@ -20,8 +38,11 @@ check:
 licenses:
     cargo deny check licenses
 
-# Run tests, native/WASM checks, and license audit.
-verify: test check licenses
+# Run all check tasks (formatting, lint, dead-code, type-check, license audit, and tests).
+check-all: lint check licenses test
+
+# Alias for check-all.
+verify: check-all
 
 # Build the GPUI WebAssembly bundle into crates/ui/dist/.
 web-build:

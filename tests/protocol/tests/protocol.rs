@@ -139,7 +139,7 @@ fn settings_and_conversations_round_trip_json() {
         conversation_count: 1,
         message_count: 2,
     };
-    assert!(DEFAULT_ENABLE_THINKING);
+    const { assert!(DEFAULT_ENABLE_THINKING) };
     assert!(GenerationParams::default().enable_thinking);
     assert_eq!(
         settings.generation_params(),
@@ -385,10 +385,16 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
     );
 
     assert_eq!(HubWeightSort::default(), HubWeightSort::Downloads);
-    assert_eq!(HubWeightSort::from_str("downloads"), Ok(HubWeightSort::Downloads));
+    assert_eq!(
+        HubWeightSort::from_str("downloads"),
+        Ok(HubWeightSort::Downloads)
+    );
     assert_eq!(HubWeightSort::from_str("likes"), Ok(HubWeightSort::Likes));
     assert_eq!(HubWeightSort::from_str("recent"), Ok(HubWeightSort::Recent));
-    assert_eq!(HubWeightSort::from_str("trending"), Ok(HubWeightSort::Trending));
+    assert_eq!(
+        HubWeightSort::from_str("trending"),
+        Ok(HubWeightSort::Trending)
+    );
     assert!(HubWeightSort::from_str("invalid").is_err());
 
     let files = HubWeightFilesResponse {
@@ -442,7 +448,10 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
     ] {
         let mut req = valid_req.clone();
         req.repo = bad_repo.to_string();
-        assert!(req.validate().is_err(), "expected bad repo `{bad_repo}` to fail");
+        assert!(
+            req.validate().is_err(),
+            "expected bad repo `{bad_repo}` to fail"
+        );
     }
 
     for bad_files in [
@@ -455,7 +464,10 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
     ] {
         let mut req = valid_req.clone();
         req.files = bad_files.clone();
-        assert!(req.validate().is_err(), "expected bad files `{bad_files:?}` to fail");
+        assert!(
+            req.validate().is_err(),
+            "expected bad files `{bad_files:?}` to fail"
+        );
     }
 
     let mut blank_name = valid_req.clone();

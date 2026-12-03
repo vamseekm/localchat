@@ -14,3 +14,7 @@ libsqlite3-sys = { version = "0.30", features = ["bundled"] }
 protocol = { path = "../protocol" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 uuid = { version = "1", features = ["v4"] }
+
+[package.metadata.cargo-machete]
+# Direct dependency enables the `bundled` SQLite feature without a Rust import.
+ignored = ["libsqlite3-sys"]

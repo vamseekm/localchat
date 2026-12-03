@@ -83,9 +83,9 @@ fn is_safe_path_segment(segment: &str) -> bool {
         && segment != "."
         && segment != ".."
         && !segment.contains("..")
-        && !segment.chars().any(|ch| {
-            ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '?' | '#' | ':')
-        })
+        && !segment
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '?' | '#' | ':'))
 }
 
 /// Validates an optional `temperature` override, requiring a finite value in

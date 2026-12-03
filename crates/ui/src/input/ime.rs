@@ -7,7 +7,11 @@ use super::editing::PromptInput;
 impl PromptInput {
     /// Resolves the target UTF-8 byte range for an IME edit (explicit range, active marked span,
     /// or current selection) and splices `new_text` into `self.content`.
-    fn splice_ime_range(&mut self, range_utf16: Option<&Range<usize>>, new_text: &str) -> Range<usize> {
+    fn splice_ime_range(
+        &mut self,
+        range_utf16: Option<&Range<usize>>,
+        new_text: &str,
+    ) -> Range<usize> {
         let range = range_utf16
             .map(|r| self.range_from_utf16(r))
             .or_else(|| self.marked_range.clone())
@@ -118,7 +122,8 @@ impl EntityInputHandler for PromptInput {
     ) {
         // Splice IME composition text into the resolved span and mark it when non-empty.
         let range = self.splice_ime_range(range_utf16.as_ref(), new_text);
-        self.marked_range = (!new_text.is_empty()).then_some(range.start..range.start + new_text.len());
+        self.marked_range =
+            (!new_text.is_empty()).then_some(range.start..range.start + new_text.len());
 
         // Map any IME-supplied UTF-16 sub-selection back to UTF-8 offsets within the inserted span.
         let insertion_start_utf16 = self.offset_to_utf16(range.start);

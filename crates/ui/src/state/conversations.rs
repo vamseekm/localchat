@@ -74,7 +74,8 @@ impl ConversationsState {
         } else {
             self.items.push(summary);
         }
-        self.items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        self.items
+            .sort_by_key(|item| std::cmp::Reverse(item.updated_at));
         self.load_status = LoadStatus::Loaded;
     }
 

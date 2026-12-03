@@ -23,7 +23,8 @@ fn main() {
     }
 
     // Generate a static include_bytes! lookup table with per-file Cargo rerun directives.
-    let mut generated = String::from("pub(crate) const EMBEDDED_WEB_ASSETS: &[(&str, &[u8])] = &[\n");
+    let mut generated =
+        String::from("pub(crate) const EMBEDDED_WEB_ASSETS: &[(&str, &[u8])] = &[\n");
     for (rel_path, abs_path) in files {
         println!("cargo:rerun-if-changed={}", abs_path.display());
         let rel_escaped = format!("{rel_path:?}");
@@ -41,8 +42,7 @@ fn main() {
 
     // Emit the generated module into OUT_DIR for inclusion by web_assets.rs.
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    fs::write(out_dir.join("embedded_web.rs"), generated)
-        .expect("failed to write embedded_web.rs");
+    fs::write(out_dir.join("embedded_web.rs"), generated).expect("failed to write embedded_web.rs");
 }
 
 /// Recursively collects regular files under `dir` as `(unix_relative_path, absolute_path)` pairs

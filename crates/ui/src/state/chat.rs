@@ -84,7 +84,7 @@ impl ChatState {
             .messages
             .iter()
             .map(|msg| DisplayMessage {
-                role: msg.role.clone(),
+                role: msg.role,
                 content: msg.content.clone(),
                 weights_name: msg.weights_name.clone(),
                 thinking_expanded: false,

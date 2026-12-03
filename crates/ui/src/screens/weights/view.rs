@@ -388,9 +388,10 @@ impl AppShell {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let section = vstack(6.0)
-            .w_full()
-            .child(bold_label(13.0, theme::TEXT_PRIMARY, "Precisions"));
+        let section =
+            vstack(6.0)
+                .w_full()
+                .child(bold_label(13.0, theme::TEXT_PRIMARY, "Precisions"));
         if variants.is_empty() {
             return section.child(muted_label(
                 13.0,
@@ -528,7 +529,8 @@ impl AppShell {
         let is_search_row = hub_variant.is_some();
         let pending = self.weights.pending_action(weight_id);
         let container = hstack(8.0).flex_shrink_0();
-        let btn_id = |c: &'static str, f: &'static str| (if is_search_row { c } else { f }, row_key);
+        let btn_id =
+            |c: &'static str, f: &'static str| (if is_search_row { c } else { f }, row_key);
         let compact_btn = |btn: Stateful<Div>| {
             btn.h(px(28.0))
                 .px(px(11.0))
@@ -630,9 +632,9 @@ impl AppShell {
             .w_full()
             .child(bold_label(15.0, theme::TEXT_PRIMARY, "Your weights"))
             .children(
-                indices
-                    .into_iter()
-                    .map(|idx| self.render_weight_card(idx, &self.weights.weights[idx], narrow, cx)),
+                indices.into_iter().map(|idx| {
+                    self.render_weight_card(idx, &self.weights.weights[idx], narrow, cx)
+                }),
             )
     }
 
@@ -662,21 +664,23 @@ impl AppShell {
             });
 
         let show_variant_repo = shared_repo.is_none();
-        let rows = vstack(6.0).w_full().children(
-            model
-                .variants
-                .iter()
-                .enumerate()
-                .map(|(variant_idx, variant)| {
-                    self.render_variant_row(
-                        model_idx * 1024 + variant_idx,
-                        variant,
-                        show_variant_repo,
-                        narrow,
-                        cx,
-                    )
-                }),
-        );
+        let rows = vstack(6.0)
+            .w_full()
+            .children(
+                model
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(variant_idx, variant)| {
+                        self.render_variant_row(
+                            model_idx * 1024 + variant_idx,
+                            variant,
+                            show_variant_repo,
+                            narrow,
+                            cx,
+                        )
+                    }),
+            );
 
         surface_card(12.0).child(header).child(rows)
     }

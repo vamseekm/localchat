@@ -6,19 +6,25 @@ use storage::StorageError;
 use weights::WeightError;
 
 /// Plain-text HTTP error response returned by `/api/*` handlers via `?`.
-pub(crate) struct ApiError(Response);
+pub(crate) struct ApiError {
+    status: StatusCode,
+    message: String,
+}
 
 impl ApiError {
     /// Builds a plain-text HTTP error response with `status` and `message`.
     pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self((status, message.into()).into_response())
+        Self {
+            status,
+            message: message.into(),
+        }
     }
 }
 
 impl IntoResponse for ApiError {
-    /// Converts this error into its underlying Axum [`Response`].
+    /// Converts this error into a plain-text Axum [`Response`].
     fn into_response(self) -> Response {
-        self.0
+        (self.status, self.message).into_response()
     }
 }
 

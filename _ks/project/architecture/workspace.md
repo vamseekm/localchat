@@ -18,7 +18,7 @@ All `lib.rs` and `mod.rs` files are pure facades exporting only types and module
 See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for enforced dependency direction rules.
 
 ## Toolchain and Build Notes
-- `rust-toolchain.toml` pins Rust `1.100.0` (matching pinned `zed-industries/zed` revision `11e4141daab052916566e2f617f128b15b5b7d1c`) with the `wasm32-unknown-unknown` target.
+- `rust-toolchain.toml` pins Rust `1.100.0` (matching pinned `zed-industries/zed` revision `11e4141daab052916566e2f617f128b15b5b7d1c`) with `clippy`, `rustfmt`, and the `wasm32-unknown-unknown` target.
 - `justfile` unsets inherited `RUSTUP_TOOLCHAIN`, `CARGO`, `RUSTC`, and `CARGO_TARGET_DIR` so managed app instances launched from another Cargo process honor `rust-toolchain.toml` and the current worktree's `target/`.
 - `Cargo.toml` sets `[profile.dev.package."*"] opt-level = 2` so pure-Rust hot dependencies (`hf-xet`, `lz4_flex`, `blake3`, `rustls`) run optimized in `just dev` and tests while workspace crates stay fast to rebuild.
 - Building `crates/inference` compiles vendored `llama.cpp` (`v1.1.0`, pinned via `utilityai/llama-cpp-rs#1202` rev `125e89165384bdb52c1ba37aa026e9cf3410bc4d`) via `cmake` + `clang` (with Apple Metal shaders on macOS).
@@ -33,7 +33,9 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 
 ## Test and Task Commands (`justfile`)
 - List recipes: `just` (`just --list`)
-- Full verification (`test` + `check` + `licenses`): `just verify`
+- Git commit hooks: `just install-hooks` (sets `core.hooksPath` to `.githooks`; `.githooks/pre-commit` runs `just check-all`)
+- Lint and dead-code checks: `just lint` (`cargo fmt --all -- --check`, native + `wasm32` Clippy with `-D warnings -D dead_code -D unused -D unreachable_code`, and `cargo machete`), `just dead-code` (Clippy/dead-code checks + `cargo machete`)
+- All check tasks: `just check-all` (`lint` + `dead-code` + `check` + `licenses` + `test`; aliased by `just verify`)
 - Mirror tests:
   - `cargo test -p protocol-tests`
   - `cargo test -p storage-tests`

@@ -15,7 +15,10 @@ async fn spawn(router: Router) -> String {
 #[tokio::test]
 async fn serves_embedded_web_assets_with_gzip_mime_types_and_spa_fallback() {
     static TEST_ASSETS: &[(&str, &[u8])] = &[
-        ("index.html", b"<!doctype html><title>embedded-lchat</title>"),
+        (
+            "index.html",
+            b"<!doctype html><title>embedded-lchat</title>",
+        ),
         ("app.wasm", b"\0asm\x01\0\0\0"),
     ];
 
@@ -31,7 +34,12 @@ async fn serves_embedded_web_assets_with_gzip_mime_types_and_spa_fallback() {
         .await
         .unwrap();
     assert_eq!(gzip_resp.status(), StatusCode::OK);
-    assert!(gzip_resp.headers().get("cross-origin-embedder-policy").is_none());
+    assert!(
+        gzip_resp
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .is_none()
+    );
     assert_eq!(
         gzip_resp
             .headers()
@@ -54,18 +62,38 @@ async fn serves_embedded_web_assets_with_gzip_mime_types_and_spa_fallback() {
         Some("application/wasm")
     );
 
-    for route in ["/chat", "/chat/conv-123", "/weights", "/weights/", "/settings"] {
+    for route in [
+        "/chat",
+        "/chat/conv-123",
+        "/weights",
+        "/weights/",
+        "/settings",
+    ] {
         let fallback = client
             .get(format!("{backend_url}{route}"))
             .send()
             .await
             .unwrap();
-        assert_eq!(fallback.status(), StatusCode::OK, "route {route} should serve index.html");
-        assert!(fallback.headers().get("cross-origin-embedder-policy").is_none());
+        assert_eq!(
+            fallback.status(),
+            StatusCode::OK,
+            "route {route} should serve index.html"
+        );
+        assert!(
+            fallback
+                .headers()
+                .get("cross-origin-embedder-policy")
+                .is_none()
+        );
         assert!(fallback.text().await.unwrap().contains("embedded-lchat"));
     }
 
-    for missing in ["/api/nonexistent", "/api", "/missing.js", "/chat/missing.wasm"] {
+    for missing in [
+        "/api/nonexistent",
+        "/api",
+        "/missing.js",
+        "/chat/missing.wasm",
+    ] {
         let resp = client
             .get(format!("{backend_url}{missing}"))
             .send()

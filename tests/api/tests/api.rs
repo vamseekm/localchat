@@ -1145,9 +1145,13 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
 
     wait_until(3, "custom API download should finish", || async {
         let snap: WeightsResponse = get_json!(api, "/api/weights");
-        snap.weights.iter().flat_map(|m| m.variants.iter()).any(|v| {
-            v.id == target.weight_id && matches!(v.download, WeightDownloadState::Downloaded { .. })
-        })
+        snap.weights
+            .iter()
+            .flat_map(|m| m.variants.iter())
+            .any(|v| {
+                v.id == target.weight_id
+                    && matches!(v.download, WeightDownloadState::Downloaded { .. })
+            })
     })
     .await;
 
