@@ -3,16 +3,13 @@ use std::sync::Arc;
 
 use axum::{
     extract::State,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    response::{Response, sse::Event},
 };
 use futures::StreamExt;
 use protocol::ChatRequest;
 
 use crate::{
-    sse::{single_error_sse, to_axum_event},
+    sse::{single_error_sse, sse_response, to_axum_event},
     state::AppState,
     validated_json::ValidatedJson,
 };
@@ -39,13 +36,7 @@ pub(crate) async fn handle(
         .unwrap_or_default();
 
     match state.engine.stream_chat(req.messages, params) {
-        Ok(rx) => {
-            // Dropping this SSE stream on client disconnect drops `rx`, cancelling generation.
-            let sse_stream = rx.map(|event| Ok::<Event, Infallible>(to_axum_event(&event)));
-            Sse::new(sse_stream)
-                .keep_alive(KeepAlive::default())
-                .into_response()
-        }
-        Err(message) => single_error_sse(message).into_response(),
+        Ok(rx) => sse_response(rx.map(|event| Ok::<Event, Infallible>(to_axum_event(&event)))),
+        Err(message) => single_error_sse(message),
     }
 }

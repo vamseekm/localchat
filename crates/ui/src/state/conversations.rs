@@ -109,41 +109,28 @@ impl ConversationsState {
         let yesterday_start = today_start - DAY_MS;
 
         // Partition summaries into timeframe buckets while preserving updated_at order.
-        let mut today = Vec::new();
-        let mut yesterday = Vec::new();
-        let mut earlier = Vec::new();
-
+        let mut buckets: [(&'static str, Vec<&ConversationSummary>); 3] = [
+            ("Today", Vec::new()),
+            ("Yesterday", Vec::new()),
+            ("Earlier", Vec::new()),
+        ];
         for item in &self.items {
-            if item.updated_at >= today_start {
-                today.push(item);
+            let idx = if item.updated_at >= today_start {
+                0
             } else if item.updated_at >= yesterday_start {
-                yesterday.push(item);
+                1
             } else {
-                earlier.push(item);
-            }
+                2
+            };
+            buckets[idx].1.push(item);
         }
 
         // Return only non-empty buckets in display order.
-        let mut groups = Vec::new();
-        if !today.is_empty() {
-            groups.push(ConversationGroup {
-                label: "Today",
-                items: today,
-            });
-        }
-        if !yesterday.is_empty() {
-            groups.push(ConversationGroup {
-                label: "Yesterday",
-                items: yesterday,
-            });
-        }
-        if !earlier.is_empty() {
-            groups.push(ConversationGroup {
-                label: "Earlier",
-                items: earlier,
-            });
-        }
-        groups
+        buckets
+            .into_iter()
+            .filter(|(_, items)| !items.is_empty())
+            .map(|(label, items)| ConversationGroup { label, items })
+            .collect()
     }
 }
 

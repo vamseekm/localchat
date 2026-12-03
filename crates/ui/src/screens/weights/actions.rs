@@ -14,17 +14,13 @@ impl AppShell {
     /// Fetches `GET /api/weights` asynchronously in its own read slot so background refreshes
     /// never cancel an in-flight download, cancel, delete, or load mutation.
     pub(in crate::screens) fn refresh_weights(&mut self, cx: &mut Context<Self>) {
-        self.weights_refresh_gen = self.weights_refresh_gen.wrapping_add(1);
-        let request_gen = self.weights_refresh_gen;
         let base_url = self.api_base_url.clone();
-        self._weights_refresh_task = Some(cx.spawn(async move |this, cx| {
-            let result = client::fetch_weights(&base_url).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.weights_refresh_gen == request_gen {
-                    view.apply_weights_update(result, cx);
-                }
-            });
-        }));
+        self.spawn_in_slot(
+            |s| &mut s.weights_refresh,
+            async move { client::fetch_weights(&base_url).await },
+            |view, result, cx| view.apply_weights_update(result, cx),
+            cx,
+        );
     }
 
     /// Applies a weights API `result` to [`WeightsState`](crate::state::WeightsState), syncs
@@ -63,16 +59,11 @@ impl AppShell {
                 let result = client::fetch_weights(&base_url).await;
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        view.weights.apply_response(result);
-                        view.weights_search.sync_from_weights(&view.weights.weights);
-                        cx.notify();
+                        view.apply_weights_update(result, cx);
                         view.weights.has_active_downloads()
                     })
                     .unwrap_or(false);
                 if !keep_going {
-                    let _ = this.update(cx, |view, _| {
-                        view._weights_poll_task = None;
-                    });
                     return;
                 }
             }
@@ -105,18 +96,14 @@ impl AppShell {
                 view.weight_mutation_tasks.remove(&id_for_task);
                 view.weights.finish_action(&id_for_task);
                 // Advance the read generation so any older in-flight GET cannot overwrite this result.
-                view.weights_refresh_gen = view.weights_refresh_gen.wrapping_add(1);
+                view.weights_refresh.invalidate();
                 view.apply_weights_update(result, cx);
                 if ok {
-                    match action {
-                        WeightAction::Loading => {
-                            view.refresh_weights_status(cx);
-                            view.refresh_settings_counts(cx);
-                        }
-                        WeightAction::Deleting => {
-                            view.refresh_settings_counts(cx);
-                        }
-                        WeightAction::Downloading | WeightAction::Cancelling => {}
+                    if action == WeightAction::Loading {
+                        view.refresh_weights_status(cx);
+                    }
+                    if matches!(action, WeightAction::Loading | WeightAction::Deleting) {
+                        view.refresh_settings_counts(cx);
                     }
                 }
             });
@@ -124,45 +111,24 @@ impl AppShell {
         self.weight_mutation_tasks.insert(weight_id, task);
     }
 
-    /// Requests `POST /api/weights/{weight_id}/download` and updates state or displays any API error.
-    pub(super) fn start_download(&mut self, weight_id: String, cx: &mut Context<Self>) {
+    /// Dispatches one catalog mutation (`download`, `cancel`, `delete`, or `load`) for `weight_id`.
+    pub(super) fn run_weight_action(
+        &mut self,
+        weight_id: String,
+        action: WeightAction,
+        cx: &mut Context<Self>,
+    ) {
         self.run_weight_mutation(
             weight_id,
-            WeightAction::Downloading,
-            |base_url, id| async move { client::start_weight_download(&base_url, &id).await },
-            cx,
-        );
-    }
-
-    /// Requests `POST /api/weights/{weight_id}/cancel` to abort an in-progress download and updates
-    /// state or displays any API error.
-    pub(super) fn cancel_download(&mut self, weight_id: String, cx: &mut Context<Self>) {
-        self.run_weight_mutation(
-            weight_id,
-            WeightAction::Cancelling,
-            |base_url, id| async move { client::cancel_weight_download(&base_url, &id).await },
-            cx,
-        );
-    }
-
-    /// Requests `DELETE /api/weights/{weight_id}` and updates state or displays any API error (such
-    /// as `409 Conflict` when deleting active weights).
-    pub(super) fn delete_weight(&mut self, weight_id: String, cx: &mut Context<Self>) {
-        self.run_weight_mutation(
-            weight_id,
-            WeightAction::Deleting,
-            |base_url, id| async move { client::delete_weight(&base_url, &id).await },
-            cx,
-        );
-    }
-
-    /// Requests `POST /api/weights/{weight_id}/load` to activate downloaded weights, refreshing
-    /// chat health status and persisted settings on success.
-    pub(super) fn load_weight(&mut self, weight_id: String, cx: &mut Context<Self>) {
-        self.run_weight_mutation(
-            weight_id,
-            WeightAction::Loading,
-            |base_url, id| async move { client::load_weight(&base_url, &id).await },
+            action,
+            move |b, id| async move {
+                match action {
+                    WeightAction::Downloading => client::start_weight_download(&b, &id).await,
+                    WeightAction::Cancelling => client::cancel_weight_download(&b, &id).await,
+                    WeightAction::Deleting => client::delete_weight(&b, &id).await,
+                    WeightAction::Loading => client::load_weight(&b, &id).await,
+                }
+            },
             cx,
         );
     }
@@ -201,10 +167,8 @@ impl AppShell {
 
     /// Cancels any in-flight search or detail fetch and resets search state to idle.
     fn reset_weights_search(&mut self, cx: &mut Context<Self>) {
-        self.weights_search_gen = self.weights_search_gen.wrapping_add(1);
-        self.weights_files_gen = self.weights_files_gen.wrapping_add(1);
-        self._weights_search_task = None;
-        self._weights_files_task = None;
+        self.weights_search_slot.bump();
+        self.weights_files.bump();
         self.weights_search.clear();
         cx.notify();
     }
@@ -217,24 +181,20 @@ impl AppShell {
         }
 
         let sort = self.weights_search.sort;
-        self.weights_search_gen = self.weights_search_gen.wrapping_add(1);
-        let request_gen = self.weights_search_gen;
         self.weights_search.begin_search(query.clone());
         cx.notify();
 
         let base_url = self.api_base_url.clone();
-        self._weights_search_task = Some(cx.spawn(async move |this, cx| {
-            let result = client::search_hub_weights(&base_url, &query, sort).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.weights_search_gen != request_gen {
-                    return;
-                }
+        self.spawn_in_slot(
+            |s| &mut s.weights_search_slot,
+            async move { client::search_hub_weights(&base_url, &query, sort).await },
+            |view, result, cx| {
                 if let Some(first_group) = view.weights_search.apply_search_result(result) {
                     view.fetch_hub_group_detail(first_group, cx);
                 }
-                cx.notify();
-            });
-        }));
+            },
+            cx,
+        );
     }
 
     /// Clears the Hugging Face search input, cancels any in-flight search or detail fetch, and
@@ -277,29 +237,30 @@ impl AppShell {
         let repos: Vec<String> = group.sources.iter().map(|s| s.repo.clone()).collect();
         let base_repo = group.base_repo.clone();
 
-        self.weights_files_gen = self.weights_files_gen.wrapping_add(1);
-        let request_gen = self.weights_files_gen;
         self.weights_search.begin_group_detail(&group_id);
         cx.notify();
 
         let base_url = self.api_base_url.clone();
-        self._weights_files_task = Some(cx.spawn(async move |this, cx| {
-            let result =
-                client::fetch_hub_weight_files(&base_url, &repos, base_repo.as_deref()).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.weights_files_gen != request_gen {
-                    return;
-                }
+        self.spawn_in_slot(
+            |s| &mut s.weights_files,
+            async move {
+                client::fetch_hub_weight_files(&base_url, &repos, base_repo.as_deref()).await
+            },
+            move |view, result, _| {
                 view.weights_search.apply_group_detail(&group_id, result);
                 view.weights_search.sync_from_weights(&view.weights.weights);
-                cx.notify();
-            });
-        }));
+            },
+            cx,
+        );
     }
 
     /// Starts downloading one merged Hugging Face GGUF precision via `POST /api/weights/download`,
     /// guarded against double-clicks and tracked live in `Your weights`.
-    pub(super) fn download_hub_variant(&mut self, variant: HubWeightVariant, cx: &mut Context<Self>) {
+    pub(super) fn download_hub_variant(
+        &mut self,
+        variant: HubWeightVariant,
+        cx: &mut Context<Self>,
+    ) {
         let group = self.weights_search.selected_group();
         let display_name = group.map(|g| g.display_name.clone());
         let license = group

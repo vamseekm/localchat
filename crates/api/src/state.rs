@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use inference::InferenceEngine;
+use inference::{InferenceEngine, WeightsTarget};
 use protocol::{EngineStatus, WeightsResponse};
 use storage::Storage;
-use weights::WeightStore;
+use weights::{WeightError, WeightStore};
 
 /// Shared runtime state injected into all `/api/*` HTTP route handlers.
 pub(crate) struct AppState {
@@ -24,6 +24,19 @@ impl AppState {
         let health = self.engine.status();
         matches!(health.status, EngineStatus::Ready | EngineStatus::Loading)
             .then_some(health.weights_name)
+    }
+
+    /// Resolves a verified cached catalog weight into an [`WeightsTarget`] ready to load.
+    ///
+    /// # Errors
+    /// Propagates any [`WeightError`] from [`WeightStore::resolve_loadable`].
+    pub(crate) fn resolve_weights_target(&self, id: &str) -> Result<WeightsTarget, WeightError> {
+        let resolved = self.weights.resolve_loadable(id)?;
+        Ok(WeightsTarget {
+            name: resolved.name,
+            format: resolved.format,
+            path: resolved.path,
+        })
     }
 
     /// Builds a point-in-time [`WeightsResponse`] combining catalog entries, disk state, active

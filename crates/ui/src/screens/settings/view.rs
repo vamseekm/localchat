@@ -1,21 +1,24 @@
-use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px, rgb};
+use gpui::{Context, Div, Stateful, div, prelude::*, px, rgb};
 
 use crate::{
     components::{
-        StepperConfig, error_banner, outline_button, page_header, page_scroll_container,
-        pill_switch, primary_button, status_dot, stepper_row, surface_card,
+        ClickExt, DivExt, StepperConfig, bold_label, error_banner, hstack, inset_row, muted_label,
+        outline_button, page_header, page_scroll_container, pill_switch, primary_button,
+        status_dot, stepper_row, surface_card, text_label, titled_block, vstack,
     },
-    state::{LoadStatus, SettingsSaveState, WeightSummary},
+    state::{LoadStatus, SettingsSaveState, ToggleSettingField, WeightSummary},
     theme,
 };
 
 use super::super::AppShell;
 
-/// Resolved display fields for the saved active weights status row.
-struct StartupWeightView {
-    display: String,
-    status: &'static str,
-    cached: bool,
+/// Renders one muted-label / secondary-value key-value row in the Local storage card.
+fn kv_row(label: &'static str, value: String) -> Div {
+    hstack(8.0)
+        .flex_wrap()
+        .justify_between()
+        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
+        .child(div().text_color(rgb(theme::TEXT_SECONDARY)).child(value))
 }
 
 impl AppShell {
@@ -23,23 +26,17 @@ impl AppShell {
     /// Startup weights auto-load, Generation defaults (`Enable thinking`, `System prompt`,
     /// `Temperature`, `Top-p`), and Local storage info.
     pub(in crate::screens) fn render_settings_body(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let mut col = div()
+        let col = vstack(20.0)
             .w_full()
             .max_w(px(720.0))
             .mx_auto()
-            .flex()
-            .flex_col()
-            .gap(px(20.0))
             .child(page_header(
                 "Settings",
                 "Saved on this device and shared between the desktop app and browser.",
-            ));
-
-        if let Some(error) = &self.settings.error {
-            col = col.child(error_banner(format!("Error: {error}")));
-        }
-
-        col = col
+            ))
+            .when_some(self.settings.error.as_ref(), |el, error| {
+                el.child(error_banner(format!("Error: {error}")))
+            })
             .child(self.render_startup_card(cx))
             .child(self.render_generation_card(cx))
             .child(self.render_storage_card());
@@ -52,7 +49,7 @@ impl AppShell {
         let toggle = pill_switch(
             "settings-auto-load-toggle",
             self.settings.auto_load_last_weights,
-            |this: &mut Self, cx| this.toggle_auto_load_setting(cx),
+            |this: &mut Self, cx| this.toggle_setting(ToggleSettingField::AutoLoadLastWeights, cx),
             cx,
         );
 
@@ -61,102 +58,62 @@ impl AppShell {
             .saved
             .as_ref()
             .and_then(|s| s.active_weight_id.as_deref());
-        let startup = match saved_weight_id {
+        let (display, status, cached) = match saved_weight_id {
             Some(id) => match self.weights.describe_weight(id) {
-                Some(WeightSummary { name, cached: true }) => StartupWeightView {
-                    display: name,
-                    status: "Cached locally",
-                    cached: true,
-                },
-                Some(WeightSummary {
+                Some(WeightSummary { name, cached }) => (
                     name,
-                    cached: false,
-                }) => StartupWeightView {
-                    display: name,
-                    status: "Not downloaded",
-                    cached: false,
-                },
-                None => StartupWeightView {
-                    display: id.to_string(),
-                    status: "Saved ID",
-                    cached: false,
-                },
+                    if cached {
+                        "Cached locally"
+                    } else {
+                        "Not downloaded"
+                    },
+                    cached,
+                ),
+                None => (id.to_string(), "Saved ID", false),
             },
-            None => StartupWeightView {
-                display: "None selected yet".to_string(),
-                status: "Open Weights to load",
-                cached: false,
-            },
+            None => (
+                "None selected yet".to_string(),
+                "Open Weights to load",
+                false,
+            ),
+        };
+        let dot_color = if cached {
+            theme::STATUS_READY
+        } else {
+            theme::STATUS_OFFLINE
         };
 
         surface_card(14.0)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                hstack(12.0)
                     .justify_between()
-                    .gap(px(12.0))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Startup weights"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("Load your last active weights in the background when the app starts."),
-                            ),
+                        titled_block(
+                            "Startup weights",
+                            "Load your last active weights in the background when the app starts.",
+                            15.0,
+                            12.5,
+                            3.0,
+                        )
+                        .flex_1()
+                        .min_w_0(),
                     )
                     .child(toggle),
             )
             .child(
-                div()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(theme::BG_CANVAS))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
-                    .flex()
-                    .flex_row()
+                inset_row(8.0)
                     .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
                     .text_size(px(12.5))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(status_dot(
-                                if startup.cached {
-                                    theme::STATUS_READY
-                                } else {
-                                    theme::STATUS_OFFLINE
-                                },
-                                6.0,
-                            ))
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(format!("Last active: {}", startup.display)),
-                            ),
+                        hstack(8.0)
+                            .child(status_dot(dot_color, 6.0))
+                            .child(text_label(
+                                12.5,
+                                theme::TEXT_SECONDARY,
+                                format!("Last active: {display}"),
+                            )),
                     )
-                    .child(div().text_color(rgb(theme::TEXT_MUTED)).child(startup.status)),
+                    .child(muted_label(12.5, status)),
             )
     }
 
@@ -166,7 +123,7 @@ impl AppShell {
         let thinking_toggle = pill_switch(
             "settings-enable-thinking-toggle",
             self.settings.enable_thinking,
-            |this: &mut Self, cx| this.toggle_enable_thinking_setting(cx),
+            |this: &mut Self, cx| this.toggle_setting(ToggleSettingField::EnableThinking, cx),
             cx,
         );
 
@@ -177,14 +134,8 @@ impl AppShell {
                 hint: "0.0 – 2.0 · Higher is more varied",
                 value_text: format!("{:.2}", self.settings.temperature),
             },
-            |this: &mut Self, cx| {
-                this.settings.step_temperature(-0.1);
-                cx.notify();
-            },
-            |this: &mut Self, cx| {
-                this.settings.step_temperature(0.1);
-                cx.notify();
-            },
+            |this: &mut Self| this.settings.step_temperature(-0.1),
+            |this: &mut Self| this.settings.step_temperature(0.1),
             cx,
         );
 
@@ -195,14 +146,8 @@ impl AppShell {
                 hint: "0.1 – 1.0 · Limits word choices",
                 value_text: format!("{:.2}", self.settings.top_p),
             },
-            |this: &mut Self, cx| {
-                this.settings.step_top_p(-0.05);
-                cx.notify();
-            },
-            |this: &mut Self, cx| {
-                this.settings.step_top_p(0.05);
-                cx.notify();
-            },
+            |this: &mut Self| this.settings.step_top_p(-0.05),
+            |this: &mut Self| this.settings.step_top_p(0.05),
             cx,
         );
 
@@ -211,111 +156,52 @@ impl AppShell {
         } else {
             "Save changes"
         };
-
         let status_right = match self.settings.save_state {
-            SettingsSaveState::Saved => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(7.0))
+            SettingsSaveState::Saved => hstack(7.0)
                 .text_size(px(12.0))
                 .text_color(rgb(theme::TEXT_SECONDARY))
                 .child(status_dot(theme::STATUS_READY, 6.0))
                 .child("Saved"),
-            SettingsSaveState::Dirty => div()
-                .text_size(px(12.0))
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child("Unsaved changes"),
-            SettingsSaveState::Saving => div()
-                .text_size(px(12.0))
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child("Saving..."),
+            SettingsSaveState::Dirty => muted_label(12.0, "Unsaved changes"),
+            SettingsSaveState::Saving => muted_label(12.0, "Saving..."),
             SettingsSaveState::Clean => div(),
         };
 
         surface_card(14.0)
+            .child(titled_block(
+                "Generation defaults",
+                "Applied to new replies for local GGUF inference.",
+                15.0,
+                12.5,
+                3.0,
+            ))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
+                inset_row(12.0)
                     .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Generation defaults"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Applied to new replies for local GGUF inference."),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(theme::BG_CANVAS))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Enable thinking"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("Show step-by-step reasoning before replies for weights that support thinking."),
-                            ),
+                        titled_block(
+                            "Enable thinking",
+                            "Show step-by-step reasoning before replies for weights that support thinking.",
+                            13.0,
+                            11.5,
+                            2.0,
+                        )
+                        .flex_1()
+                        .min_w_0(),
                     )
                     .child(thinking_toggle),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
+                vstack(6.0)
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
+                        hstack(0.0)
                             .justify_between()
-                            .text_size(px(12.5))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("System prompt"),
-                            )
-                            .child(div().text_color(rgb(theme::TEXT_MUTED)).child("Optional")),
+                            .child(bold_label(12.5, theme::TEXT_SECONDARY, "System prompt"))
+                            .child(muted_label(12.5, "Optional")),
                     )
                     .child(
                         div()
                             .w_full()
-                            .bg(rgb(theme::BG_CANVAS))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_STRONG))
-                            .rounded(px(8.0))
+                            .box_style(theme::BG_CANVAS, theme::BORDER_STRONG, 8.0)
                             .px(px(10.0))
                             .py(px(6.0))
                             .child(self.system_prompt_input.clone()),
@@ -332,37 +218,24 @@ impl AppShell {
                     .child(top_p_box),
             )
             .child(
-                div()
+                hstack(10.0)
                     .w_full()
                     .pt(px(2.0))
-                    .flex()
-                    .flex_row()
                     .flex_wrap()
-                    .items_center()
                     .justify_between()
-                    .gap(px(10.0))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
+                        hstack(8.0)
                             .child(
-                                primary_button("settings-save-btn", save_label).on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
+                                primary_button("settings-save-btn", save_label)
+                                    .on_press_win(cx, |this, window, cx| {
                                         this.save_settings(window, cx)
                                     }),
-                                ),
                             )
                             .child(
                                 outline_button("settings-reset-btn", "Reset defaults", 12.0)
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.reset_settings_defaults(window, cx)
-                                        }),
-                                    ),
+                                    .on_press_win(cx, |this, window, cx| {
+                                        this.reset_settings_defaults(window, cx)
+                                    }),
                             ),
                     )
                     .child(status_right),
@@ -371,75 +244,36 @@ impl AppShell {
 
     /// Renders Card 3: Read-only local SQLite file path and saved conversation/message counts.
     fn render_storage_card(&self) -> Div {
-        let (storage_path, history_summary) = match (&self.settings.saved, self.settings.load_status)
-        {
-            (Some(saved), _) => (
-                saved.storage_path.clone(),
-                format!(
-                    "{} conversations · {} messages",
-                    saved.conversation_count, saved.message_count
+        let (storage_path, history_summary) =
+            match (&self.settings.saved, self.settings.load_status) {
+                (Some(saved), _) => (
+                    saved.storage_path.clone(),
+                    format!(
+                        "{} conversations · {} messages",
+                        saved.conversation_count, saved.message_count
+                    ),
                 ),
-            ),
-            (None, LoadStatus::Failed) => ("Unavailable".to_string(), "Unavailable".to_string()),
-            (None, LoadStatus::Loading | LoadStatus::Loaded) => {
-                ("Loading...".to_string(), "Loading...".to_string())
-            }
-        };
+                (None, LoadStatus::Failed) => {
+                    ("Unavailable".to_string(), "Unavailable".to_string())
+                }
+                (None, LoadStatus::Loading | LoadStatus::Loaded) => {
+                    ("Loading...".to_string(), "Loading...".to_string())
+                }
+            };
 
         surface_card(12.0)
+            .child(titled_block(
+                "Local storage",
+                "Settings and conversations stay on this device in one SQLite database file.",
+                15.0,
+                12.5,
+                3.0,
+            ))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Local storage"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("Settings and conversations stay on this device in one SQLite database file."),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
+                vstack(8.0)
                     .text_size(px(12.5))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(div().text_color(rgb(theme::TEXT_MUTED)).child("Database file"))
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(storage_path),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(div().text_color(rgb(theme::TEXT_MUTED)).child("Saved history"))
-                            .child(
-                                div()
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(history_summary),
-                            ),
-                    ),
+                    .child(kv_row("Database file", storage_path))
+                    .child(kv_row("Saved history", history_summary)),
             )
     }
 }

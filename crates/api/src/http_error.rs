@@ -5,23 +5,46 @@ use axum::{
 use storage::StorageError;
 use weights::WeightError;
 
-/// Maps a domain [`WeightError`] into a plain-text HTTP `400`, `404`, `409`, `502`, or `500`
-/// response.
-pub(crate) fn map_weight_error(err: WeightError) -> Response {
-    match err {
-        WeightError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
-        WeightError::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
-        WeightError::Conflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
-        WeightError::Upstream(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
-        WeightError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+/// Plain-text HTTP error response returned by `/api/*` handlers via `?`.
+pub(crate) struct ApiError(Response);
+
+impl ApiError {
+    /// Builds a plain-text HTTP error response with `status` and `message`.
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self((status, message.into()).into_response())
     }
 }
 
-/// Maps a domain [`StorageError`] into a plain-text HTTP `400`, `404`, or `500` response.
-pub(crate) fn map_storage_error(err: StorageError) -> Response {
-    match err {
-        StorageError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
-        StorageError::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
-        StorageError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
+impl IntoResponse for ApiError {
+    /// Converts this error into its underlying Axum [`Response`].
+    fn into_response(self) -> Response {
+        self.0
+    }
+}
+
+impl From<WeightError> for ApiError {
+    /// Maps a domain [`WeightError`] into a plain-text HTTP `400`, `404`, `409`, `502`, or `500`
+    /// response.
+    fn from(err: WeightError) -> Self {
+        let (status, msg) = match err {
+            WeightError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
+            WeightError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            WeightError::Conflict(msg) => (StatusCode::CONFLICT, msg),
+            WeightError::Upstream(msg) => (StatusCode::BAD_GATEWAY, msg),
+            WeightError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+        };
+        Self::new(status, msg)
+    }
+}
+
+impl From<StorageError> for ApiError {
+    /// Maps a domain [`StorageError`] into a plain-text HTTP `400`, `404`, or `500` response.
+    fn from(err: StorageError) -> Self {
+        let (status, msg) = match err {
+            StorageError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
+            StorageError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            StorageError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+        };
+        Self::new(status, msg)
     }
 }

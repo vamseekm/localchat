@@ -3,13 +3,10 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Path as AxumPath, State},
-    response::{IntoResponse, Response},
 };
+use protocol::WeightsResponse;
 
-use crate::{
-    http_error::{map_storage_error, map_weight_error},
-    state::AppState,
-};
+use crate::{http_error::ApiError, state::AppState};
 
 /// Handles `DELETE /api/weights/{id}`, delegating deletion and active/download guards to
 /// [`weights::WeightStore`] and returning the updated weights list.
@@ -21,16 +18,11 @@ use crate::{
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-) -> Response {
+) -> Result<Json<WeightsResponse>, ApiError> {
     let protected_weights = state.protected_weights_name();
-    if let Err(err) = state
+    state
         .weights
-        .delete(&id, protected_weights.as_deref().unwrap_or(""))
-    {
-        return map_weight_error(err);
-    }
-    if let Err(err) = state.storage.clear_active_weight_if_matches(&id).await {
-        return map_storage_error(err);
-    }
-    Json(state.weights_snapshot()).into_response()
+        .delete(&id, protected_weights.as_deref().unwrap_or(""))?;
+    state.storage.clear_active_weight_if_matches(&id).await?;
+    Ok(Json(state.weights_snapshot()))
 }

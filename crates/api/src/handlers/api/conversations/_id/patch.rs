@@ -3,16 +3,13 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Path as AxumPath, State},
-    response::{IntoResponse, Response},
 };
-use protocol::UpdateConversationRequest;
+use protocol::{Conversation, UpdateConversationRequest};
 
-use crate::{
-    http_error::map_storage_error, state::AppState, validated_json::ValidatedJson,
-};
+use crate::{http_error::ApiError, state::AppState, validated_json::ValidatedJson};
 
 /// Handles `PATCH /api/conversations/{id}`, updating the conversation title and returning the
-/// updated [`protocol::Conversation`].
+/// updated [`Conversation`].
 ///
 /// # Error responses
 /// - `400 Bad Request` if `garde` validation rejects `req.title`.
@@ -21,9 +18,8 @@ pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     ValidatedJson(req): ValidatedJson<UpdateConversationRequest>,
-) -> Response {
-    match state.storage.rename_conversation(&id, &req.title).await {
-        Ok(conversation) => Json(conversation).into_response(),
-        Err(err) => map_storage_error(err),
-    }
+) -> Result<Json<Conversation>, ApiError> {
+    Ok(Json(
+        state.storage.rename_conversation(&id, &req.title).await?,
+    ))
 }

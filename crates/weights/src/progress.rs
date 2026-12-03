@@ -47,21 +47,18 @@ impl StoreProgress {
 
     /// Computes transfer rate from `downloaded` bytes and elapsed time when `reported_rate` is absent.
     fn compute_speed(&self, downloaded: u64, reported_rate: Option<f64>) -> u64 {
-        if let Some(rate) = reported_rate
-            && rate.is_finite()
-            && rate >= 0.0
-        {
-            return rate as u64;
+        match reported_rate {
+            Some(rate) if rate.is_finite() && rate >= 0.0 => rate as u64,
+            _ => (downloaded as f64 / self.started.elapsed().as_secs_f64().max(0.001)) as u64,
         }
-        let elapsed_secs = self.started.elapsed().as_secs_f64().max(0.001);
-        (downloaded as f64 / elapsed_secs) as u64
     }
 
     /// Resolves the cumulative total byte count, updating the estimate from `reported_file_total`
     /// only for single-file entries so multi-file totals stay anchored to the full catalog size.
     fn resolve_total(&self, reported_file_total: u64) -> u64 {
         if self.is_single_file && reported_file_total > 0 {
-            self.total_bytes.store(reported_file_total, Ordering::Relaxed);
+            self.total_bytes
+                .store(reported_file_total, Ordering::Relaxed);
             reported_file_total
         } else {
             self.total_bytes.load(Ordering::Relaxed)
@@ -78,16 +75,12 @@ impl StoreProgress {
         force: bool,
     ) {
         // Throttle store writes to at most once every 100 ms unless a boundary event forces emission.
-        if let Ok(mut last) = self.last_emit.lock() {
-            if !force && last.elapsed().as_millis() < 100 {
-                return;
-            }
-            *last = Instant::now();
-        } else if !force {
-            return;
+        match self.last_emit.lock() {
+            Ok(mut last) if force || last.elapsed().as_millis() >= 100 => *last = Instant::now(),
+            Err(_) if force => {}
+            _ => return,
         }
 
-        // Compute cumulative byte totals and push the progress snapshot into WeightStore.
         let downloaded = self.base_bytes.saturating_add(file_downloaded);
         let total = self.resolve_total(reported_file_total).max(downloaded);
         let speed = self.compute_speed(downloaded, reported_rate);
@@ -129,8 +122,7 @@ impl ProgressHandler for StoreProgress {
             }
             DownloadEvent::Complete => {
                 let total = self.total_bytes.load(Ordering::Relaxed);
-                let remaining = total.saturating_sub(self.base_bytes);
-                self.record_progress(remaining, total, None, true);
+                self.record_progress(total.saturating_sub(self.base_bytes), total, None, true);
             }
         }
     }

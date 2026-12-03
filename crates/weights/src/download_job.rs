@@ -2,38 +2,42 @@ use protocol::WeightDownloadState;
 use tokio::task::AbortHandle;
 use xet::xet_session::XetSession;
 
+/// Mutable fields of an actively running download job inside [`crate::WeightStore`].
+pub(crate) struct ActiveDownload {
+    pub(crate) downloaded_bytes: u64,
+    pub(crate) total_bytes: Option<u64>,
+    pub(crate) bytes_per_sec: u64,
+    pub(crate) abort: Option<AbortHandle>,
+    pub(crate) xet_session: Option<XetSession>,
+}
+
 /// Discriminated state of one tracked download job inside [`crate::WeightStore`].
 pub(crate) enum DownloadJobState {
-    Downloading {
-        downloaded_bytes: u64,
-        total_bytes: Option<u64>,
-        bytes_per_sec: u64,
-        abort: Option<AbortHandle>,
-        xet_session: Option<XetSession>,
-    },
-    Failed {
-        message: String,
-    },
+    Downloading(ActiveDownload),
+    Failed { message: String },
 }
 
 impl DownloadJobState {
     /// Returns `true` when this job is actively downloading.
     pub(crate) fn is_downloading(&self) -> bool {
-        matches!(self, Self::Downloading { .. })
+        matches!(self, Self::Downloading(_))
+    }
+
+    /// Returns a mutable reference to the active download fields when downloading.
+    pub(crate) fn as_downloading_mut(&mut self) -> Option<&mut ActiveDownload> {
+        match self {
+            Self::Downloading(active) => Some(active),
+            Self::Failed { .. } => None,
+        }
     }
 
     /// Converts this internal job state into its wire [`WeightDownloadState`] representation.
     pub(crate) fn to_wire(&self) -> WeightDownloadState {
         match self {
-            Self::Downloading {
-                downloaded_bytes,
-                total_bytes,
-                bytes_per_sec,
-                ..
-            } => WeightDownloadState::Downloading {
-                downloaded_bytes: *downloaded_bytes,
-                total_bytes: *total_bytes,
-                bytes_per_sec: *bytes_per_sec,
+            Self::Downloading(active) => WeightDownloadState::Downloading {
+                downloaded_bytes: active.downloaded_bytes,
+                total_bytes: active.total_bytes,
+                bytes_per_sec: active.bytes_per_sec,
             },
             Self::Failed { message } => WeightDownloadState::Failed {
                 message: message.clone(),

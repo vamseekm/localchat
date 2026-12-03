@@ -6,12 +6,14 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
-use protocol::{HubWeightCard, HubWeightGroup, HubWeightSearchResponse, HubWeightSort, HubWeightSource};
+use protocol::{
+    HubWeightCard, HubWeightGroup, HubWeightSearchResponse, HubWeightSort, HubWeightSource,
+};
 use serde::Deserialize;
 
 use crate::{error::WeightError, xet::resolve_auth_header};
 
-const USER_AGENT: &str = "lchat/0.1";
+pub(crate) const USER_AGENT: &str = "lchat/0.1";
 const HUB_API_TIMEOUT: Duration = Duration::from_secs(20);
 const HUB_README_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SEARCH_LIMIT: usize = 25;
@@ -19,15 +21,18 @@ const MAX_MERGED_SOURCES: usize = 5;
 const MAX_CARD_SUMMARY_CHARS: usize = 1_800;
 
 /// Returns a shared pooled HTTP client for Hugging Face Hub metadata, file-tree, and README reads.
-fn hub_http_client() -> Result<&'static reqwest::Client, WeightError> {
+///
+/// # Errors
+/// Returns [`WeightError::Internal`] if building the underlying `reqwest::Client` fails.
+pub(crate) fn hub_http_client() -> Result<&'static reqwest::Client, WeightError> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    let result = CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|err| format!("Failed to build HTTP client: {err}"))
-    });
-    result
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .build()
+                .map_err(|err| format!("Failed to build HTTP client: {err}"))
+        })
         .as_ref()
         .map_err(|msg| WeightError::Internal(msg.clone()))
 }
@@ -38,14 +43,13 @@ async fn send_hub_get(
     timeout: Duration,
     auth: Option<&str>,
 ) -> Result<reqwest::Response, WeightError> {
-    let client = hub_http_client()?;
-    let mut req = client.get(url).timeout(timeout);
+    let mut req = hub_http_client()?.get(url).timeout(timeout);
     if let Some(bearer) = auth {
         req = req.header(reqwest::header::AUTHORIZATION, bearer);
     }
-    req.send().await.map_err(|err| {
-        WeightError::Upstream(format!("could not reach Hugging Face ({err})"))
-    })
+    req.send()
+        .await
+        .map_err(|err| WeightError::Upstream(format!("could not reach Hugging Face ({err})")))
 }
 
 /// One grouped GGUF variant (single file or complete sorted split-shard set) ready for display or
@@ -58,63 +62,52 @@ pub(crate) struct GroupedGguf {
 }
 
 /// Raw model search entry returned by `GET {endpoint}/api/models`.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct RawHubModel {
     id: String,
-    #[serde(default)]
     downloads: u64,
-    #[serde(default)]
     likes: u64,
-    #[serde(default, deserialize_with = "deserialize_gated")]
+    #[serde(deserialize_with = "deserialize_gated")]
     gated: bool,
-    #[serde(default)]
     private: bool,
-    #[serde(default)]
     last_modified: Option<String>,
-    #[serde(default)]
     tags: Vec<String>,
 }
 
 /// Raw file/directory entry returned by `GET {endpoint}/api/models/{owner}/{name}/tree/main`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct RawTreeEntry {
     #[serde(rename = "type")]
     entry_type: String,
     path: String,
-    #[serde(default)]
     size: u64,
-    #[serde(default)]
     lfs: Option<RawTreeLfs>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct RawTreeLfs {
-    #[serde(default)]
     size: u64,
 }
 
 /// Raw model metadata payload returned by `GET {endpoint}/api/models/{owner}/{name}?expand[]=...`.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct RawHubModelDetail {
-    #[serde(default)]
     last_modified: Option<String>,
-    #[serde(default, alias = "pipeline_tag")]
+    #[serde(alias = "pipeline_tag")]
     pipeline_tag: Option<String>,
-    #[serde(default)]
     tags: Vec<String>,
-    #[serde(default)]
     gguf: Option<RawGgufInfo>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct RawGgufInfo {
-    #[serde(default)]
     architecture: Option<String>,
-    #[serde(default)]
     context_length: Option<u64>,
-    #[serde(default)]
     total: Option<u64>,
 }
 
@@ -123,8 +116,7 @@ fn deserialize_gated<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(match value {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
         serde_json::Value::Bool(flag) => flag,
         serde_json::Value::String(text) => !text.is_empty() && text != "false",
         _ => false,
@@ -150,9 +142,9 @@ pub(crate) async fn search_hub_models(
         ));
     }
 
-    let group_limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     // Fetch extra raw repos so cross-uploader merging still yields up to `group_limit` unique models.
-    let raw_limit = (group_limit * 4).clamp(20, 80);
+    let group_limit = limit.clamp(1, MAX_SEARCH_LIMIT);
+    let raw_limit = (group_limit * 4).clamp(20, 80).to_string();
     let hf_sort = match sort {
         HubWeightSort::Downloads => "downloads",
         HubWeightSort::Trending => "trendingScore",
@@ -164,32 +156,26 @@ pub(crate) async fn search_hub_models(
     let mut url = reqwest::Url::parse(&format!("{base}/api/models")).map_err(|err| {
         WeightError::Internal(format!("Invalid Hugging Face search endpoint: {err}"))
     })?;
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("search", &normalized);
-        pairs.append_pair("filter", "gguf");
-        pairs.append_pair("sort", hf_sort);
-        pairs.append_pair("direction", "-1");
-        pairs.append_pair("limit", &raw_limit.to_string());
-        for field in [
-            "downloads",
-            "likes",
-            "lastModified",
-            "gated",
-            "private",
-            "tags",
-        ] {
-            pairs.append_pair("expand[]", field);
-        }
-    }
+    url.query_pairs_mut().extend_pairs([
+        ("search", normalized.as_str()),
+        ("filter", "gguf"),
+        ("sort", hf_sort),
+        ("direction", "-1"),
+        ("limit", &raw_limit),
+        ("expand[]", "downloads"),
+        ("expand[]", "likes"),
+        ("expand[]", "lastModified"),
+        ("expand[]", "gated"),
+        ("expand[]", "private"),
+        ("expand[]", "tags"),
+    ]);
 
     let models: Vec<RawHubModel> = fetch_hub_json(url, "Hugging Face search").await?;
-    let mut grouped = group_search_results(models, sort);
-    grouped.truncate(group_limit);
-
+    let mut results = group_search_results(models, sort);
+    results.truncate(group_limit);
     Ok(HubWeightSearchResponse {
         query: normalized,
-        results: grouped,
+        results,
     })
 }
 
@@ -222,32 +208,25 @@ pub(crate) async fn fetch_merged_repo_gguf_variants(
     }
 
     // Fetch recursive GGUF trees concurrently while preserving source priority order.
-    let results: Vec<(String, Result<Vec<GroupedGguf>, WeightError>)> =
-        stream::iter(clean_repos.into_iter())
-            .map(|repo| {
-                let endpoint = endpoint.to_string();
-                async move {
-                    let res = fetch_repo_gguf_variants(&endpoint, &repo).await;
-                    (repo, res)
-                }
-            })
-            .buffered(4)
-            .collect()
-            .await;
+    let results: Vec<_> = stream::iter(clean_repos)
+        .map(|repo| async move {
+            let res = fetch_repo_gguf_variants(endpoint, &repo).await;
+            (repo, res)
+        })
+        .buffered(4)
+        .collect()
+        .await;
 
     let mut merged = Vec::new();
-    let mut first_err: Option<WeightError> = None;
+    let mut first_err = None;
     for (repo, res) in results {
         match res {
             Ok(variants) => merged.push((repo, variants)),
             Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+                first_err.get_or_insert(err);
             }
         }
     }
-
     if merged.is_empty()
         && let Some(err) = first_err
     {
@@ -264,52 +243,41 @@ pub(crate) async fn fetch_hub_model_card(
     base_repo: Option<&str>,
 ) -> Option<HubWeightCard> {
     let base = endpoint.trim_end_matches('/');
-    let trimmed_primary = primary_repo.trim();
-    validate_repo_pair(trimmed_primary).ok()?;
+    let primary = primary_repo.trim();
+    validate_repo_pair(primary).ok()?;
 
-    let detail_url = reqwest::Url::parse(&format!(
-        "{base}/api/models/{trimmed_primary}?expand[]=gguf&expand[]=tags&expand[]=lastModified&expand[]=pipeline_tag"
-    ))
-    .ok();
-
+    // Fetch structured model detail metadata and raw README in parallel.
+    let detail_fut = async {
+        let url = reqwest::Url::parse(&format!(
+            "{base}/api/models/{primary}?expand[]=gguf&expand[]=tags&expand[]=lastModified&expand[]=pipeline_tag"
+        ))
+        .ok()?;
+        fetch_hub_json::<RawHubModelDetail>(url, "Model card metadata")
+            .await
+            .ok()
+    };
     let (detail, readme) = futures::future::join(
-        async {
-            match detail_url {
-                Some(url) => fetch_hub_json::<RawHubModelDetail>(url, "Model card metadata")
-                    .await
-                    .ok(),
-                None => None,
-            }
-        },
-        fetch_readme_with_fallback(base, trimmed_primary, base_repo),
+        detail_fut,
+        fetch_readme_with_fallback(base, primary, base_repo),
     )
     .await;
 
-    let (readme_repo, raw_readme) = match readme {
-        Some((repo, text)) => (repo, text),
-        None => (
-            base_repo
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .unwrap_or(trimmed_primary)
-                .to_string(),
+    let (readme_repo, raw_readme) = readme.unwrap_or_else(|| {
+        (
+            non_empty_trimmed(base_repo).unwrap_or(primary).to_string(),
             String::new(),
-        ),
-    };
+        )
+    });
     let summary = clean_model_card_markdown(&raw_readme);
 
-    let gguf = detail.as_ref().and_then(|info| info.gguf.as_ref());
-    let architecture = gguf.and_then(|g| g.architecture.clone());
-    let parameters = gguf.and_then(|g| g.total).map(format_parameter_count);
-    let context_length = gguf.and_then(|g| g.context_length);
-    let license = detail.as_ref().and_then(|info| extract_license(&info.tags));
-    let pipeline_tag = detail.as_ref().and_then(|info| info.pipeline_tag.clone());
-    let last_modified = detail.as_ref().and_then(|info| info.last_modified.clone());
-
+    let detail = detail.unwrap_or_default();
+    let gguf = detail.gguf.unwrap_or_default();
+    let parameters = gguf.total.map(format_parameter_count);
+    let license = extract_license(&detail.tags);
     if summary.is_empty()
-        && architecture.is_none()
+        && gguf.architecture.is_none()
         && parameters.is_none()
-        && context_length.is_none()
+        && gguf.context_length.is_none()
         && license.is_none()
     {
         return None;
@@ -317,12 +285,12 @@ pub(crate) async fn fetch_hub_model_card(
 
     Some(HubWeightCard {
         summary,
-        architecture,
+        architecture: gguf.architecture,
         parameters,
-        context_length,
+        context_length: gguf.context_length,
         license,
-        pipeline_tag,
-        last_modified,
+        pipeline_tag: detail.pipeline_tag,
+        last_modified: detail.last_modified,
         source_url: format!("https://huggingface.co/{readme_repo}"),
     })
 }
@@ -333,12 +301,11 @@ async fn fetch_repo_gguf_variants(
     repo: &str,
 ) -> Result<Vec<GroupedGguf>, WeightError> {
     let (owner, name) = validate_repo_pair(repo)?;
-
     let base = endpoint.trim_end_matches('/');
-    let mut url =
-        reqwest::Url::parse(&format!("{base}/api/models/{owner}/{name}/tree/main")).map_err(
-            |err| WeightError::Internal(format!("Invalid Hugging Face tree endpoint: {err}")),
-        )?;
+    let mut url = reqwest::Url::parse(&format!("{base}/api/models/{owner}/{name}/tree/main"))
+        .map_err(|err| {
+            WeightError::Internal(format!("Invalid Hugging Face tree endpoint: {err}"))
+        })?;
     url.query_pairs_mut().append_pair("recursive", "true");
 
     let entries: Vec<RawTreeEntry> = fetch_hub_json(url, "Hugging Face file list").await?;
@@ -348,31 +315,25 @@ async fn fetch_repo_gguf_variants(
         .map(|entry| {
             let size = entry
                 .lfs
-                .as_ref()
                 .map(|lfs| lfs.size)
-                .filter(|size| *size > 0)
+                .filter(|&size| size > 0)
                 .unwrap_or(entry.size);
             (entry.path, size)
         })
         .collect();
-
     Ok(group_gguf_entries(raw_files))
 }
 
 /// Validates a strict `owner/name` repository string and returns `(owner, name)`.
 fn validate_repo_pair(repo: &str) -> Result<(&str, &str), WeightError> {
-    let trimmed = repo.trim();
-    let Some((owner, name)) = trimmed.split_once('/') else {
-        return Err(WeightError::InvalidInput(
-            "Repository must be in owner/name format.".to_string(),
-        ));
-    };
-    if owner.is_empty() || name.is_empty() || name.contains('/') || owner.contains("--") {
-        return Err(WeightError::InvalidInput(
-            "Repository must be in owner/name format.".to_string(),
-        ));
-    }
-    Ok((owner, name))
+    repo.trim()
+        .split_once('/')
+        .filter(|(owner, name)| {
+            !owner.is_empty() && !name.is_empty() && !name.contains('/') && !owner.contains("--")
+        })
+        .ok_or_else(|| {
+            WeightError::InvalidInput("Repository must be in owner/name format.".to_string())
+        })
 }
 
 /// Fetches raw `README.md` from `base_repo` first when available, falling back to `primary_repo`
@@ -382,19 +343,15 @@ async fn fetch_readme_with_fallback(
     primary_repo: &str,
     base_repo: Option<&str>,
 ) -> Option<(String, String)> {
-    let mut candidates = Vec::new();
-    if let Some(base_id) = base_repo.map(str::trim).filter(|r| !r.is_empty())
-        && validate_repo_pair(base_id).is_ok()
-    {
-        candidates.push(base_id.to_string());
-    }
-    if !candidates.iter().any(|c| c == primary_repo) {
-        candidates.push(primary_repo.to_string());
-    }
-
+    let base_candidate = base_repo
+        .map(str::trim)
+        .filter(|repo| *repo != primary_repo && validate_repo_pair(repo).is_ok());
     let auth = resolve_auth_header();
 
-    for repo in candidates {
+    for repo in base_candidate
+        .into_iter()
+        .chain(std::iter::once(primary_repo))
+    {
         let Ok(url) = reqwest::Url::parse(&format!("{base_endpoint}/{repo}/raw/main/README.md"))
         else {
             continue;
@@ -402,13 +359,11 @@ async fn fetch_readme_with_fallback(
         let Ok(resp) = send_hub_get(url, HUB_README_TIMEOUT, auth.as_deref()).await else {
             continue;
         };
-        if !resp.status().is_success() {
-            continue;
-        }
-        if let Ok(text) = resp.text().await
+        if resp.status().is_success()
+            && let Ok(text) = resp.text().await
             && !text.trim().is_empty()
         {
-            return Some((repo, text));
+            return Some((repo.to_string(), text));
         }
     }
     None
@@ -428,16 +383,18 @@ fn format_parameter_count(total: u64) -> String {
 /// Cleans a Hugging Face `README.md` model card into readable plain-text paragraphs by removing
 /// YAML frontmatter, HTML comments/tags, markdown badges/images, code fences, and table noise.
 pub(crate) fn clean_model_card_markdown(raw: &str) -> String {
-    let without_frontmatter = strip_yaml_frontmatter(raw);
-    let without_comments = strip_delimited_blocks(without_frontmatter, "<!--", "-->");
-    let without_html = strip_html_tags(&without_comments);
-    let decoded = decode_basic_entities(&without_html);
+    let decoded = decode_basic_entities(&strip_html_tags(&strip_delimited_blocks(
+        strip_yaml_frontmatter(raw),
+        "<!--",
+        "-->",
+    )));
 
     let mut lines: Vec<String> = Vec::new();
     let mut in_code_fence = false;
     let mut total_chars = 0usize;
     let mut truncated = false;
 
+    // Filter code fences, tables, reference definitions, and inline markup up to the summary cap.
     for raw_line in decoded.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("```") {
@@ -447,7 +404,6 @@ pub(crate) fn clean_model_card_markdown(raw: &str) -> String {
         if in_code_fence {
             continue;
         }
-        // Skip markdown table rows, rules, and pure badge/image lines.
         if trimmed.is_empty() {
             if lines.last().is_some_and(|prev| !prev.is_empty()) {
                 lines.push(String::new());
@@ -456,26 +412,26 @@ pub(crate) fn clean_model_card_markdown(raw: &str) -> String {
         }
         if trimmed.starts_with('|')
             || is_markdown_ref_def(trimmed)
-            || trimmed.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | ' '))
+            || trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '*' | '_' | '=' | ' '))
         {
             continue;
         }
 
         let cleaned = clean_markdown_inline(trimmed);
-        let cleaned = cleaned.trim();
         if cleaned.is_empty() {
             continue;
         }
-
         if total_chars + cleaned.len() > MAX_CARD_SUMMARY_CHARS {
             truncated = true;
             break;
         }
         total_chars += cleaned.len() + 1;
-        lines.push(cleaned.to_string());
+        lines.push(cleaned);
     }
 
-    while lines.last().is_some_and(|l| l.is_empty()) {
+    while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
     let mut out = lines.join("\n");
@@ -488,20 +444,17 @@ pub(crate) fn clean_model_card_markdown(raw: &str) -> String {
 /// Strips leading `---\n...\n---` YAML frontmatter from a Hugging Face README.
 fn strip_yaml_frontmatter(raw: &str) -> &str {
     let trimmed = raw.trim_start_matches('\u{feff}');
-    let Some(after_open) = trimmed.strip_prefix("---") else {
-        return trimmed;
-    };
-    let Some(after_newline) = after_open
-        .strip_prefix("\r\n")
-        .or_else(|| after_open.strip_prefix('\n'))
+    let Some(body) = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))
     else {
         return trimmed;
     };
     let mut offset = 0usize;
-    for line in after_newline.split_inclusive('\n') {
+    for line in body.split_inclusive('\n') {
         offset += line.len();
         if line.trim() == "---" {
-            return &after_newline[offset..];
+            return &body[offset..];
         }
     }
     trimmed
@@ -511,14 +464,12 @@ fn strip_yaml_frontmatter(raw: &str) -> &str {
 fn strip_delimited_blocks(input: &str, start: &str, end: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(open_idx) = rest.find(start) {
-        out.push_str(&rest[..open_idx]);
-        let after_open = &rest[open_idx + start.len()..];
-        if let Some(close_idx) = after_open.find(end) {
-            rest = &after_open[close_idx + end.len()..];
-        } else {
+    while let Some((before, after_open)) = rest.split_once(start) {
+        out.push_str(before);
+        let Some((_, after_close)) = after_open.split_once(end) else {
             return out;
-        }
+        };
+        rest = after_close;
     }
     out.push_str(rest);
     out
@@ -526,42 +477,30 @@ fn strip_delimited_blocks(input: &str, start: &str, end: &str) -> String {
 
 /// Strips HTML tags while inserting newlines on block-level tags so paragraphs stay separated.
 fn strip_html_tags(input: &str) -> String {
+    const BLOCK_TAGS: &[&str] = &[
+        "p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr",
+    ];
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '<' {
-            let mut tag = String::new();
-            let mut closed = false;
-            for inner in chars.by_ref() {
-                if inner == '>' {
-                    closed = true;
-                    break;
-                }
-                if tag.len() < 32 {
-                    tag.push(inner);
-                }
-            }
-            if !closed {
-                out.push('<');
-                out.push_str(&tag);
-                break;
-            }
-            let tag_lower = tag.trim().to_ascii_lowercase();
-            let tag_name = tag_lower
-                .trim_start_matches('/')
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            if matches!(
-                tag_name,
-                "p" | "div" | "br" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr"
-            ) {
-                out.push('\n');
-            }
-        } else {
-            out.push(ch);
+    let mut rest = input;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('>') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let tag_name = after_open[..close]
+            .trim()
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if BLOCK_TAGS.iter().any(|t| tag_name.eq_ignore_ascii_case(t)) {
+            out.push('\n');
         }
+        rest = &after_open[close + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -580,90 +519,68 @@ fn decode_basic_entities(input: &str) -> String {
 /// Cleans one markdown line: removes images/badges, converts `[label](url)` links to `label`,
 /// strips heading `#`, blockquote `>`, and inline emphasis markers.
 fn clean_markdown_inline(line: &str) -> String {
-    let mut text = line
+    let stripped = line
         .trim_start_matches('#')
         .trim_start()
         .trim_start_matches('>')
-        .trim_start()
-        .to_string();
+        .trim_start();
     // Skip GitHub-style alert markers like `[!Note]`.
-    if text.starts_with("[!") && text.ends_with(']') {
+    if stripped.starts_with("[!") && stripped.ends_with(']') {
         return String::new();
     }
-
-    // Remove linked badges `[![alt](img)](link)` and standalone images `![alt](img)`.
-    text = strip_markdown_images(&text);
-    // Replace remaining `[label](url)` with plain `label`.
-    text = flatten_markdown_links(&text);
-    // Strip inline bold/code markers and collapse multiple spaces.
-    text = text.replace("**", "").replace("__", "").replace('`', "");
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let plain = flatten_markdown_links(&strip_markdown_images(stripped))
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Removes `[![...](...)](...)` badges and `![...](...)` markdown images from `input`.
 fn strip_markdown_images(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // Linked badge `[![...](...)](...)`
-        if input[i..].starts_with("[![")
-            && let Some(end) = skip_bracket_paren(&input[i + 1..])
+    let mut rest = input;
+    while let Some(pos) = rest.find("![") {
+        let is_badge = pos > 0 && rest.as_bytes()[pos - 1] == b'[';
+        if let Some((_, after_img)) = rest[pos..]
+            .split_once("](")
+            .and_then(|(_, s)| s.split_once(')'))
         {
-            let after_inner = i + 1 + end;
-            if input[after_inner..].starts_with("](")
-                && let Some(close_outer) = input[after_inner + 2..].find(')')
+            if is_badge
+                && let Some((_, after_badge)) =
+                    after_img.strip_prefix("](").and_then(|s| s.split_once(')'))
             {
-                i = after_inner + 2 + close_outer + 1;
+                out.push_str(&rest[..pos - 1]);
+                rest = after_badge;
                 continue;
             }
-        }
-        // Standalone image `![...](...)`
-        if input[i..].starts_with("![")
-            && let Some(end) = skip_bracket_paren(&input[i..])
-        {
-            i += end;
+            out.push_str(&rest[..pos]);
+            rest = after_img;
             continue;
         }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push_str(&rest[..pos + 2]);
+        rest = &rest[pos + 2..];
     }
+    out.push_str(rest);
     out
-}
-
-/// Skips `![alt](url)` starting at index 0 of `slice`, returning the byte length consumed.
-fn skip_bracket_paren(slice: &str) -> Option<usize> {
-    let close_bracket = slice.find("](")?;
-    let after = &slice[close_bracket + 2..];
-    let close_paren = after.find(')')?;
-    Some(close_bracket + 2 + close_paren + 1)
 }
 
 /// Replaces `[label](url)` and `[label][ref]` markdown links with plain `label`.
 fn flatten_markdown_links(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close_label) = after_open.find(']') {
-            let label = &after_open[..close_label];
-            let after_label = &after_open[close_label + 1..];
-            if let Some(after_paren) = after_label.strip_prefix('(')
-                && let Some(close) = after_paren.find(')')
-            {
-                out.push_str(label);
-                rest = &after_paren[close + 1..];
-                continue;
-            }
-            if let Some(after_ref) = after_label.strip_prefix('[')
-                && let Some(close) = after_ref.find(']')
-            {
-                out.push_str(label);
-                rest = &after_ref[close + 1..];
-                continue;
-            }
+    while let Some((before, after_open)) = rest.split_once('[') {
+        out.push_str(before);
+        if let Some((label, after_label)) = after_open.split_once(']')
+            && let Some(after_link) = [('(', ')'), ('[', ']')].into_iter().find_map(|(l, r)| {
+                after_label
+                    .strip_prefix(l)?
+                    .split_once(r)
+                    .map(|(_, tail)| tail)
+            })
+        {
+            out.push_str(label);
+            rest = after_link;
+            continue;
         }
         out.push('[');
         rest = after_open;
@@ -674,14 +591,14 @@ fn flatten_markdown_links(input: &str) -> String {
 
 /// Returns `true` for standalone markdown reference-link definition lines (`[id]: https://...`).
 fn is_markdown_ref_def(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix('[') else {
-        return false;
-    };
-    let Some(close) = rest.find("]:") else {
-        return false;
-    };
-    let target = rest[close + 2..].trim();
-    target.starts_with("http://") || target.starts_with("https://") || target.starts_with('/')
+    line.strip_prefix('[')
+        .and_then(|rest| rest.split_once("]:"))
+        .is_some_and(|(_, target)| {
+            let target = target.trim();
+            target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with('/')
+        })
 }
 
 /// Executes a GET request against Hugging Face Hub with optional `HF_TOKEN` auth and maps
@@ -698,22 +615,24 @@ async fn fetch_hub_json<T: serde::de::DeserializeOwned>(
             other => other,
         })?;
 
-    let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(WeightError::Upstream(
-            "Hugging Face rejected access (HTTP 401/403). Set HF_TOKEN to access gated or private repositories."
-                .to_string(),
-        ));
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(WeightError::NotFound(
-            "Repository was not found on Hugging Face.".to_string(),
-        ));
-    }
-    if !status.is_success() {
-        return Err(WeightError::Upstream(format!(
-            "{context} failed: Hugging Face returned HTTP {status}."
-        )));
+    match resp.status() {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            return Err(WeightError::Upstream(
+                "Hugging Face rejected access (HTTP 401/403). Set HF_TOKEN to access gated or private repositories."
+                    .to_string(),
+            ));
+        }
+        reqwest::StatusCode::NOT_FOUND => {
+            return Err(WeightError::NotFound(
+                "Repository was not found on Hugging Face.".to_string(),
+            ));
+        }
+        status if !status.is_success() => {
+            return Err(WeightError::Upstream(format!(
+                "{context} failed: Hugging Face returned HTTP {status}."
+            )));
+        }
+        _ => {}
     }
 
     resp.json::<T>().await.map_err(|err| {
@@ -735,7 +654,7 @@ pub(crate) fn normalize_hub_query(raw: &str) -> String {
         "http://huggingface.co/",
         "huggingface.co/",
     ]
-    .iter()
+    .into_iter()
     .find_map(|prefix| {
         lower
             .strip_prefix(prefix)
@@ -758,20 +677,17 @@ pub(crate) fn normalize_hub_query(raw: &str) -> String {
 fn group_search_results(models: Vec<RawHubModel>, sort: HubWeightSort) -> Vec<HubWeightGroup> {
     let mut groups: HashMap<String, (usize, HubWeightGroup)> = HashMap::new();
 
+    // Merge repositories by normalized display name while preserving earliest search rank.
     for (rank, model) in models.into_iter().enumerate() {
-        let Some((author, _repo_name)) = model.id.split_once('/') else {
+        let Some((author, _)) = model.id.split_once('/') else {
             continue;
         };
         let base_repo = extract_base_repo(&model.tags);
-        let display_source = base_repo.as_deref().unwrap_or(&model.id);
-        let display_name = clean_display_name(display_source);
+        let display_name = clean_display_name(base_repo.as_deref().unwrap_or(&model.id));
         if display_name.is_empty() {
             continue;
         }
-        // Key by normalized lowercase model name so uploaders without `base_model` tags still merge.
         let group_key = display_name.to_ascii_lowercase();
-        let license = extract_license(&model.tags);
-
         let source = HubWeightSource {
             repo: model.id.clone(),
             author: author.to_string(),
@@ -779,7 +695,7 @@ fn group_search_results(models: Vec<RawHubModel>, sort: HubWeightSort) -> Vec<Hu
             likes: model.likes,
             gated: model.gated,
             private: model.private,
-            license,
+            license: extract_license(&model.tags),
             last_modified: model.last_modified,
         };
 
@@ -787,9 +703,9 @@ fn group_search_results(models: Vec<RawHubModel>, sort: HubWeightSort) -> Vec<Hu
             (
                 rank,
                 HubWeightGroup {
-                    id: base_repo.clone().unwrap_or_else(|| group_key.clone()),
+                    id: group_key,
                     display_name,
-                    base_repo: base_repo.clone(),
+                    base_repo: None,
                     total_downloads: 0,
                     max_likes: 0,
                     last_modified: None,
@@ -805,24 +721,26 @@ fn group_search_results(models: Vec<RawHubModel>, sort: HubWeightSort) -> Vec<Hu
         }
         entry.total_downloads = entry.total_downloads.saturating_add(source.downloads);
         entry.max_likes = entry.max_likes.max(source.likes);
-        if let Some(mod_ts) = &source.last_modified
-            && entry
-                .last_modified
-                .as_deref()
-                .is_none_or(|current| mod_ts.as_str() > current)
-        {
-            entry.last_modified = Some(mod_ts.clone());
+        if source.last_modified > entry.last_modified {
+            entry.last_modified = source.last_modified.clone();
         }
-        if !entry.sources.iter().any(|existing| existing.repo == source.repo) {
+        if !entry
+            .sources
+            .iter()
+            .any(|existing| existing.repo == source.repo)
+        {
             entry.sources.push(source);
         }
     }
 
+    // Order uploader sources within each group and sort groups by the requested Hub sort key.
     let mut ordered: Vec<(usize, HubWeightGroup)> = groups.into_values().collect();
     for (_, group) in &mut ordered {
-        group
-            .sources
-            .sort_by(|a, b| b.downloads.cmp(&a.downloads).then_with(|| a.repo.cmp(&b.repo)));
+        group.sources.sort_by(|a, b| {
+            b.downloads
+                .cmp(&a.downloads)
+                .then_with(|| a.repo.cmp(&b.repo))
+        });
     }
     ordered.sort_by(|(rank_a, a), (rank_b, b)| match sort {
         HubWeightSort::Downloads => b
@@ -849,15 +767,14 @@ fn group_search_results(models: Vec<RawHubModel>, sort: HubWeightSort) -> Vec<Hu
 pub(crate) fn clean_display_name(repo_or_base: &str) -> String {
     let raw_name = repo_or_base
         .rsplit_once('/')
-        .map(|(_, name)| name)
-        .unwrap_or(repo_or_base);
+        .map_or(repo_or_base, |(_, name)| name);
     let lower = raw_name.to_ascii_lowercase();
-    let trimmed = if lower.ends_with("-gguf") || lower.ends_with("_gguf") || lower.ends_with(".gguf")
-    {
-        &raw_name[..raw_name.len() - 5]
-    } else {
-        raw_name
-    };
+    let trimmed =
+        if lower.ends_with("-gguf") || lower.ends_with("_gguf") || lower.ends_with(".gguf") {
+            &raw_name[..raw_name.len() - 5]
+        } else {
+            raw_name
+        };
     trimmed
         .replace(['-', '_'], " ")
         .split_whitespace()
@@ -876,7 +793,7 @@ fn extract_base_repo(tags: &[String]) -> Option<String> {
             return Some(rest.to_string());
         }
         if fallback.is_none()
-            && let Some((_relation, candidate)) = rest.split_once(':')
+            && let Some((_, candidate)) = rest.split_once(':')
             && validate_repo_pair(candidate).is_ok()
         {
             fallback = Some(candidate.to_string());
@@ -889,20 +806,16 @@ fn extract_base_repo(tags: &[String]) -> Option<String> {
 fn extract_license(tags: &[String]) -> Option<String> {
     tags.iter().find_map(|tag| {
         let value = tag.strip_prefix("license:")?.trim();
-        if value.is_empty() || value.eq_ignore_ascii_case("other") {
-            None
-        } else {
-            Some(value.to_string())
-        }
+        (!value.is_empty() && !value.eq_ignore_ascii_case("other")).then(|| value.to_string())
     })
 }
 
 /// Filters auxiliary `.gguf` files (`mmproj`, `imatrix`), groups complete split-shard sets into
 /// sorted multi-file entries, extracts precision codes, and sorts ascending by total size.
 pub(crate) fn group_gguf_entries(raw_files: Vec<(String, u64)>) -> Vec<GroupedGguf> {
-    let mut singles: Vec<GroupedGguf> = Vec::new();
+    let mut singles = Vec::new();
     // Map split prefix -> (expected total shards, shard index -> (path, size)).
-    let mut shards: BTreeMap<String, (u32, BTreeMap<u32, (String, u64)>)> = BTreeMap::new();
+    let mut shards = BTreeMap::new();
 
     for (path, size) in raw_files {
         if !path.to_ascii_lowercase().ends_with(".gguf") || is_auxiliary_gguf(&path) {
@@ -916,9 +829,8 @@ pub(crate) fn group_gguf_entries(raw_files: Vec<(String, u64)>) -> Vec<GroupedGg
                 entry.1.insert(index, (path, size));
             }
         } else {
-            let quantization = extract_quantization(&path);
             singles.push(GroupedGguf {
-                quantization,
+                quantization: extract_quantization(&path),
                 files: vec![path],
                 size_bytes: size,
             });
@@ -926,22 +838,19 @@ pub(crate) fn group_gguf_entries(raw_files: Vec<(String, u64)>) -> Vec<GroupedGg
     }
 
     // Keep only complete shard sets (1..=total) sorted in ascending shard index order.
-    for (_prefix, (total, parts)) in shards {
-        if parts.len() as u32 != total || !(1..=total).all(|idx| parts.contains_key(&idx)) {
+    for (_, (total, parts)) in shards {
+        if parts.len() as u32 != total || !parts.keys().copied().eq(1..=total) {
             continue;
         }
-        let mut files = Vec::with_capacity(parts.len());
-        let mut total_size = 0u64;
-        for (_idx, (path, size)) in parts {
-            files.push(path);
-            total_size = total_size.saturating_add(size);
-        }
+        let size_bytes = parts
+            .values()
+            .fold(0u64, |acc, (_, size)| acc.saturating_add(*size));
+        let files: Vec<String> = parts.into_values().map(|(path, _)| path).collect();
         if let Some(first) = files.first() {
-            let quantization = extract_quantization(first);
             singles.push(GroupedGguf {
-                quantization,
+                quantization: extract_quantization(first),
                 files,
-                size_bytes: total_size,
+                size_bytes,
             });
         }
     }
@@ -970,31 +879,21 @@ fn is_auxiliary_gguf(path: &str) -> bool {
 fn parse_split_shard(path: &str) -> Option<(String, u32, u32)> {
     let stem = strip_gguf_ext(path)?;
     // Expect `-NNNNN-of-MMMMM` (15 ASCII bytes) at the end of `stem`.
-    if stem.len() <= 15 {
-        return None;
-    }
-    let split_at = stem.len() - 15;
-    if !stem.is_char_boundary(split_at) {
-        return None;
-    }
-    let suffix = &stem[split_at..];
-    let bytes = suffix.as_bytes();
-    if bytes[0] != b'-' || &bytes[6..10] != b"-of-" {
-        return None;
-    }
-    let idx_str = &suffix[1..6];
-    let total_str = &suffix[10..15];
-    if !idx_str.bytes().all(|b| b.is_ascii_digit())
+    let split_at = stem
+        .len()
+        .checked_sub(15)
+        .filter(|&idx| idx > 0 && stem.is_char_boundary(idx))?;
+    let (prefix, suffix) = stem.split_at(split_at);
+    let (idx_str, total_str) = suffix.strip_prefix('-')?.split_once("-of-")?;
+    if idx_str.len() != 5
+        || total_str.len() != 5
+        || !idx_str.bytes().all(|b| b.is_ascii_digit())
         || !total_str.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }
-    let index: u32 = idx_str.parse().ok()?;
-    let total: u32 = total_str.parse().ok()?;
-    if total < 2 || index == 0 || index > total {
-        return None;
-    }
-    Some((stem[..split_at].to_string(), index, total))
+    let (index, total): (u32, u32) = (idx_str.parse().ok()?, total_str.parse().ok()?);
+    (total >= 2 && (1..=total).contains(&index)).then(|| (prefix.to_string(), index, total))
 }
 
 /// Extracts the uppercase GGUF precision label (such as `Q4_K_M`, `UD-Q4_K_XL`, `IQ4_XS`,
@@ -1009,22 +908,21 @@ pub(crate) fn extract_quantization(path: &str) -> String {
         .next()
         .unwrap_or(&stem_without_shard);
 
-    // Check hyphen-delimited tokens first (handling `UD-<quant>` prefixes).
-    let dash_parts: Vec<&str> = filename_stem.split('-').collect();
-    if let Some(found) = find_precision_in_tokens(&dash_parts) {
-        return found;
-    }
-
-    // Fall back to dot-delimited names (for example `model.Q4_K_M.gguf`).
-    let dot_parts: Vec<&str> = filename_stem.split('.').collect();
-    if let Some(found) = find_precision_in_tokens(&dot_parts) {
-        return found;
+    // Check hyphen-delimited tokens first (handling `UD-<quant>`), then dot-delimited names.
+    for sep in ['-', '.'] {
+        let parts: Vec<&str> = filename_stem.split(sep).collect();
+        if let Some(found) = find_precision_in_tokens(&parts) {
+            return found;
+        }
     }
 
     // Fall back to the immediate parent folder if it names the precision (e.g. `BF16/model.gguf`).
     if let Some((parent, _)) = path.rsplit_once('/') {
-        let dir = parent.rsplit('/').next().unwrap_or(parent);
-        let upper = dir.to_ascii_uppercase();
+        let upper = parent
+            .rsplit('/')
+            .next()
+            .unwrap_or(parent)
+            .to_ascii_uppercase();
         if is_precision_token(&upper) {
             return upper;
         }
@@ -1038,10 +936,11 @@ fn find_precision_in_tokens(tokens: &[&str]) -> Option<String> {
     for idx in (0..tokens.len()).rev() {
         let upper = tokens[idx].to_ascii_uppercase();
         if is_precision_token(&upper) {
-            if idx > 0 && tokens[idx - 1].eq_ignore_ascii_case("ud") {
-                return Some(format!("UD-{upper}"));
-            }
-            return Some(upper);
+            return Some(if idx > 0 && tokens[idx - 1].eq_ignore_ascii_case("ud") {
+                format!("UD-{upper}")
+            } else {
+                upper
+            });
         }
     }
     None
@@ -1049,73 +948,60 @@ fn find_precision_in_tokens(tokens: &[&str]) -> Option<String> {
 
 /// Returns `true` when `upper` matches a known GGUF quantization or floating-point precision code.
 fn is_precision_token(upper: &str) -> bool {
-    if matches!(
+    matches!(
         upper,
         "BF16" | "F16" | "F32" | "FP16" | "FP32" | "FP8" | "INT4" | "INT8"
-    ) {
-        return true;
-    }
-    if upper.starts_with("MXFP") {
-        return true;
-    }
-    for prefix in ["IQ", "TQ", "Q"] {
-        if let Some(rest) = upper.strip_prefix(prefix)
-            && let Some(first) = rest.chars().next()
-            && first.is_ascii_digit()
-            && rest.contains('_')
-        {
-            return true;
-        }
-    }
-    false
+    ) || upper.starts_with("MXFP")
+        || ["IQ", "TQ", "Q"].into_iter().any(|prefix| {
+            upper.strip_prefix(prefix).is_some_and(|rest| {
+                rest.as_bytes().first().is_some_and(u8::is_ascii_digit) && rest.contains('_')
+            })
+        })
 }
 
 /// Strips a case-insensitive `.gguf` extension from `path`.
 fn strip_gguf_ext(path: &str) -> Option<&str> {
     let split_at = path.len().checked_sub(5)?;
-    if path.is_char_boundary(split_at) && path[split_at..].eq_ignore_ascii_case(".gguf") {
-        Some(&path[..split_at])
-    } else {
-        None
-    }
+    (path.is_char_boundary(split_at) && path[split_at..].eq_ignore_ascii_case(".gguf"))
+        .then(|| &path[..split_at])
 }
 
 /// Derives a deterministic, URL-safe custom weights ID (`hf--<slug>--<hash8>`) from `(repo, files)`
 /// so custom downloads stay stable across app restarts and startup auto-restore.
 pub(crate) fn deterministic_weight_id(repo: &str, files: &[String], quantization: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |byte: u8| {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    };
-    for &byte in repo.as_bytes() {
-        mix(byte);
-    }
-    for file in files {
-        mix(0xff);
-        for &byte in file.as_bytes() {
-            mix(byte);
+    let mut mix = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
         }
+    };
+    mix(repo.as_bytes());
+    for file in files {
+        mix(&[0xff]);
+        mix(file.as_bytes());
     }
 
-    let slug_raw = format!("{repo}-{quantization}");
     let mut slug = String::new();
-    let mut last_dash = false;
-    for ch in slug_raw.chars() {
+    for ch in format!("{repo}-{quantization}").chars() {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash && !slug.is_empty() {
+        } else if !slug.is_empty() && !slug.ends_with('-') {
             slug.push('-');
-            last_dash = true;
         }
         if slug.len() >= 48 {
             break;
         }
     }
-    let slug = slug.trim_matches('-');
-    let short_hash = (hash ^ (hash >> 32)) as u32;
-    format!("hf--{slug}--{short_hash:08x}")
+    format!(
+        "hf--{}--{:08x}",
+        slug.trim_matches('-'),
+        (hash ^ (hash >> 32)) as u32
+    )
+}
+
+/// Returns the trimmed string slice when `value` is present and non-empty.
+pub(crate) fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Builds a unique, readable display name for a custom Hugging Face GGUF entry, keeping uploader
@@ -1125,9 +1011,7 @@ pub(crate) fn custom_entry_display_name(
     display_name: Option<&str>,
     quantization: &str,
 ) -> String {
-    let base = display_name
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
+    let base = non_empty_trimmed(display_name)
         .map(str::to_string)
         .unwrap_or_else(|| clean_display_name(repo));
     let author = repo.split('/').next().unwrap_or(repo);

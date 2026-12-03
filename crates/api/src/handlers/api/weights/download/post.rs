@@ -1,17 +1,9 @@
 use std::sync::Arc;
 
-use axum::{
-    Json,
-    extract::State,
-    response::{IntoResponse, Response},
-};
-use protocol::DownloadHubWeightRequest;
+use axum::{Json, extract::State};
+use protocol::{DownloadHubWeightRequest, WeightsResponse};
 
-use crate::{
-    http_error::map_weight_error,
-    state::AppState,
-    validated_json::ValidatedJson,
-};
+use crate::{http_error::ApiError, state::AppState, validated_json::ValidatedJson};
 
 /// Handles `POST /api/weights/download`, validating the Hugging Face GGUF selection with `garde`,
 /// registering and starting the download via [`weights::WeightStore`], and returning the updated
@@ -23,9 +15,7 @@ use crate::{
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     ValidatedJson(request): ValidatedJson<DownloadHubWeightRequest>,
-) -> Response {
-    if let Err(err) = state.weights.start_hub_download(&request) {
-        return map_weight_error(err);
-    }
-    Json(state.weights_snapshot()).into_response()
+) -> Result<Json<WeightsResponse>, ApiError> {
+    state.weights.start_hub_download(&request)?;
+    Ok(Json(state.weights_snapshot()))
 }

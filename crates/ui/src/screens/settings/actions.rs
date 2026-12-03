@@ -1,5 +1,5 @@
 use gpui::{Context, Window};
-use protocol::SettingsPatch;
+use protocol::{Settings, SettingsPatch};
 
 use crate::{
     client,
@@ -9,127 +9,112 @@ use crate::{
 use super::super::AppShell;
 
 impl AppShell {
+    /// Applies a settings response and syncs `system_prompt_input` on success.
+    fn apply_settings_with_prompt(
+        &mut self,
+        result: Result<Settings, String>,
+        from_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt_text = result
+            .as_ref()
+            .ok()
+            .and_then(|s| s.system_prompt.clone())
+            .unwrap_or_default();
+        let ok = result.is_ok();
+        self.settings.apply_response(result, from_save);
+        if ok {
+            self.system_prompt_input.update(cx, |input, cx| {
+                input.set_text(prompt_text, window, cx);
+            });
+        }
+    }
+
     /// Fetches `GET /api/settings`, syncs editable Settings fields (including `system_prompt_input`)
     /// when no unsaved edits exist, and attempts initial conversation hydration.
-    pub(in crate::screens) fn refresh_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_refresh_gen = self.settings_refresh_gen.wrapping_add(1);
-        let request_gen = self.settings_refresh_gen;
+    pub(in crate::screens) fn refresh_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let base_url = self.api_base_url.clone();
-        self._settings_refresh_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = client::fetch_settings(&base_url).await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                if view.settings_refresh_gen != request_gen {
-                    return;
-                }
-                if view.settings.is_dirty() || view.settings.is_saving() {
-                    if let Ok(saved) = result {
-                        view.settings.saved = Some(saved);
+        self.settings_refresh.replace(|request_gen| {
+            cx.spawn_in(window, async move |this, cx| {
+                let result = client::fetch_settings(&base_url).await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if !view.settings_refresh.is_current(request_gen) {
+                        return;
+                    }
+                    if view.settings.is_dirty() || view.settings.is_saving() {
+                        if let Ok(saved) = result {
+                            view.settings.saved = Some(saved);
+                        }
+                    } else {
+                        view.apply_settings_with_prompt(result, false, window, cx);
                     }
                     view.try_restore_initial_conversation(cx);
                     cx.notify();
-                    return;
-                }
-                let prompt_text = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|s| s.system_prompt.clone())
-                    .unwrap_or_default();
-                let ok = result.is_ok();
-                view.settings.apply_response(result, false);
-                if ok {
-                    view.system_prompt_input.update(cx, |input, cx| {
-                        input.set_text(prompt_text, window, cx);
-                    });
-                }
-                view.try_restore_initial_conversation(cx);
-                cx.notify();
-            });
-        }));
+                });
+            })
+        });
     }
 
     /// Refreshes settings counts quietly without cancelling an in-flight save or overwriting drafts.
     pub(in crate::screens) fn refresh_settings_counts(&mut self, cx: &mut Context<Self>) {
-        self.settings_refresh_gen = self.settings_refresh_gen.wrapping_add(1);
-        let request_gen = self.settings_refresh_gen;
         let base_url = self.api_base_url.clone();
-        self._settings_refresh_task = Some(cx.spawn(async move |this, cx| {
-            let result = client::fetch_settings(&base_url).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.settings_refresh_gen != request_gen {
-                    return;
-                }
+        self.spawn_in_slot(
+            |s| &mut s.settings_refresh,
+            async move { client::fetch_settings(&base_url).await },
+            |view, result, _| {
                 if let Ok(saved) = result {
                     if !view.settings.is_dirty() && !view.settings.is_saving() {
                         view.settings.apply_response(Ok(saved), false);
                     } else {
                         view.settings.saved = Some(saved);
                     }
-                    cx.notify();
                 }
-            });
-        }));
-    }
-
-    /// Toggles `auto_load_last_weights` and immediately persists the toggle via `PATCH /api/settings`.
-    pub(super) fn toggle_auto_load_setting(&mut self, cx: &mut Context<Self>) {
-        let next_value = self
-            .settings
-            .begin_toggle(ToggleSettingField::AutoLoadLastWeights);
-        self.patch_setting_toggle(
-            ToggleSettingField::AutoLoadLastWeights,
-            SettingsPatch {
-                auto_load_last_weights: Some(next_value),
-                ..Default::default()
             },
             cx,
         );
     }
 
-    /// Toggles `enable_thinking` from the Chat composer pill or Settings switch and persists it
-    /// immediately via `PATCH /api/settings`.
-    pub(in crate::screens) fn toggle_enable_thinking_setting(&mut self, cx: &mut Context<Self>) {
-        let next_value = self
-            .settings
-            .begin_toggle(ToggleSettingField::EnableThinking);
-        self.patch_setting_toggle(
-            ToggleSettingField::EnableThinking,
-            SettingsPatch {
-                enable_thinking: Some(next_value),
-                ..Default::default()
-            },
-            cx,
-        );
-    }
-
-    /// Persists an immediate boolean toggle patch via `PATCH /api/settings` in its own task slot
-    /// without discarding unsaved form edits.
-    fn patch_setting_toggle(
+    /// Flips one immediate boolean setting (`auto_load_last_weights` or `enable_thinking`) and
+    /// persists it via `PATCH /api/settings` without discarding unsaved form edits.
+    pub(in crate::screens) fn toggle_setting(
         &mut self,
         field: ToggleSettingField,
-        patch: SettingsPatch,
         cx: &mut Context<Self>,
     ) {
-        self.settings_toggle_gen = self.settings_toggle_gen.wrapping_add(1);
-        let toggle_gen = self.settings_toggle_gen;
+        let next_value = self.settings.begin_toggle(field);
+        let mut patch = SettingsPatch::default();
+        match field {
+            ToggleSettingField::AutoLoadLastWeights => {
+                patch.auto_load_last_weights = Some(next_value)
+            }
+            ToggleSettingField::EnableThinking => patch.enable_thinking = Some(next_value),
+        }
         cx.notify();
 
         let base_url = self.api_base_url.clone();
-        self._settings_toggle_task = Some(cx.spawn(async move |this, cx| {
-            let result = client::patch_settings(&base_url, patch).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.settings_toggle_gen != toggle_gen {
-                    return;
-                }
-                view.settings_refresh_gen = view.settings_refresh_gen.wrapping_add(1);
+        self.spawn_in_slot(
+            |s| &mut s.settings_toggle,
+            async move { client::patch_settings(&base_url, patch).await },
+            move |view, result, _| {
+                view.settings_refresh.invalidate();
                 view.settings.apply_toggle_response(result, field);
-                cx.notify();
-            });
-        }));
+            },
+            cx,
+        );
     }
 
     /// Persists the Settings form (`auto_load_last_weights`, `system_prompt`, `temperature`,
     /// `top_p`, `enable_thinking`) via `PATCH /api/settings`.
-    pub(in crate::screens) fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::screens) fn save_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Guard against overlapping saves and snapshot the current Settings form patch.
         if self.settings.is_saving() {
             return;
@@ -145,19 +130,8 @@ impl AppShell {
         self._settings_save_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = client::patch_settings(&base_url, patch).await;
             let _ = this.update_in(cx, |view, window, cx| {
-                view.settings_refresh_gen = view.settings_refresh_gen.wrapping_add(1);
-                let saved_prompt = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|s| s.system_prompt.clone())
-                    .unwrap_or_default();
-                let ok = result.is_ok();
-                view.settings.apply_response(result, true);
-                if ok {
-                    view.system_prompt_input.update(cx, |input, cx| {
-                        input.set_text(saved_prompt, window, cx);
-                    });
-                }
+                view.settings_refresh.invalidate();
+                view.apply_settings_with_prompt(result, true, window, cx);
                 cx.notify();
             });
         }));

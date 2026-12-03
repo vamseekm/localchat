@@ -1,6 +1,27 @@
 use futures::channel::mpsc::UnboundedSender;
 use protocol::{StreamEvent, sse::decode_sse_data_line};
 
+/// Formats a non-2xx HTTP status and body into a readable error string preserving body detail.
+pub(super) fn format_http_error(status: u16, body: &str, prefix_status: bool) -> String {
+    let detail = body.trim();
+    if detail.is_empty() {
+        format!("backend returned HTTP {status}")
+    } else if prefix_status {
+        format!("backend returned HTTP {status}: {detail}")
+    } else {
+        detail.to_string()
+    }
+}
+
+/// Decodes one SSE line and pushes any resulting event or error onto `out`.
+fn push_decoded(out: &mut Vec<Result<StreamEvent, String>>, line: &str) {
+    match decode_sse_data_line(line.trim_end_matches('\r')) {
+        Ok(Some(event)) => out.push(Ok(event)),
+        Ok(None) => {}
+        Err(err) => out.push(Err(err)),
+    }
+}
+
 /// Incrementally splits arbitrary UTF-8 chunks into SSE [`StreamEvent`] items.
 #[derive(Default)]
 pub struct SseChunkParser {
@@ -14,13 +35,9 @@ impl SseChunkParser {
         self.buffer.push_str(chunk);
         let mut events = Vec::new();
         while let Some(pos) = self.buffer.find('\n') {
-            let line = self.buffer[..pos].trim_end_matches('\r').to_string();
+            let line = self.buffer[..pos].to_string();
             self.buffer.drain(..=pos);
-            match decode_sse_data_line(&line) {
-                Ok(Some(event)) => events.push(Ok(event)),
-                Ok(None) => {}
-                Err(err) => events.push(Err(err)),
-            }
+            push_decoded(&mut events, &line);
         }
         events
     }
@@ -28,16 +45,12 @@ impl SseChunkParser {
     /// Decodes any trailing partial line remaining in the buffer when the HTTP body stream closes,
     /// returning `Err(String)` if the final `data:` payload contains invalid JSON.
     pub fn finish(&mut self) -> Vec<Result<StreamEvent, String>> {
-        if self.buffer.trim().is_empty() {
-            self.buffer.clear();
-            return Vec::new();
-        }
+        let mut events = Vec::new();
         let line = std::mem::take(&mut self.buffer);
-        match decode_sse_data_line(line.trim_end_matches('\r')) {
-            Ok(Some(event)) => vec![Ok(event)],
-            Ok(None) => Vec::new(),
-            Err(err) => vec![Err(err)],
+        if !line.trim().is_empty() {
+            push_decoded(&mut events, &line);
         }
+        events
     }
 }
 

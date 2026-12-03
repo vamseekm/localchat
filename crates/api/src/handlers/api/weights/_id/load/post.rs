@@ -4,14 +4,10 @@ use axum::{
     Json,
     extract::{Path as AxumPath, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
 };
-use inference::WeightsTarget;
+use protocol::WeightsResponse;
 
-use crate::{
-    http_error::{map_storage_error, map_weight_error},
-    state::AppState,
-};
+use crate::{http_error::ApiError, state::AppState};
 
 /// Handles `POST /api/weights/{id}/load`, resolving the verified local checkpoint via
 /// [`weights::WeightStore`], passing it to the in-process inference engine, and returning the
@@ -24,32 +20,18 @@ use crate::{
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-) -> Response {
-    // Resolve and verify the local cached files for the requested catalog weights ID.
-    let resolved = match state.weights.resolve_loadable(&id) {
-        Ok(resolved) => resolved,
-        Err(err) => return map_weight_error(err),
-    };
-
-    // Load the resolved checkpoint into the in-process inference engine.
-    let target = WeightsTarget {
-        name: resolved.name,
-        format: resolved.format,
-        path: resolved.path,
-    };
-
-    if let Err(err) = state.engine.load_weights(target).await {
-        return (
+) -> Result<Json<WeightsResponse>, ApiError> {
+    // Resolve cached files and load the checkpoint into the in-process inference engine.
+    let target = state.resolve_weights_target(&id)?;
+    state.engine.load_weights(target).await.map_err(|err| {
+        ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to load weights: {err}"),
         )
-            .into_response();
-    }
+    })?;
 
     // Persist the loaded weights ID so startup restore can reload it next time.
-    if let Err(err) = state.storage.set_active_weight_id(Some(id)).await {
-        return map_storage_error(err);
-    }
+    state.storage.set_active_weight_id(Some(id)).await?;
 
-    Json(state.weights_snapshot()).into_response()
+    Ok(Json(state.weights_snapshot()))
 }

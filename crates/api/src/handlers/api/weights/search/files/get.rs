@@ -3,11 +3,11 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Query, State},
-    response::{IntoResponse, Response},
 };
+use protocol::HubWeightFilesResponse;
 use serde::Deserialize;
 
-use crate::{http_error::map_weight_error, state::AppState};
+use crate::{http_error::ApiError, state::AppState};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct SearchWeightFilesQuery {
@@ -29,26 +29,27 @@ pub(crate) struct SearchWeightFilesQuery {
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SearchWeightFilesQuery>,
-) -> Response {
+) -> Result<Json<HubWeightFilesResponse>, ApiError> {
     let repos: Vec<String> = if !query.repos.trim().is_empty() {
         query
             .repos
             .split(',')
-            .map(|item| item.trim().to_string())
+            .map(str::trim)
             .filter(|item| !item.is_empty())
+            .map(str::to_string)
             .collect()
-    } else if !query.repo.trim().is_empty() {
-        vec![query.repo.trim().to_string()]
     } else {
-        Vec::new()
+        let repo = query.repo.trim();
+        (!repo.is_empty())
+            .then(|| repo.to_string())
+            .into_iter()
+            .collect()
     };
 
-    match state
-        .weights
-        .list_hub_variants(&repos, query.base_repo.as_deref())
-        .await
-    {
-        Ok(resp) => Json(resp).into_response(),
-        Err(err) => map_weight_error(err),
-    }
+    Ok(Json(
+        state
+            .weights
+            .list_hub_variants(&repos, query.base_repo.as_deref())
+            .await?,
+    ))
 }

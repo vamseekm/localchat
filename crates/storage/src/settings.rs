@@ -6,11 +6,135 @@ use garde::Validate;
 use protocol::{Settings, SettingsPatch};
 
 use crate::{
-    db::{AsyncSqliteConn, SETTINGS_ROW_ID, now_millis},
+    db::{AsyncSqliteConn, SETTINGS_ROW_ID, normalize_optional_text, now_millis},
     error::StorageError,
     models::SettingsRow,
     schema::{conversations, messages, settings},
+    store::Storage,
 };
+
+impl Storage {
+    /// Reads the current persisted [`Settings`] along with database path and history counts.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Internal`] if querying `settings` or history counts fails.
+    pub async fn get_settings(&self) -> Result<Settings, StorageError> {
+        let mut conn = self.conn.lock().await;
+        read_settings(&mut conn, &self.storage_path).await
+    }
+
+    /// Validates and applies a partial [`SettingsPatch`] atomically, returning the updated
+    /// [`Settings`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidInput`] if `temperature` is outside `0.0..=2.0`, `top_p` is
+    /// outside `(0.0, 1.0]`, or `active_conversation_id` references a non-existent conversation, or
+    /// [`StorageError::Internal`] if updating SQLite fails.
+    pub async fn patch_settings(&self, patch: SettingsPatch) -> Result<Settings, StorageError> {
+        // Enforce declarative garde rules before opening a SQLite transaction.
+        patch
+            .validate()
+            .map_err(|report| StorageError::InvalidInput(report.to_string()))?;
+
+        // Read, validate foreign-key existence, write, and snapshot inside one atomic transaction.
+        let mut conn = self.conn.lock().await;
+        let storage_path = &self.storage_path;
+        conn.transaction(async |tx| {
+            let current = load_settings_row(tx).await?;
+            let updated = SettingsRow {
+                id: SETTINGS_ROW_ID,
+                active_weight_id: apply_nullable_patch(
+                    patch.active_weight_id,
+                    current.active_weight_id,
+                ),
+                auto_load_last_weights: patch
+                    .auto_load_last_weights
+                    .unwrap_or(current.auto_load_last_weights),
+                active_conversation_id: apply_nullable_patch(
+                    patch.active_conversation_id,
+                    current.active_conversation_id,
+                ),
+                system_prompt: apply_nullable_patch(patch.system_prompt, current.system_prompt),
+                temperature: patch.temperature.unwrap_or(current.temperature),
+                top_p: patch.top_p.unwrap_or(current.top_p),
+                updated_at: now_millis(),
+                enable_thinking: patch.enable_thinking.unwrap_or(current.enable_thinking),
+            };
+
+            // Reject unknown or soft-deleted conversation IDs cleanly as 400 InvalidInput.
+            if let Some(conv_id) = updated.active_conversation_id.as_deref() {
+                let exists: bool = diesel::select(diesel::dsl::exists(
+                    conversations::table
+                        .filter(conversations::id.eq(conv_id))
+                        .filter(conversations::deleted_at.is_null()),
+                ))
+                .get_result(tx)
+                .await
+                .map_err(StorageError::db_err("failed to verify active conversation"))?;
+                if !exists {
+                    return Err(StorageError::InvalidInput(format!(
+                        "conversation `{conv_id}` does not exist"
+                    )));
+                }
+            }
+
+            // Persist the merged singleton settings row and return one fresh snapshot with counts.
+            diesel::update(settings::table.find(SETTINGS_ROW_ID))
+                .set(&updated)
+                .execute(tx)
+                .await
+                .map_err(StorageError::db_err("failed to update settings"))?;
+
+            read_settings(tx, storage_path).await
+        })
+        .await
+    }
+
+    /// Persists `weight_id` as the active weights identifier in the singleton `settings` row.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Internal`] if the SQLite update fails.
+    pub async fn set_active_weight_id(
+        &self,
+        weight_id: Option<String>,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().await;
+        let normalized = normalize_optional_text(weight_id.as_deref());
+        diesel::update(settings::table.find(SETTINGS_ROW_ID))
+            .set((
+                settings::active_weight_id.eq(normalized),
+                settings::updated_at.eq(now_millis()),
+            ))
+            .execute(&mut *conn)
+            .await
+            .map_err(StorageError::db_err("failed to update active weight"))?;
+        Ok(())
+    }
+
+    /// Clears `active_weight_id` in the singleton `settings` row when it matches `weight_id`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Internal`] if the SQLite update fails.
+    pub async fn clear_active_weight_if_matches(
+        &self,
+        weight_id: &str,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.conn.lock().await;
+        diesel::update(
+            settings::table
+                .filter(settings::id.eq(SETTINGS_ROW_ID))
+                .filter(settings::active_weight_id.eq(weight_id)),
+        )
+        .set((
+            settings::active_weight_id.eq(None::<String>),
+            settings::updated_at.eq(now_millis()),
+        ))
+        .execute(&mut *conn)
+        .await
+        .map_err(StorageError::db_err("failed to clear active weight"))?;
+        Ok(())
+    }
+}
 
 /// Loads the singleton `settings` row (`id = 1`) without running history count queries.
 ///
@@ -22,14 +146,14 @@ async fn load_settings_row(conn: &mut AsyncSqliteConn) -> Result<SettingsRow, St
         .select(SettingsRow::as_select())
         .first(conn)
         .await
-        .map_err(|err| StorageError::Internal(format!("failed to read settings: {err}")))
+        .map_err(StorageError::db_err("failed to read settings"))
 }
 
-/// Reads the singleton `settings` row along with current conversation and message counts.
+/// Reads the singleton `settings` row along with live conversation and message counts.
 ///
 /// # Errors
 /// Returns [`StorageError::Internal`] if querying `settings` or history counts fails.
-pub(crate) async fn get_settings(
+async fn read_settings(
     conn: &mut AsyncSqliteConn,
     storage_path: &str,
 ) -> Result<Settings, StorageError> {
@@ -42,13 +166,13 @@ pub(crate) async fn get_settings(
         .count()
         .get_result(conn)
         .await
-        .map_err(|err| StorageError::Internal(format!("failed to count conversations: {err}")))?;
+        .map_err(StorageError::db_err("failed to count conversations"))?;
     let message_count: i64 = messages::table
         .filter(messages::deleted_at.is_null())
         .count()
         .get_result(conn)
         .await
-        .map_err(|err| StorageError::Internal(format!("failed to count messages: {err}")))?;
+        .map_err(StorageError::db_err("failed to count messages"))?;
 
     Ok(Settings {
         active_weight_id: row.active_weight_id,
@@ -64,138 +188,10 @@ pub(crate) async fn get_settings(
     })
 }
 
-/// Validates and applies a partial [`SettingsPatch`] atomically, returning the updated [`Settings`].
-///
-/// # Errors
-/// Returns [`StorageError::InvalidInput`] if `temperature` is outside `0.0..=2.0`, `top_p` is
-/// outside `(0.0, 1.0]`, or `active_conversation_id` references a non-existent conversation, or
-/// [`StorageError::Internal`] if updating SQLite fails.
-pub(crate) async fn patch_settings(
-    conn: &mut AsyncSqliteConn,
-    storage_path: &str,
-    patch: SettingsPatch,
-) -> Result<Settings, StorageError> {
-    // Enforce declarative garde rules before opening a SQLite transaction.
-    patch
-        .validate()
-        .map_err(|report| StorageError::InvalidInput(report.to_string()))?;
-
-    // Read, validate foreign-key existence, write, and snapshot inside one atomic transaction.
-    conn.transaction(async |tx| {
-        let current = load_settings_row(tx).await?;
-
-        let active_weight_id = match patch.active_weight_id {
-            Some(value) => normalize_optional_text(value),
-            None => current.active_weight_id,
-        };
-        let auto_load_last_weights = patch
-            .auto_load_last_weights
-            .unwrap_or(current.auto_load_last_weights);
-        let active_conversation_id = match patch.active_conversation_id {
-            Some(value) => normalize_optional_text(value),
-            None => current.active_conversation_id,
-        };
-        let system_prompt = match patch.system_prompt {
-            Some(value) => normalize_optional_text(value),
-            None => current.system_prompt,
-        };
-        let temperature = patch.temperature.unwrap_or(current.temperature);
-        let top_p = patch.top_p.unwrap_or(current.top_p);
-        let enable_thinking = patch.enable_thinking.unwrap_or(current.enable_thinking);
-
-        // Reject unknown or soft-deleted conversation IDs cleanly as 400 InvalidInput.
-        if let Some(conv_id) = active_conversation_id.as_deref() {
-            let exists: bool = diesel::select(diesel::dsl::exists(
-                conversations::table
-                    .filter(conversations::id.eq(conv_id))
-                    .filter(conversations::deleted_at.is_null()),
-            ))
-            .get_result(tx)
-            .await
-            .map_err(|err| {
-                StorageError::Internal(format!("failed to verify active conversation: {err}"))
-            })?;
-            if !exists {
-                return Err(StorageError::InvalidInput(format!(
-                    "conversation `{conv_id}` does not exist"
-                )));
-            }
-        }
-
-        // Persist the merged singleton settings row and return one fresh snapshot with counts.
-        let updated = SettingsRow {
-            id: SETTINGS_ROW_ID,
-            active_weight_id,
-            auto_load_last_weights,
-            active_conversation_id,
-            system_prompt,
-            temperature,
-            top_p,
-            updated_at: now_millis(),
-            enable_thinking,
-        };
-        diesel::update(settings::table.find(SETTINGS_ROW_ID))
-            .set(&updated)
-            .execute(tx)
-            .await
-            .map_err(|err| StorageError::Internal(format!("failed to update settings: {err}")))?;
-
-        get_settings(tx, storage_path).await
-    })
-    .await
-}
-
-/// Persists `weight_id` as the active weights identifier in the singleton `settings` row.
-///
-/// # Errors
-/// Returns [`StorageError::Internal`] if the SQLite update fails.
-pub(crate) async fn set_active_weight_id(
-    conn: &mut AsyncSqliteConn,
-    weight_id: Option<String>,
-) -> Result<(), StorageError> {
-    let normalized = normalize_optional_text(weight_id);
-    diesel::update(settings::table.find(SETTINGS_ROW_ID))
-        .set((
-            settings::active_weight_id.eq(normalized),
-            settings::updated_at.eq(now_millis()),
-        ))
-        .execute(conn)
-        .await
-        .map_err(|err| StorageError::Internal(format!("failed to update active weight: {err}")))?;
-    Ok(())
-}
-
-/// Clears `active_weight_id` in the singleton `settings` row when it matches `weight_id`.
-///
-/// # Errors
-/// Returns [`StorageError::Internal`] if the SQLite update fails.
-pub(crate) async fn clear_active_weight_if_matches(
-    conn: &mut AsyncSqliteConn,
-    weight_id: &str,
-) -> Result<(), StorageError> {
-    diesel::update(
-        settings::table
-            .filter(settings::id.eq(SETTINGS_ROW_ID))
-            .filter(settings::active_weight_id.eq(weight_id)),
-    )
-    .set((
-        settings::active_weight_id.eq(None::<String>),
-        settings::updated_at.eq(now_millis()),
-    ))
-    .execute(conn)
-    .await
-    .map_err(|err| StorageError::Internal(format!("failed to clear active weight: {err}")))?;
-    Ok(())
-}
-
-/// Trims an optional string and converts empty/whitespace-only strings into `None`.
-fn normalize_optional_text(value: Option<String>) -> Option<String> {
-    value.and_then(|text| {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    })
+/// Applies a tri-state nullable string patch, keeping `current` when omitted or normalizing updates.
+fn apply_nullable_patch(patch: Option<Option<String>>, current: Option<String>) -> Option<String> {
+    match patch {
+        Some(value) => normalize_optional_text(value.as_deref()),
+        None => current,
+    }
 }

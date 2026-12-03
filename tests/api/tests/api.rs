@@ -1,8 +1,11 @@
 use std::convert::Infallible;
+use std::future::Future;
+use std::path::Path;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use anyhow::Result;
 use api::{ApiConfig, ApiServer};
@@ -36,9 +39,221 @@ async fn spawn_router(router: Router) -> String {
     format!("http://{addr}")
 }
 
-async fn spawn_api(config: ApiConfig) -> String {
-    let router = ApiServer::build(config).await;
-    spawn_router(router).await
+struct TestApi {
+    base_url: String,
+    client: reqwest::Client,
+}
+
+impl TestApi {
+    async fn spawn(config: ApiConfig) -> Self {
+        let router = ApiServer::build(config).await;
+        Self {
+            base_url: spawn_router(router).await,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    async fn get(&self, path: &str) -> reqwest::Response {
+        self.client.get(self.url(path)).send().await.unwrap()
+    }
+
+    async fn post(&self, path: &str) -> reqwest::Response {
+        self.client.post(self.url(path)).send().await.unwrap()
+    }
+
+    async fn delete(&self, path: &str) -> reqwest::Response {
+        self.client.delete(self.url(path)).send().await.unwrap()
+    }
+
+    async fn get_status(&self, path: &str) -> StatusCode {
+        self.get(path).await.status()
+    }
+
+    async fn post_status(&self, path: &str) -> StatusCode {
+        self.post(path).await.status()
+    }
+
+    async fn delete_status(&self, path: &str) -> StatusCode {
+        self.delete(path).await.status()
+    }
+
+    async fn send_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> reqwest::Response {
+        self.client
+            .request(method, self.url(path))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn post_sse_bytes(&self, path: &str, body: Vec<u8>) -> Vec<StreamEvent> {
+        let resp = self.send_json(reqwest::Method::POST, path, body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.text()
+            .await
+            .unwrap()
+            .lines()
+            .filter_map(|line| decode_sse_data_line(line).unwrap())
+            .collect()
+    }
+}
+
+macro_rules! json_ok {
+    ($resp:expr) => {{
+        let resp = $resp;
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.json().await.unwrap()
+    }};
+}
+
+macro_rules! get_json {
+    ($api:expr, $path:expr) => {
+        json_ok!($api.get($path).await)
+    };
+}
+
+macro_rules! post_ok_json {
+    ($api:expr, $path:expr) => {
+        json_ok!($api.post($path).await)
+    };
+}
+
+macro_rules! post_json_resp {
+    ($api:expr, $path:expr, $body:expr) => {
+        $api.send_json(
+            reqwest::Method::POST,
+            $path,
+            serde_json::to_vec($body).unwrap(),
+        )
+        .await
+    };
+}
+
+macro_rules! post_json {
+    ($api:expr, $path:expr, $body:expr) => {
+        json_ok!(post_json_resp!($api, $path, $body))
+    };
+}
+
+macro_rules! post_sse {
+    ($api:expr, $path:expr, $body:expr) => {
+        $api.post_sse_bytes($path, serde_json::to_vec($body).unwrap())
+            .await
+    };
+}
+
+macro_rules! patch_json_resp {
+    ($api:expr, $path:expr, $body:expr) => {
+        $api.send_json(
+            reqwest::Method::PATCH,
+            $path,
+            serde_json::to_vec($body).unwrap(),
+        )
+        .await
+    };
+}
+
+macro_rules! patch_json {
+    ($api:expr, $path:expr, $body:expr) => {
+        json_ok!(patch_json_resp!($api, $path, $body))
+    };
+}
+
+fn mock_reply_events() -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::Token("In-process".to_string()),
+        StreamEvent::Token(" reply".to_string()),
+        StreamEvent::Done,
+    ]
+}
+
+fn user_chat(content: &str) -> ChatRequest {
+    ChatRequest {
+        messages: vec![ChatMessage {
+            role: Role::User,
+            content: content.to_string(),
+        }],
+    }
+}
+
+fn hf_headers(len: usize, etag: &str) -> [(header::HeaderName, String); 3] {
+    [
+        (header::CONTENT_LENGTH, len.to_string()),
+        (header::ETAG, format!("\"{etag}\"")),
+        (
+            header::HeaderName::from_static("x-repo-commit"),
+            COMMIT_SHA.to_string(),
+        ),
+    ]
+}
+
+fn test_weight(id: &str, name: &str, repo: &str, file: &str, size_bytes: u64) -> CatalogWeight {
+    CatalogWeight {
+        id: id.to_string(),
+        name: name.to_string(),
+        format: WeightsFormat::Gguf,
+        parameters: "0.8B".to_string(),
+        quantization: "Q4_K_M".to_string(),
+        license: "Apache 2.0".to_string(),
+        repo: repo.to_string(),
+        files: vec![file.to_string()],
+        size_bytes,
+    }
+}
+
+fn seed_cached_weight(
+    weights_dir: &Path,
+    repo_slug: &str,
+    blob_name: &str,
+    file_name: &str,
+    bytes: &[u8],
+) {
+    let repo_dir = weights_dir.join(format!("models--{repo_slug}"));
+    let snapshot_file = repo_dir.join("snapshots").join(COMMIT_SHA).join(file_name);
+    std::fs::create_dir_all(repo_dir.join("blobs")).unwrap();
+    std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+    std::fs::create_dir_all(snapshot_file.parent().unwrap()).unwrap();
+    std::fs::write(repo_dir.join("blobs").join(blob_name), bytes).unwrap();
+    std::fs::write(repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(format!("../../blobs/{blob_name}"), &snapshot_file).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(repo_dir.join("blobs").join(blob_name), &snapshot_file).unwrap();
+}
+
+async fn wait_until<F, Fut>(timeout_secs: u64, msg: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        while !cond().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(msg);
+}
+
+async fn run_restore(config: ApiConfig) -> WeightHealthResponse {
+    let engine = Arc::new(MockEngine::unloaded());
+    let (_router, restore_task) = ApiServer::build_with_restore(
+        config.with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>),
+    )
+    .await
+    .unwrap();
+    restore_task.await;
+    engine.status()
 }
 
 struct MockEngine {
@@ -49,19 +264,6 @@ struct MockEngine {
 }
 
 impl MockEngine {
-    fn unloaded() -> Self {
-        Self {
-            status: Mutex::new(WeightHealthResponse {
-                status: EngineStatus::Unloaded,
-                weights_name: "No weights loaded".to_string(),
-                error: Some("Download weights on the Weights page to run locally.".to_string()),
-            }),
-            stream_forever: false,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            last_params: Arc::new(Mutex::new(None)),
-        }
-    }
-
     fn with_status(status: WeightHealthResponse) -> Self {
         Self {
             status: Mutex::new(status),
@@ -71,29 +273,32 @@ impl MockEngine {
         }
     }
 
-    fn with_status_and_capture(
-        status: WeightHealthResponse,
-        last_params: Arc<Mutex<Option<GenerationParams>>>,
-    ) -> Self {
-        Self {
-            status: Mutex::new(status),
-            stream_forever: false,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            last_params,
-        }
+    fn ready(name: &str) -> Self {
+        Self::with_status(WeightHealthResponse {
+            status: EngineStatus::Ready,
+            weights_name: name.to_string(),
+            error: None,
+        })
+    }
+
+    fn unloaded() -> Self {
+        Self::with_status(WeightHealthResponse {
+            status: EngineStatus::Unloaded,
+            weights_name: "No weights loaded".to_string(),
+            error: Some("Download weights on the Weights page to run locally.".to_string()),
+        })
+    }
+
+    fn with_capture(mut self, last_params: Arc<Mutex<Option<GenerationParams>>>) -> Self {
+        self.last_params = last_params;
+        self
     }
 
     fn infinite_stream(cancelled: Arc<AtomicBool>) -> Self {
-        Self {
-            status: Mutex::new(WeightHealthResponse {
-                status: EngineStatus::Ready,
-                weights_name: "stream.gguf".to_string(),
-                error: None,
-            }),
-            stream_forever: true,
-            cancelled,
-            last_params: Arc::new(Mutex::new(None)),
-        }
+        let mut engine = Self::ready("stream.gguf");
+        engine.stream_forever = true;
+        engine.cancelled = cancelled;
+        engine
     }
 }
 
@@ -133,19 +338,16 @@ impl InferenceEngine for MockEngine {
             tokio::spawn(async move {
                 let mut idx = 0usize;
                 loop {
-                    if tx.is_closed() {
-                        cancelled.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    if tx
-                        .unbounded_send(StreamEvent::Token(format!("tok{idx}")))
-                        .is_err()
+                    if tx.is_closed()
+                        || tx
+                            .unbounded_send(StreamEvent::Token(format!("tok{idx}")))
+                            .is_err()
                     {
                         cancelled.store(true, Ordering::SeqCst);
                         break;
                     }
                     idx += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             });
         } else {
@@ -161,32 +363,15 @@ impl InferenceEngine for MockEngine {
 
 #[tokio::test]
 async fn health_endpoint_reports_server_ok_and_weights_status_reflects_engine() {
-    let ready_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
-        status: EngineStatus::Ready,
-        weights_name: "local-weights.gguf".to_string(),
-        error: None,
-    }));
-    let api_url = spawn_api(ApiConfig::new().with_engine(ready_engine)).await;
+    let api = TestApi::spawn(
+        ApiConfig::new().with_engine(Arc::new(MockEngine::ready("local-weights.gguf"))),
+    )
+    .await;
 
-    let client = reqwest::Client::new();
-    let server_health: HealthResponse = client
-        .get(format!("{api_url}/api/health"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let server_health: HealthResponse = get_json!(api, "/api/health");
     assert_eq!(server_health, HealthResponse::ok());
 
-    let res: WeightHealthResponse = client
-        .get(format!("{api_url}/api/weights/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let res: WeightHealthResponse = get_json!(api, "/api/weights/status");
     assert_eq!(
         res,
         WeightHealthResponse {
@@ -201,132 +386,62 @@ async fn health_endpoint_reports_server_ok_and_weights_status_reflects_engine() 
         weights_name: "local-weights.gguf".to_string(),
         error: Some("Loading weights...".to_string()),
     }));
-    let loading_url = spawn_api(ApiConfig::new().with_engine(loading_engine)).await;
-    let loading_res: WeightHealthResponse = client
-        .get(format!("{loading_url}/api/weights/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let loading_api = TestApi::spawn(ApiConfig::new().with_engine(loading_engine)).await;
+    let loading_res: WeightHealthResponse = get_json!(loading_api, "/api/weights/status");
     assert_eq!(loading_res.status, EngineStatus::Loading);
     assert_eq!(loading_res.error.as_deref(), Some("Loading weights..."));
 }
 
 #[tokio::test]
 async fn chat_endpoint_rejects_empty_and_streams_sse_tokens() {
-    let ready_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
-        status: EngineStatus::Ready,
-        weights_name: "local-weights.gguf".to_string(),
-        error: None,
-    }));
-    let api_url = spawn_api(ApiConfig::new().with_engine(ready_engine)).await;
+    let api = TestApi::spawn(
+        ApiConfig::new().with_engine(Arc::new(MockEngine::ready("local-weights.gguf"))),
+    )
+    .await;
 
-    let client = reqwest::Client::new();
-
-    let bad_resp = client
-        .post(format!("{api_url}/api/chat"))
-        .json(&ChatRequest { messages: vec![] })
-        .send()
-        .await
-        .unwrap();
+    let bad_resp = post_json_resp!(api, "/api/chat", &ChatRequest { messages: vec![] });
     assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
-    let resp = client
-        .post(format!("{api_url}/api/chat"))
-        .json(&ChatRequest {
-            messages: vec![ChatMessage {
-                role: Role::User,
-                content: "Say hello".to_string(),
-            }],
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.text().await.unwrap();
-    let events: Vec<StreamEvent> = body
-        .lines()
-        .filter_map(|line| decode_sse_data_line(line).unwrap())
-        .collect();
-    assert_eq!(
-        events,
-        vec![
-            StreamEvent::Token("In-process".to_string()),
-            StreamEvent::Token(" reply".to_string()),
-            StreamEvent::Done,
-        ]
-    );
+    let events = post_sse!(api, "/api/chat", &user_chat("Say hello"));
+    assert_eq!(events, mock_reply_events());
 }
 
 #[tokio::test]
 async fn chat_endpoint_cancels_generation_when_client_disconnects() {
     let cancelled = Arc::new(AtomicBool::new(false));
     let engine = Arc::new(MockEngine::infinite_stream(Arc::clone(&cancelled)));
-    let api_url = spawn_api(ApiConfig::new().with_engine(engine)).await;
+    let api = TestApi::spawn(ApiConfig::new().with_engine(engine)).await;
 
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{api_url}/api/chat"))
-        .json(&ChatRequest {
-            messages: vec![ChatMessage {
-                role: Role::User,
-                content: "Stream forever".to_string(),
-            }],
-        })
-        .send()
-        .await
-        .unwrap();
+    let resp = post_json_resp!(api, "/api/chat", &user_chat("Stream forever"));
     let mut bytes = resp.bytes_stream();
     let first = bytes.next().await.unwrap().unwrap();
     assert!(!first.is_empty());
     drop(bytes);
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !cancelled.load(Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("in-process generation should cancel when client disconnects");
+    wait_until(
+        2,
+        "in-process generation should cancel when client disconnects",
+        || async { cancelled.load(Ordering::SeqCst) },
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn unloaded_weights_reports_not_ready_and_chat_error() {
-    let api_url = spawn_api(ApiConfig::new()).await;
+    let api = TestApi::spawn(ApiConfig::new()).await;
 
-    let client = reqwest::Client::new();
-    let health: WeightHealthResponse = client
-        .get(format!("{api_url}/api/weights/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let health: WeightHealthResponse = get_json!(api, "/api/weights/status");
     assert_eq!(health.status, EngineStatus::Unloaded);
     assert_eq!(health.weights_name, "No weights loaded");
-    assert!(health.error.as_deref().unwrap_or("").contains("Weights page"));
+    assert!(
+        health
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Weights page")
+    );
 
-    let body = client
-        .post(format!("{api_url}/api/chat"))
-        .json(&ChatRequest {
-            messages: vec![ChatMessage {
-                role: Role::User,
-                content: "Hello".to_string(),
-            }],
-        })
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let events: Vec<StreamEvent> = body
-        .lines()
-        .filter_map(|line| decode_sse_data_line(line).unwrap())
-        .collect();
+    let events = post_sse!(api, "/api/chat", &user_chat("Hello"));
     assert!(matches!(
         events.as_slice(),
         [StreamEvent::Error(msg)] if msg.contains("Weights page")
@@ -336,10 +451,7 @@ async fn unloaded_weights_reports_not_ready_and_chat_error() {
 #[tokio::test]
 async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes() {
     let weights_dir = tempfile::tempdir().unwrap();
-    let stale_dir = weights_dir
-        .path()
-        .join("models--test--fast")
-        .join("blobs");
+    let stale_dir = weights_dir.path().join("models--test--fast").join("blobs");
     std::fs::create_dir_all(&stale_dir).unwrap();
     let stale_incomplete = stale_dir.join("stale-etag.incomplete");
     std::fs::write(&stale_incomplete, b"stale").unwrap();
@@ -352,51 +464,18 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
                 "/test/fast/resolve/main/fast.gguf",
                 get(move || {
                     let body = payload_for_route.clone();
-                    async move {
-                        (
-                            [
-                                (header::CONTENT_LENGTH, body.len().to_string()),
-                                (header::ETAG, "\"fast-etag-sha\"".to_string()),
-                                (
-                                    header::HeaderName::from_static("x-repo-commit"),
-                                    COMMIT_SHA.to_string(),
-                                ),
-                            ],
-                            body,
-                        )
-                    }
+                    async move { (hf_headers(body.len(), "fast-etag-sha"), body) }
                 }),
             )
             .route(
                 "/test/slow/resolve/main/slow.gguf",
-                head(|| async {
-                    [
-                        (header::CONTENT_LENGTH, "51200".to_string()),
-                        (header::ETAG, "\"slow-etag-sha\"".to_string()),
-                        (
-                            header::HeaderName::from_static("x-repo-commit"),
-                            COMMIT_SHA.to_string(),
-                        ),
-                    ]
-                })
-                .get(|| async {
+                head(|| async { hf_headers(51_200, "slow-etag-sha") }).get(|| async {
                     let stream = futures::stream::unfold(0usize, |i| async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                        if i >= 200 {
-                            None
-                        } else {
-                            Some((Ok::<Vec<u8>, Infallible>(vec![b'x'; 256]), i + 1))
-                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        (i < 200).then(|| (Ok::<Vec<u8>, Infallible>(vec![b'x'; 256]), i + 1))
                     });
                     (
-                        [
-                            (header::CONTENT_LENGTH, "51200".to_string()),
-                            (header::ETAG, "\"slow-etag-sha\"".to_string()),
-                            (
-                                header::HeaderName::from_static("x-repo-commit"),
-                                COMMIT_SHA.to_string(),
-                            ),
-                        ],
+                        hf_headers(51_200, "slow-etag-sha"),
                         axum::body::Body::from_stream(stream),
                     )
                 }),
@@ -410,48 +489,27 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
     .await;
 
     let catalog = vec![
-        CatalogWeight {
-            id: "fast-weights".to_string(),
-            name: "Fast Test".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            quantization: "Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/fast".to_string(),
-            files: vec!["fast.gguf".to_string()],
-            size_bytes: payload.len() as u64,
-        },
-        CatalogWeight {
-            id: "slow-weights".to_string(),
-            name: "Slow Test".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            quantization: "Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/slow".to_string(),
-            files: vec!["slow.gguf".to_string()],
-            size_bytes: 51_200,
-        },
-        CatalogWeight {
-            id: "fail-weights".to_string(),
-            name: "Fail Test".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            quantization: "Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/fail".to_string(),
-            files: vec!["fail.gguf".to_string()],
-            size_bytes: 1024,
-        },
+        test_weight(
+            "fast-weights",
+            "Fast Test",
+            "test/fast",
+            "fast.gguf",
+            payload.len() as u64,
+        ),
+        test_weight(
+            "slow-weights",
+            "Slow Test",
+            "test/slow",
+            "slow.gguf",
+            51_200,
+        ),
+        test_weight("fail-weights", "Fail Test", "test/fail", "fail.gguf", 1024),
     ];
 
     let store = Arc::new(
         WeightStore::new(weights_dir.path().to_path_buf(), catalog).with_endpoint(Some(mock_hf)),
     );
-    let config = ApiConfig::new().with_weights(store);
-    let api_url = spawn_api(config).await;
-
-    let client = reqwest::Client::new();
+    let api = TestApi::spawn(ApiConfig::new().with_weights(store)).await;
 
     let defaults = CatalogWeight::defaults();
     assert_eq!(defaults.len(), 5);
@@ -470,45 +528,27 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
     }));
 
     assert!(!stale_incomplete.exists());
-    let initial: WeightsResponse = client
-        .get(format!("{api_url}/api/weights"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let initial: WeightsResponse = get_json!(api, "/api/weights");
     assert_eq!(initial.weights.len(), 3);
-    assert_eq!(initial.weights[0].download, WeightDownloadState::NotDownloaded);
+    assert_eq!(
+        initial.weights[0].download,
+        WeightDownloadState::NotDownloaded
+    );
 
-    let start_resp = client
-        .post(format!("{api_url}/api/weights/fast-weights/download"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(start_resp.status(), StatusCode::OK);
+    assert_eq!(
+        api.post_status("/api/weights/fast-weights/download").await,
+        StatusCode::OK
+    );
 
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let list: WeightsResponse = client
-                .get(format!("{api_url}/api/weights"))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if matches!(
-                list.weights[0].download,
-                WeightDownloadState::Downloaded { size_bytes } if size_bytes == payload.len() as u64
-            ) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+    let expected_len = payload.len() as u64;
+    wait_until(3, "fast-weights should finish downloading", || async {
+        let list: WeightsResponse = get_json!(api, "/api/weights");
+        matches!(
+            list.weights[0].download,
+            WeightDownloadState::Downloaded { size_bytes } if size_bytes == expected_len
+        )
     })
-    .await
-    .expect("fast-weights should finish downloading");
+    .await;
     let cached_snapshot = weights_dir
         .path()
         .join("models--test--fast")
@@ -517,330 +557,178 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
         .join("fast.gguf");
     assert_eq!(std::fs::read(&cached_snapshot).unwrap(), payload);
 
-    let del_resp = client
-        .delete(format!("{api_url}/api/weights/fast-weights"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(del_resp.status(), StatusCode::OK);
-    let after_del: WeightsResponse = del_resp.json().await.unwrap();
-    assert_eq!(after_del.weights[0].download, WeightDownloadState::NotDownloaded);
+    let after_del: WeightsResponse = json_ok!(api.delete("/api/weights/fast-weights").await);
+    assert_eq!(
+        after_del.weights[0].download,
+        WeightDownloadState::NotDownloaded
+    );
     assert!(!cached_snapshot.exists());
 
-    let slow_start = client
-        .post(format!("{api_url}/api/weights/slow-weights/download"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(slow_start.status(), StatusCode::OK);
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    let cancel_resp = client
-        .post(format!("{api_url}/api/weights/slow-weights/cancel"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cancel_resp.status(), StatusCode::OK);
-    let after_cancel: WeightsResponse = cancel_resp.json().await.unwrap();
+    assert_eq!(
+        api.post_status("/api/weights/slow-weights/download").await,
+        StatusCode::OK
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_cancel: WeightsResponse = post_ok_json!(api, "/api/weights/slow-weights/cancel");
     assert_eq!(
         after_cancel.weights[1].download,
         WeightDownloadState::NotDownloaded
     );
 
-    let fail_start = client
-        .post(format!("{api_url}/api/weights/fail-weights/download"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(fail_start.status(), StatusCode::OK);
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let list: WeightsResponse = client
-                .get(format!("{api_url}/api/weights"))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if matches!(list.weights[2].download, WeightDownloadState::Failed { .. }) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+    assert_eq!(
+        api.post_status("/api/weights/fail-weights/download").await,
+        StatusCode::OK
+    );
+    wait_until(3, "fail-weights should report Failed", || async {
+        let list: WeightsResponse = get_json!(api, "/api/weights");
+        matches!(list.weights[2].download, WeightDownloadState::Failed { .. })
     })
-    .await
-    .expect("fail-weights should report Failed");
+    .await;
 
-    let load_missing = client
-        .post(format!("{api_url}/api/weights/fast-weights/load"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(load_missing.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        api.post_status("/api/weights/fast-weights/load").await,
+        StatusCode::CONFLICT
+    );
 }
 
 #[tokio::test]
 async fn load_weights_activates_in_process_engine_and_streams_chat() {
     let weights_dir = tempfile::tempdir().unwrap();
-    let repo_dir = weights_dir.path().join("models--test--ready");
-    std::fs::create_dir_all(repo_dir.join("blobs")).unwrap();
-    std::fs::create_dir_all(repo_dir.join("snapshots").join(COMMIT_SHA)).unwrap();
-    std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
-    std::fs::write(repo_dir.join("blobs").join("ready-etag"), b"gguf-bytes").unwrap();
-    std::fs::write(repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        "../../blobs/ready-etag",
-        repo_dir
-            .join("snapshots")
-            .join(COMMIT_SHA)
-            .join("ready.gguf"),
-    )
-    .unwrap();
-    #[cfg(windows)]
-    std::fs::copy(
-        repo_dir.join("blobs").join("ready-etag"),
-        repo_dir
-            .join("snapshots")
-            .join(COMMIT_SHA)
-            .join("ready.gguf"),
-    )
-    .unwrap();
-
-    let alt_repo_dir = weights_dir.path().join("models--test--ready-alt");
-    std::fs::create_dir_all(alt_repo_dir.join("blobs")).unwrap();
-    std::fs::create_dir_all(alt_repo_dir.join("snapshots").join(COMMIT_SHA)).unwrap();
-    std::fs::create_dir_all(alt_repo_dir.join("refs")).unwrap();
-    std::fs::write(alt_repo_dir.join("blobs").join("alt-etag"), b"gguf-alt-bytes").unwrap();
-    std::fs::write(alt_repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        "../../blobs/alt-etag",
-        alt_repo_dir
-            .join("snapshots")
-            .join(COMMIT_SHA)
-            .join("ready-alt.gguf"),
-    )
-    .unwrap();
-    #[cfg(windows)]
-    std::fs::copy(
-        alt_repo_dir.join("blobs").join("alt-etag"),
-        alt_repo_dir
-            .join("snapshots")
-            .join(COMMIT_SHA)
-            .join("ready-alt.gguf"),
-    )
-    .unwrap();
+    seed_cached_weight(
+        weights_dir.path(),
+        "test--ready",
+        "ready-etag",
+        "ready.gguf",
+        b"gguf-bytes",
+    );
+    seed_cached_weight(
+        weights_dir.path(),
+        "test--ready-alt",
+        "alt-etag",
+        "ready-alt.gguf",
+        b"gguf-alt-bytes",
+    );
 
     let catalog = vec![
-        CatalogWeight {
-            id: "ready-weights".to_string(),
-            name: "Ready Test (GGUF)".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            quantization: "Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/ready".to_string(),
-            files: vec!["ready.gguf".to_string()],
-            size_bytes: 10,
-        },
-        CatalogWeight {
-            id: "ready-alt".to_string(),
-            name: "Ready Alt (GGUF)".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "26.4B-A3.4B".to_string(),
-            quantization: "UD-Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/ready-alt".to_string(),
-            files: vec!["ready-alt.gguf".to_string()],
-            size_bytes: 14,
-        },
+        test_weight(
+            "ready-weights",
+            "Ready Test (GGUF)",
+            "test/ready",
+            "ready.gguf",
+            10,
+        ),
+        test_weight(
+            "ready-alt",
+            "Ready Alt (GGUF)",
+            "test/ready-alt",
+            "ready-alt.gguf",
+            14,
+        ),
     ];
 
     let store = Arc::new(WeightStore::new(weights_dir.path().to_path_buf(), catalog));
-    let local_cfg = ApiConfig::new()
-        .with_weights(store)
-        .with_engine(Arc::new(MockEngine::unloaded()));
-    let local_url = spawn_api(local_cfg).await;
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_weights(store)
+            .with_engine(Arc::new(MockEngine::unloaded())),
+    )
+    .await;
 
-    let client = reqwest::Client::new();
-    let load_resp = client
-        .post(format!("{local_url}/api/weights/ready-weights/load"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(load_resp.status(), StatusCode::OK);
-    let weights: WeightsResponse = load_resp.json().await.unwrap();
+    let weights: WeightsResponse = post_ok_json!(api, "/api/weights/ready-weights/load");
     assert!(weights.weights[0].active);
     assert!(!weights.weights[1].active);
 
-    let health: WeightHealthResponse = client
-        .get(format!("{local_url}/api/weights/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let health: WeightHealthResponse = get_json!(api, "/api/weights/status");
     assert_eq!(health.status, EngineStatus::Ready);
     assert_eq!(health.weights_name, "Ready Test (GGUF)");
 
-    let load_alt = client
-        .post(format!("{local_url}/api/weights/ready-alt/load"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(load_alt.status(), StatusCode::OK);
-    let weights: WeightsResponse = load_alt.json().await.unwrap();
+    let weights: WeightsResponse = post_ok_json!(api, "/api/weights/ready-alt/load");
     assert!(!weights.weights[0].active);
     assert!(weights.weights[1].active);
 
-    let health: WeightHealthResponse = client
-        .get(format!("{local_url}/api/weights/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let health: WeightHealthResponse = get_json!(api, "/api/weights/status");
     assert_eq!(health.status, EngineStatus::Ready);
     assert_eq!(health.weights_name, "Ready Alt (GGUF)");
 
-    let body = client
-        .post(format!("{local_url}/api/chat"))
-        .json(&ChatRequest {
-            messages: vec![ChatMessage {
-                role: Role::User,
-                content: "Hi".to_string(),
-            }],
-        })
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let events: Vec<StreamEvent> = body
-        .lines()
-        .filter_map(|line| decode_sse_data_line(line).unwrap())
-        .collect();
-    assert_eq!(
-        events,
-        vec![
-            StreamEvent::Token("In-process".to_string()),
-            StreamEvent::Token(" reply".to_string()),
-            StreamEvent::Done,
-        ]
-    );
+    let events = post_sse!(api, "/api/chat", &user_chat("Hi"));
+    assert_eq!(events, mock_reply_events());
 
-    let delete_active = client
-        .delete(format!("{local_url}/api/weights/ready-alt"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(delete_active.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        api.delete_status("/api/weights/ready-alt").await,
+        StatusCode::CONFLICT
+    );
 }
 
 #[tokio::test]
 async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_replies() {
     let data_dir = tempfile::tempdir().unwrap();
     let captured_params = Arc::new(Mutex::new(None));
-    let engine = Arc::new(MockEngine::with_status_and_capture(
-        WeightHealthResponse {
-            status: EngineStatus::Ready,
-            weights_name: "Qwen3.5 0.8B (GGUF)".to_string(),
-            error: None,
-        },
-        Arc::clone(&captured_params),
-    ));
-    let api_url = spawn_api(
+    let engine = Arc::new(
+        MockEngine::ready("Qwen3.5 0.8B (GGUF)").with_capture(Arc::clone(&captured_params)),
+    );
+    let api = TestApi::spawn(
         ApiConfig::new()
             .with_data_dir(data_dir.path().to_path_buf())
             .with_engine(engine),
     )
     .await;
 
-    let client = reqwest::Client::new();
-
     // Update settings and reject invalid ranges.
-    let invalid = client
-        .patch(format!("{api_url}/api/settings"))
-        .json(&SettingsPatch {
+    let invalid = patch_json_resp!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
             temperature: Some(3.0),
             ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap();
+        }
+    );
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 
-    let updated: Settings = client
-        .patch(format!("{api_url}/api/settings"))
-        .json(&SettingsPatch {
+    let updated: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
             system_prompt: Some(Some("Answer concisely.".to_string())),
             temperature: Some(0.4),
             top_p: Some(0.85),
             enable_thinking: Some(false),
             ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        }
+    );
     assert_eq!(updated.system_prompt.as_deref(), Some("Answer concisely."));
     assert!((updated.temperature - 0.4).abs() < 1e-6);
     assert!((updated.top_p - 0.85).abs() < 1e-6);
     assert!(!updated.enable_thinking);
 
     // Create conversation, send a streamed turn, and verify persisted history + forwarded params.
-    let create_resp = client
-        .post(format!("{api_url}/api/conversations"))
-        .json(&CreateConversationRequest { title: None })
-        .send()
-        .await
-        .unwrap();
+    let create_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest { title: None }
+    );
     assert_eq!(create_resp.status(), StatusCode::CREATED);
     let created: Conversation = create_resp.json().await.unwrap();
     assert_eq!(created.title, "New chat");
 
-    let sse_body = client
-        .post(format!("{api_url}/api/conversations/{}/messages", created.id))
-        .json(&SendConversationMessageRequest {
+    let msg_path = format!("/api/conversations/{}/messages", created.id);
+    let conv_path = format!("/api/conversations/{}", created.id);
+    let events = post_sse!(
+        api,
+        &msg_path,
+        &SendConversationMessageRequest {
             content: "Explain SQLite WAL mode".to_string(),
-        })
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let events: Vec<StreamEvent> = sse_body
-        .lines()
-        .filter_map(|line| decode_sse_data_line(line).unwrap())
-        .collect();
-    assert_eq!(
-        events,
-        vec![
-            StreamEvent::Token("In-process".to_string()),
-            StreamEvent::Token(" reply".to_string()),
-            StreamEvent::Done,
-        ]
+        }
     );
+    assert_eq!(events, mock_reply_events());
     let forwarded = captured_params.lock().unwrap().clone().unwrap();
-    assert_eq!(forwarded.system_prompt.as_deref(), Some("Answer concisely."));
+    assert_eq!(
+        forwarded.system_prompt.as_deref(),
+        Some("Answer concisely.")
+    );
     assert!((forwarded.temperature - 0.4).abs() < 1e-6);
     assert!(!forwarded.enable_thinking);
 
-    let loaded: Conversation = client
-        .get(format!("{api_url}/api/conversations/{}", created.id))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let loaded: Conversation = get_json!(api, &conv_path);
     assert_eq!(loaded.title, "Explain SQLite WAL mode");
     assert_eq!(loaded.messages.len(), 2);
     assert_eq!(loaded.messages[0].role, Role::User);
@@ -853,167 +741,116 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
     );
 
     // Rename, list, and delete conversation (blank title rejected by ValidatedJson).
-    let blank_rename = client
-        .patch(format!("{api_url}/api/conversations/{}", created.id))
-        .json(&UpdateConversationRequest {
+    let blank_rename = patch_json_resp!(
+        api,
+        &conv_path,
+        &UpdateConversationRequest {
             title: "   ".to_string(),
-        })
-        .send()
-        .await
-        .unwrap();
+        }
+    );
     assert_eq!(blank_rename.status(), StatusCode::BAD_REQUEST);
 
-    let blank_msg = client
-        .post(format!("{api_url}/api/conversations/{}/messages", created.id))
-        .json(&SendConversationMessageRequest {
+    let blank_msg = post_json_resp!(
+        api,
+        &msg_path,
+        &SendConversationMessageRequest {
             content: " \t ".to_string(),
-        })
-        .send()
-        .await
-        .unwrap();
+        }
+    );
     assert_eq!(blank_msg.status(), StatusCode::BAD_REQUEST);
 
-    let renamed: Conversation = client
-        .patch(format!("{api_url}/api/conversations/{}", created.id))
-        .json(&UpdateConversationRequest {
+    let renamed: Conversation = patch_json!(
+        api,
+        &conv_path,
+        &UpdateConversationRequest {
             title: "WAL notes".to_string(),
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        }
+    );
     assert_eq!(renamed.title, "WAL notes");
 
-    let list: Vec<ConversationSummary> = client
-        .get(format!("{api_url}/api/conversations"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let list: Vec<ConversationSummary> = get_json!(api, "/api/conversations");
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].title, "WAL notes");
     assert_eq!(list[0].message_count, 2);
 
     // Verify early disconnect persists partial assistant tokens.
     let cancelled = Arc::new(AtomicBool::new(false));
-    let stream_engine = Arc::new(MockEngine::infinite_stream(Arc::clone(&cancelled)));
     let stream_storage = Arc::new(Storage::in_memory().await.unwrap());
-    let stream_url = spawn_api(
+    let stream_api = TestApi::spawn(
         ApiConfig::new()
             .with_storage(Arc::clone(&stream_storage))
-            .with_engine(stream_engine),
+            .with_engine(Arc::new(MockEngine::infinite_stream(cancelled))),
     )
     .await;
-    let partial_conv = stream_storage.create_conversation(None, None).await.unwrap();
-    let stream_resp = client
-        .post(format!(
-            "{stream_url}/api/conversations/{}/messages",
-            partial_conv.id
-        ))
-        .json(&SendConversationMessageRequest {
-            content: "Count forever".to_string(),
-        })
-        .send()
+    let partial_conv = stream_storage
+        .create_conversation(None, None)
         .await
         .unwrap();
+    let stream_resp = post_json_resp!(
+        stream_api,
+        &format!("/api/conversations/{}/messages", partial_conv.id),
+        &SendConversationMessageRequest {
+            content: "Count forever".to_string(),
+        }
+    );
     let mut bytes = stream_resp.bytes_stream();
     let first = bytes.next().await.unwrap().unwrap();
     assert!(!first.is_empty());
     drop(bytes);
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
+    wait_until(
+        2,
+        "stopped stream should persist partial assistant reply",
+        || async {
             let conv = stream_storage
                 .get_conversation(&partial_conv.id)
                 .await
                 .unwrap();
-            if conv.messages.len() == 2 && conv.messages[1].content.contains("tok0") {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("stopped stream should persist partial assistant reply");
+            conv.messages.len() == 2 && conv.messages[1].content.contains("tok0")
+        },
+    )
+    .await;
 
     // Delete original conversation and verify 404 on subsequent read.
-    let del_resp = client
-        .delete(format!("{api_url}/api/conversations/{}", created.id))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
-    let missing_resp = client
-        .get(format!("{api_url}/api/conversations/{}", created.id))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(api.delete_status(&conv_path).await, StatusCode::NO_CONTENT);
+    assert_eq!(api.get_status(&conv_path).await, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn startup_restore_auto_loads_saved_cached_weights_and_ignores_missing_cache() {
     let weights_dir = tempfile::tempdir().unwrap();
-    let repo_dir = weights_dir.path().join("models--test--restore");
-    std::fs::create_dir_all(repo_dir.join("blobs")).unwrap();
-    std::fs::create_dir_all(repo_dir.join("snapshots").join(COMMIT_SHA)).unwrap();
-    std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
-    std::fs::write(repo_dir.join("blobs").join("restore-etag"), b"gguf").unwrap();
-    std::fs::write(repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        "../../blobs/restore-etag",
-        repo_dir
-            .join("snapshots")
-            .join(COMMIT_SHA)
-            .join("restore.gguf"),
-    )
-    .unwrap();
-    #[cfg(windows)]
-    std::fs::copy(
-        repo_dir.join("blobs").join("restore-etag"),
-        repo_dir
-            .join("snapshots")
-            .join(COMMIT_SHA)
-            .join("restore.gguf"),
-    )
-    .unwrap();
-
-    let catalog = vec![CatalogWeight {
-        id: "restore-weights".to_string(),
-        name: "Restore Test (GGUF)".to_string(),
-        format: WeightsFormat::Gguf,
-        parameters: "0.8B".to_string(),
-        quantization: "Q4_K_M".to_string(),
-        license: "Apache 2.0".to_string(),
-        repo: "test/restore".to_string(),
-        files: vec!["restore.gguf".to_string()],
-        size_bytes: 4,
-    }];
+    seed_cached_weight(
+        weights_dir.path(),
+        "test--restore",
+        "restore-etag",
+        "restore.gguf",
+        b"gguf",
+    );
+    let catalog = vec![test_weight(
+        "restore-weights",
+        "Restore Test (GGUF)",
+        "test/restore",
+        "restore.gguf",
+        4,
+    )];
 
     let storage = Arc::new(Storage::in_memory().await.unwrap());
     storage
         .set_active_weight_id(Some("restore-weights".to_string()))
         .await
         .unwrap();
-    let weights = Arc::new(WeightStore::new(weights_dir.path().to_path_buf(), catalog.clone()));
-    let engine = Arc::new(MockEngine::unloaded());
-
-    let (_router, restore_task) = ApiServer::build_with_restore(
+    let weights = Arc::new(WeightStore::new(
+        weights_dir.path().to_path_buf(),
+        catalog.clone(),
+    ));
+    let restored = run_restore(
         ApiConfig::new()
             .with_storage(Arc::clone(&storage))
-            .with_weights(weights)
-            .with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>),
+            .with_weights(weights),
     )
-    .await
-    .unwrap();
-    restore_task.await;
-    assert_eq!(engine.status().status, EngineStatus::Ready);
-    assert_eq!(engine.status().weights_name, "Restore Test (GGUF)");
+    .await;
+    assert_eq!(restored.status, EngineStatus::Ready);
+    assert_eq!(restored.weights_name, "Restore Test (GGUF)");
 
     // Missing cached weights must leave the engine unloaded cleanly without failing.
     let empty_weights_dir = tempfile::tempdir().unwrap();
@@ -1021,17 +858,13 @@ async fn startup_restore_auto_loads_saved_cached_weights_and_ignores_missing_cac
         empty_weights_dir.path().to_path_buf(),
         catalog,
     ));
-    let fresh_engine = Arc::new(MockEngine::unloaded());
-    let (_router2, restore_missing) = ApiServer::build_with_restore(
+    let missing = run_restore(
         ApiConfig::new()
             .with_storage(storage)
-            .with_weights(empty_weights)
-            .with_engine(Arc::clone(&fresh_engine) as Arc<dyn InferenceEngine>),
+            .with_weights(empty_weights),
     )
-    .await
-    .unwrap();
-    restore_missing.await;
-    assert_eq!(fresh_engine.status().status, EngineStatus::Unloaded);
+    .await;
+    assert_eq!(missing.status, EngineStatus::Unloaded);
 
     // A stale removed catalog ID (such as a previously saved MLX ID) must also be ignored cleanly.
     let stale_storage = Arc::new(Storage::in_memory().await.unwrap());
@@ -1043,48 +876,32 @@ async fn startup_restore_auto_loads_saved_cached_weights_and_ignores_missing_cac
         weights_dir.path().to_path_buf(),
         CatalogWeight::defaults(),
     ));
-    let stale_engine = Arc::new(MockEngine::unloaded());
-    let (_router3, restore_stale) = ApiServer::build_with_restore(
+    let stale = run_restore(
         ApiConfig::new()
             .with_storage(stale_storage)
-            .with_weights(stale_weights)
-            .with_engine(Arc::clone(&stale_engine) as Arc<dyn InferenceEngine>),
+            .with_weights(stale_weights),
     )
-    .await
-    .unwrap();
-    restore_stale.await;
-    assert_eq!(stale_engine.status().status, EngineStatus::Unloaded);
+    .await;
+    assert_eq!(stale.status, EngineStatus::Unloaded);
 }
 
 #[tokio::test]
 async fn failed_weight_load_is_not_active_and_can_be_deleted() {
     let weights_dir = tempfile::tempdir().unwrap();
-    let repo_dir = weights_dir.path().join("models--test--broken");
-    std::fs::create_dir_all(repo_dir.join("blobs")).unwrap();
-    std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
-    std::fs::create_dir_all(repo_dir.join("snapshots").join(COMMIT_SHA)).unwrap();
-    std::fs::write(repo_dir.join("blobs").join("broken-blob"), b"bad").unwrap();
-    std::fs::write(repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
-    std::fs::write(
-        repo_dir
-            .join("snapshots")
-            .join(COMMIT_SHA)
-            .join("broken.gguf"),
+    seed_cached_weight(
+        weights_dir.path(),
+        "test--broken",
+        "broken-blob",
+        "broken.gguf",
         b"bad",
-    )
-    .unwrap();
-
-    let catalog = vec![CatalogWeight {
-        id: "broken-weights".to_string(),
-        name: "Broken Test (GGUF)".to_string(),
-        format: WeightsFormat::Gguf,
-        parameters: "0.8B".to_string(),
-        quantization: "Q4_K_M".to_string(),
-        license: "Apache 2.0".to_string(),
-        repo: "test/broken".to_string(),
-        files: vec!["broken.gguf".to_string()],
-        size_bytes: 3,
-    }];
+    );
+    let catalog = vec![test_weight(
+        "broken-weights",
+        "Broken Test (GGUF)",
+        "test/broken",
+        "broken.gguf",
+        3,
+    )];
 
     // A weight in Loading state is not active in chat yet, and delete must still return 409 Conflict.
     let loading_store = Arc::new(WeightStore::new(
@@ -1096,29 +913,21 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
         weights_name: "Broken Test (GGUF)".to_string(),
         error: Some("Loading weights...".to_string()),
     }));
-    let loading_url = spawn_api(
+    let loading_api = TestApi::spawn(
         ApiConfig::new()
             .with_weights(loading_store)
             .with_engine(loading_engine),
     )
     .await;
 
-    let client = reqwest::Client::new();
-    let loading_snap: WeightsResponse = client
-        .get(format!("{loading_url}/api/weights"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let loading_snap: WeightsResponse = get_json!(loading_api, "/api/weights");
     assert!(!loading_snap.weights[0].active);
-    let delete_loading = client
-        .delete(format!("{loading_url}/api/weights/broken-weights"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(delete_loading.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        loading_api
+            .delete_status("/api/weights/broken-weights")
+            .await,
+        StatusCode::CONFLICT
+    );
 
     // A weight in Failed state must not show as active and must be deletable.
     let failed_store = Arc::new(WeightStore::new(weights_dir.path().to_path_buf(), catalog));
@@ -1127,30 +936,18 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
         weights_name: "Broken Test (GGUF)".to_string(),
         error: Some("failed to load GGUF weights".to_string()),
     }));
-    let failed_url = spawn_api(
+    let failed_api = TestApi::spawn(
         ApiConfig::new()
             .with_weights(failed_store)
             .with_engine(failed_engine),
     )
     .await;
 
-    let failed_snap: WeightsResponse = client
-        .get(format!("{failed_url}/api/weights"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let failed_snap: WeightsResponse = get_json!(failed_api, "/api/weights");
     assert!(!failed_snap.weights[0].active);
 
-    let delete_failed = client
-        .delete(format!("{failed_url}/api/weights/broken-weights"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(delete_failed.status(), StatusCode::OK);
-    let after_delete: WeightsResponse = delete_failed.json().await.unwrap();
+    let after_delete: WeightsResponse =
+        json_ok!(failed_api.delete("/api/weights/broken-weights").await);
     assert_eq!(
         after_delete.weights[0].download,
         WeightDownloadState::NotDownloaded
@@ -1161,42 +958,30 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
 async fn api_config_last_storage_option_wins() {
     let dir = tempfile::tempdir().unwrap();
     let custom = Arc::new(Storage::in_memory().await.unwrap());
-    let created = custom.create_conversation(Some("In Memory"), None).await.unwrap();
+    let created = custom
+        .create_conversation(Some("In Memory"), None)
+        .await
+        .unwrap();
 
     // Calling with_storage after with_data_dir must use the explicit in-memory storage,
     // and calling with_data_dir after with_storage must switch back to disk.
-    let mem_url = spawn_api(
+    let mem_api = TestApi::spawn(
         ApiConfig::new()
             .with_data_dir(dir.path().to_path_buf())
             .with_storage(Arc::clone(&custom)),
     )
     .await;
-    let client = reqwest::Client::new();
-    let mem_convs: Vec<ConversationSummary> = client
-        .get(format!("{mem_url}/api/conversations"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let mem_convs: Vec<ConversationSummary> = get_json!(mem_api, "/api/conversations");
     assert_eq!(mem_convs.len(), 1);
     assert_eq!(mem_convs[0].id, created.id);
 
-    let disk_url = spawn_api(
+    let disk_api = TestApi::spawn(
         ApiConfig::new()
             .with_storage(custom)
             .with_data_dir(dir.path().to_path_buf()),
     )
     .await;
-    let disk_convs: Vec<ConversationSummary> = client
-        .get(format!("{disk_url}/api/conversations"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let disk_convs: Vec<ConversationSummary> = get_json!(disk_api, "/api/conversations");
     assert!(disk_convs.is_empty());
 }
 
@@ -1256,25 +1041,11 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
                 "/custom/Demo-3B-GGUF/resolve/main/Demo-3B-Q4_K_M.gguf",
                 head({
                     let len = payload.len();
-                    move || async move {
-                        [
-                            (header::CONTENT_LENGTH, len.to_string()),
-                            (header::ETAG, "\"api-demo-etag\"".to_string()),
-                            (
-                                header::HeaderName::from_static("x-repo-commit"),
-                                COMMIT_SHA.to_string(),
-                            ),
-                        ]
-                    }
+                    move || async move { hf_headers(len, "api-demo-etag") }
                 })
                 .get(move || {
                     let body = payload_for_get.clone();
-                    async move {
-                        (
-                            [(header::CONTENT_LENGTH, body.len().to_string())],
-                            body,
-                        )
-                    }
+                    async move { ([(header::CONTENT_LENGTH, body.len().to_string())], body) }
                 }),
             ),
     )
@@ -1286,58 +1057,42 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
         WeightStore::new(weights_dir.path().to_path_buf(), vec![])
             .with_endpoint(Some(mock_hf.clone())),
     );
-    let base_url = spawn_api(
+    let api = TestApi::spawn(
         ApiConfig::new()
             .with_data_dir(data_dir.path().to_path_buf())
             .with_weights(store)
             .with_engine(Arc::new(MockEngine::unloaded())),
     )
     .await;
-    let client = reqwest::Client::new();
 
     // Blank search or invalid sort returns 400 Bad Request.
-    let bad_search = client
-        .get(format!("{base_url}/api/weights/search?q=%20%20"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_search.status(), StatusCode::BAD_REQUEST);
-    let bad_sort = client
-        .get(format!("{base_url}/api/weights/search?q=demo&sort=invalid"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_sort.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        api.get_status("/api/weights/search?q=%20%20").await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        api.get_status("/api/weights/search?q=demo&sort=invalid")
+            .await,
+        StatusCode::BAD_REQUEST
+    );
 
     // Valid search with explicit downloads sort returns grouped clean model name.
-    let search: HubWeightSearchResponse = client
-        .get(format!("{base_url}/api/weights/search?q=demo&sort=downloads"))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let search: HubWeightSearchResponse =
+        get_json!(api, "/api/weights/search?q=demo&sort=downloads");
     assert_eq!(search.results.len(), 1);
     assert_eq!(search.results[0].display_name, "Demo 3B");
     assert_eq!(search.results[0].sources[0].repo, "custom/Demo-3B-GGUF");
 
     // Inspecting merged repo files returns all non-aux precisions sorted by size plus model card.
-    let files: HubWeightFilesResponse = client
-        .get(format!(
-            "{base_url}/api/weights/search/files?repos=custom/Demo-3B-GGUF&base_repo=org/Demo-3B"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let quants: Vec<&str> = files.variants.iter().map(|v| v.quantization.as_str()).collect();
+    let files: HubWeightFilesResponse = get_json!(
+        api,
+        "/api/weights/search/files?repos=custom/Demo-3B-GGUF&base_repo=org/Demo-3B"
+    );
+    let quants: Vec<&str> = files
+        .variants
+        .iter()
+        .map(|v| v.quantization.as_str())
+        .collect();
     assert_eq!(quants, vec!["Q4_K_M", "BF16"]);
     assert_eq!(
         files.card.as_ref().and_then(|c| c.architecture.as_deref()),
@@ -1352,89 +1107,61 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
     let target = &files.variants[0];
 
     // Path traversal download request is rejected at HTTP boundary with 400 Bad Request.
-    let bad_download = client
-        .post(format!("{base_url}/api/weights/download"))
-        .json(&DownloadHubWeightRequest {
+    let bad_download = post_json_resp!(
+        api,
+        "/api/weights/download",
+        &DownloadHubWeightRequest {
             repo: "custom/Demo-3B-GGUF".to_string(),
             display_name: Some("Demo 3B".to_string()),
             files: vec!["../escape.gguf".to_string()],
             size_bytes: 10,
             quantization: Some("Q4_K_M".to_string()),
             license: None,
-        })
-        .send()
-        .await
-        .unwrap();
+        }
+    );
     assert_eq!(bad_download.status(), StatusCode::BAD_REQUEST);
 
     // Valid custom download succeeds, finishes, loads into engine, and persists active_weight_id.
-    let started: WeightsResponse = client
-        .post(format!("{base_url}/api/weights/download"))
-        .json(&DownloadHubWeightRequest {
+    let started: WeightsResponse = post_json!(
+        api,
+        "/api/weights/download",
+        &DownloadHubWeightRequest {
             repo: "custom/Demo-3B-GGUF".to_string(),
             display_name: Some("Demo 3B".to_string()),
             files: target.files.clone(),
             size_bytes: target.size_bytes,
             quantization: Some(target.quantization.clone()),
             license: Some("apache-2.0".to_string()),
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        }
+    );
     assert!(started.weights.iter().any(|w| w.id == target.weight_id));
 
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let snap: WeightsResponse = client
-                .get(format!("{base_url}/api/weights"))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if snap.weights.iter().any(|w| {
-                w.id == target.weight_id
-                    && matches!(w.download, WeightDownloadState::Downloaded { .. })
-            }) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+    wait_until(3, "custom API download should finish", || async {
+        let snap: WeightsResponse = get_json!(api, "/api/weights");
+        snap.weights.iter().any(|w| {
+            w.id == target.weight_id && matches!(w.download, WeightDownloadState::Downloaded { .. })
+        })
     })
-    .await
-    .expect("custom API download should finish");
+    .await;
 
-    let loaded: WeightsResponse = client
-        .post(format!("{base_url}/api/weights/{}/load", target.weight_id))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(loaded.weights.iter().any(|w| w.id == target.weight_id && w.active));
+    let loaded: WeightsResponse =
+        post_ok_json!(api, &format!("/api/weights/{}/load", target.weight_id));
+    assert!(
+        loaded
+            .weights
+            .iter()
+            .any(|w| w.id == target.weight_id && w.active)
+    );
 
     // Fresh server restart with empty built-in catalog auto-restores the custom GGUF weight.
-    let restored_engine = Arc::new(MockEngine::unloaded());
     let restarted_store = Arc::new(
         WeightStore::new(weights_dir.path().to_path_buf(), vec![]).with_endpoint(Some(mock_hf)),
     );
-    let (_router, restore_task) = ApiServer::build_with_restore(
+    let restored = run_restore(
         ApiConfig::new()
             .with_data_dir(data_dir.path().to_path_buf())
-            .with_weights(restarted_store)
-            .with_engine(Arc::clone(&restored_engine) as Arc<dyn InferenceEngine>),
+            .with_weights(restarted_store),
     )
-    .await
-    .unwrap();
-    restore_task.await;
-    assert_eq!(restored_engine.status().status, EngineStatus::Ready);
+    .await;
+    assert_eq!(restored.status, EngineStatus::Ready);
 }

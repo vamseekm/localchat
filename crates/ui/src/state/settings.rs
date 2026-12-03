@@ -54,6 +54,16 @@ impl Default for SettingsState {
     }
 }
 
+impl ToggleSettingField {
+    /// Reads this toggle field's persisted value from `settings`.
+    fn get(self, settings: &Settings) -> bool {
+        match self {
+            Self::AutoLoadLastWeights => settings.auto_load_last_weights,
+            Self::EnableThinking => settings.enable_thinking,
+        }
+    }
+}
+
 impl SettingsState {
     /// Returns `true` when editable Settings fields hold unsaved draft changes.
     pub fn is_dirty(&self) -> bool {
@@ -65,14 +75,27 @@ impl SettingsState {
         self.save_state == SettingsSaveState::Saving
     }
 
+    /// Copies persisted backend settings fields into the editable draft.
+    fn sync_fields(&mut self, settings: &Settings) {
+        self.auto_load_last_weights = settings.auto_load_last_weights;
+        self.temperature = round_two_decimals(settings.temperature);
+        self.top_p = round_two_decimals(settings.top_p);
+        self.enable_thinking = settings.enable_thinking;
+    }
+
+    /// Returns a mutable reference to the draft boolean for `field`.
+    fn toggle_slot_mut(&mut self, field: ToggleSettingField) -> &mut bool {
+        match field {
+            ToggleSettingField::AutoLoadLastWeights => &mut self.auto_load_last_weights,
+            ToggleSettingField::EnableThinking => &mut self.enable_thinking,
+        }
+    }
+
     /// Hydrates form state from a `GET /api/settings` or full `PATCH /api/settings` result.
     pub fn apply_response(&mut self, result: Result<Settings, String>, from_save: bool) {
         match result {
             Ok(settings) => {
-                self.auto_load_last_weights = settings.auto_load_last_weights;
-                self.temperature = round_two_decimals(settings.temperature);
-                self.top_p = round_two_decimals(settings.top_p);
-                self.enable_thinking = settings.enable_thinking;
+                self.sync_fields(&settings);
                 self.saved = Some(settings);
                 self.load_status = LoadStatus::Loaded;
                 self.save_state = if from_save {
@@ -106,34 +129,16 @@ impl SettingsState {
                 self.load_status = LoadStatus::Loaded;
                 self.error = None;
                 if self.is_dirty() {
-                    match field {
-                        ToggleSettingField::AutoLoadLastWeights => {
-                            self.auto_load_last_weights = settings.auto_load_last_weights;
-                        }
-                        ToggleSettingField::EnableThinking => {
-                            self.enable_thinking = settings.enable_thinking;
-                        }
-                    }
-                    self.saved = Some(settings);
+                    *self.toggle_slot_mut(field) = field.get(&settings);
                 } else {
-                    self.auto_load_last_weights = settings.auto_load_last_weights;
-                    self.temperature = round_two_decimals(settings.temperature);
-                    self.top_p = round_two_decimals(settings.top_p);
-                    self.enable_thinking = settings.enable_thinking;
-                    self.saved = Some(settings);
+                    self.sync_fields(&settings);
                     self.save_state = SettingsSaveState::Saved;
                 }
+                self.saved = Some(settings);
             }
             Err(err) => {
-                if let Some(saved) = &self.saved {
-                    match field {
-                        ToggleSettingField::AutoLoadLastWeights => {
-                            self.auto_load_last_weights = saved.auto_load_last_weights;
-                        }
-                        ToggleSettingField::EnableThinking => {
-                            self.enable_thinking = saved.enable_thinking;
-                        }
-                    }
+                if let Some(value) = self.saved.as_ref().map(|saved| field.get(saved)) {
+                    *self.toggle_slot_mut(field) = value;
                 }
                 self.error = Some(err);
             }
@@ -144,28 +149,9 @@ impl SettingsState {
     /// and returns the new value to send in `PATCH /api/settings`.
     pub fn begin_toggle(&mut self, field: ToggleSettingField) -> bool {
         self.error = None;
-        match field {
-            ToggleSettingField::AutoLoadLastWeights => {
-                self.auto_load_last_weights = !self.auto_load_last_weights;
-                self.auto_load_last_weights
-            }
-            ToggleSettingField::EnableThinking => {
-                self.enable_thinking = !self.enable_thinking;
-                self.enable_thinking
-            }
-        }
-    }
-
-    /// Toggles `auto_load_last_weights` in the editable draft and marks the form dirty.
-    pub fn toggle_auto_load(&mut self) {
-        self.auto_load_last_weights = !self.auto_load_last_weights;
-        self.save_state = SettingsSaveState::Dirty;
-    }
-
-    /// Toggles `enable_thinking` in the editable draft and marks the form dirty.
-    pub fn toggle_enable_thinking(&mut self) {
-        self.enable_thinking = !self.enable_thinking;
-        self.save_state = SettingsSaveState::Dirty;
+        let slot = self.toggle_slot_mut(field);
+        *slot = !*slot;
+        *slot
     }
 
     /// Adjusts `temperature` by `delta`, clamping to [`TEMPERATURE_MIN`]..=[`TEMPERATURE_MAX`]
@@ -195,11 +181,7 @@ impl SettingsState {
     /// Builds a [`SettingsPatch`] from the current form draft and `system_prompt_text`.
     pub fn build_patch(&self, system_prompt_text: &str) -> SettingsPatch {
         let trimmed = system_prompt_text.trim();
-        let system_prompt = if trimmed.is_empty() {
-            Some(None)
-        } else {
-            Some(Some(trimmed.to_string()))
-        };
+        let system_prompt = Some((!trimmed.is_empty()).then(|| trimmed.to_string()));
         SettingsPatch {
             auto_load_last_weights: Some(self.auto_load_last_weights),
             system_prompt,

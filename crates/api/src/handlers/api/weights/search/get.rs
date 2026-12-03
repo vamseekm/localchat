@@ -5,12 +5,11 @@ use axum::{
     Json,
     extract::{Query, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
 };
-use protocol::HubWeightSort;
+use protocol::{HubWeightSearchResponse, HubWeightSort};
 use serde::Deserialize;
 
-use crate::{http_error::map_weight_error, state::AppState};
+use crate::{http_error::ApiError, state::AppState};
 
 const DEFAULT_SEARCH_LIMIT: usize = 12;
 
@@ -31,17 +30,14 @@ pub(crate) struct SearchWeightsQuery {
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SearchWeightsQuery>,
-) -> Response {
-    let sort = match query.sort.as_deref() {
-        Some(raw) => match HubWeightSort::from_str(raw) {
-            Ok(parsed) => parsed,
-            Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
-        },
-        None => HubWeightSort::Downloads,
-    };
+) -> Result<Json<HubWeightSearchResponse>, ApiError> {
+    let sort = query
+        .sort
+        .as_deref()
+        .map(HubWeightSort::from_str)
+        .transpose()
+        .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?
+        .unwrap_or(HubWeightSort::Downloads);
     let limit = query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
-    match state.weights.search_hub(&query.q, sort, limit).await {
-        Ok(resp) => Json(resp).into_response(),
-        Err(err) => map_weight_error(err),
-    }
+    Ok(Json(state.weights.search_hub(&query.q, sort, limit).await?))
 }

@@ -25,12 +25,6 @@ impl AppRoute {
 
         // Match canonical page names case-insensitively while preserving conversation ID casing.
         let route = match segments.as_slice() {
-            [] => Self::Chat {
-                conversation_id: None,
-            },
-            [page] if page.eq_ignore_ascii_case("chat") => Self::Chat {
-                conversation_id: None,
-            },
             [page, id] if page.eq_ignore_ascii_case("chat") && !id.trim().is_empty() => {
                 Self::Chat {
                     conversation_id: Some((*id).to_string()),

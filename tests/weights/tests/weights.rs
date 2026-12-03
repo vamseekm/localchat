@@ -1,12 +1,18 @@
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::Query,
-    http::{StatusCode, header},
-    routing::{get, head},
+    http::StatusCode,
+    routing::{MethodRouter, get, head},
 };
 use protocol::{DownloadHubWeightRequest, HubWeightSort, WeightDownloadState, WeightsFormat};
 use tokio::net::TcpListener;
@@ -14,7 +20,11 @@ use weights::{CatalogWeight, WeightError, WeightStore};
 
 const COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
-async fn spawn_router(router: Router) -> String {
+/// Spawns an ephemeral local Axum mock server for `routes` and returns its base URL.
+async fn spawn_routes<const N: usize>(routes: [(&str, MethodRouter); N]) -> String {
+    let router = routes
+        .into_iter()
+        .fold(Router::new(), |r, (path, handler)| r.route(path, handler));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -23,26 +33,138 @@ async fn spawn_router(router: Router) -> String {
     format!("http://{addr}")
 }
 
+/// Seeds a file in standard Hugging Face Hub cache layout (`blobs/`, `refs/main`, `snapshots/`).
 fn seed_hf_cached_file(cache_dir: &Path, repo: &str, filename: &str, etag: &str, bytes: &[u8]) {
     let repo_dir = cache_dir.join(format!("models--{}", repo.replace('/', "--")));
-    let blobs_dir = repo_dir.join("blobs");
     let snap_dir = repo_dir.join("snapshots").join(COMMIT_SHA);
-    let refs_dir = repo_dir.join("refs");
-    std::fs::create_dir_all(&blobs_dir).unwrap();
-    std::fs::create_dir_all(&snap_dir).unwrap();
-    std::fs::create_dir_all(&refs_dir).unwrap();
-
-    let blob_path = blobs_dir.join(etag);
+    for dir in [
+        repo_dir.join("blobs"),
+        snap_dir.clone(),
+        repo_dir.join("refs"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let blob_path = repo_dir.join("blobs").join(etag);
     std::fs::write(&blob_path, bytes).unwrap();
-    std::fs::write(refs_dir.join("main"), COMMIT_SHA).unwrap();
+    std::fs::write(repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(
-        format!("../../blobs/{etag}"),
-        snap_dir.join(filename),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(format!("../../blobs/{etag}"), snap_dir.join(filename)).unwrap();
     #[cfg(windows)]
     std::fs::copy(&blob_path, snap_dir.join(filename)).unwrap();
+}
+
+/// Returns `<cache_dir>/models--<owner>--<name>/blobs/<blob_name>`.
+fn blob_path(cache_dir: &Path, repo: &str, blob_name: &str) -> PathBuf {
+    cache_dir
+        .join(format!("models--{}", repo.replace('/', "--")))
+        .join("blobs")
+        .join(blob_name)
+}
+
+/// Builds a [`WeightStore`] wrapped in [`Arc`] pointed at `endpoint`.
+fn test_store(cache_dir: &Path, catalog: Vec<CatalogWeight>, endpoint: String) -> Arc<WeightStore> {
+    Arc::new(WeightStore::new(cache_dir.to_path_buf(), catalog).with_endpoint(Some(endpoint)))
+}
+
+/// Builds a GGUF [`CatalogWeight`] fixture with standard test defaults.
+fn test_weight(id: &str, repo: &str, files: &[&str], size_bytes: u64) -> CatalogWeight {
+    CatalogWeight {
+        id: id.to_string(),
+        name: id.to_string(),
+        format: WeightsFormat::Gguf,
+        parameters: "0.8B".to_string(),
+        quantization: "Q4_K_M".to_string(),
+        license: "Apache 2.0".to_string(),
+        repo: repo.to_string(),
+        files: files.iter().map(|f| (*f).to_string()).collect(),
+        size_bytes,
+    }
+}
+
+/// Polls `cond` every 20 ms until it returns `true`, failing with `msg` after 3 seconds.
+async fn wait_until(msg: &str, mut cond: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(msg);
+}
+
+/// Polls `store.snapshot("")` until `weight_id` reaches `Failed`.
+async fn wait_failed(store: &WeightStore, weight_id: &str) {
+    wait_until(&format!("{weight_id} should fail"), || {
+        store
+            .snapshot("")
+            .weights
+            .iter()
+            .any(|w| w.id == weight_id && matches!(w.download, WeightDownloadState::Failed { .. }))
+    })
+    .await;
+}
+
+/// Polls `store.snapshot("")` until `weight_id` finishes downloading `size_bytes`.
+async fn wait_downloaded(store: &WeightStore, weight_id: &str, size_bytes: u64) {
+    wait_until(&format!("{weight_id} should finish downloading"), || {
+        store.snapshot("").weights.iter().any(|w| {
+            w.id == weight_id && w.download == WeightDownloadState::Downloaded { size_bytes }
+        })
+    })
+    .await;
+}
+
+/// Builds standard Hugging Face Hub `Content-Length`, `ETag`, and `x-repo-commit` response headers.
+fn hf_headers(len: usize, etag: &str) -> [(&'static str, String); 3] {
+    [
+        ("content-length", len.to_string()),
+        ("etag", format!("\"{etag}\"")),
+        ("x-repo-commit", COMMIT_SHA.to_string()),
+    ]
+}
+
+/// Builds a `HEAD` + `GET` mock route serving a static in-memory payload with Hub metadata headers.
+fn static_file_route(etag: &'static str, body: Vec<u8>) -> MethodRouter {
+    let len = body.len();
+    head(move || async move { hf_headers(len, etag) })
+        .get(move || std::future::ready((hf_headers(body.len(), etag), body.clone())))
+}
+
+/// Builds a `HEAD` + `GET` mock route streaming 51,200 bytes slowly in 256-byte chunks.
+fn slow_file_route(etag: &'static str, fill: u8, delay_ms: u64) -> MethodRouter {
+    head(move || async move { hf_headers(51_200, etag) }).get(move || async move {
+        let stream = futures::stream::unfold(0usize, move |i| async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            (i < 200).then(|| (Ok::<Vec<u8>, Infallible>(vec![fill; 256]), i + 1))
+        });
+        (hf_headers(51_200, etag), Body::from_stream(stream))
+    })
+}
+
+/// Builds a `HEAD` mock route advertising a 302 Xet redirect with linked ETag, size, and hash.
+fn xet_redirect_route(part: &'static str, xet_hash: &'static str) -> MethodRouter {
+    head(move || async move {
+        (
+            StatusCode::FOUND,
+            [
+                ("location", format!("https://cdn.example.invalid/{part}")),
+                ("x-linked-etag", format!("\"xet-{part}\"")),
+                ("x-linked-size", "4096".to_string()),
+                ("x-repo-commit", COMMIT_SHA.to_string()),
+                ("x-xet-hash", xet_hash.to_string()),
+            ],
+        )
+    })
+}
+
+/// Builds a `HEAD` + `GET` mock route returning `502 Bad Gateway`.
+fn bad_gateway_route() -> MethodRouter {
+    head(|| async { StatusCode::BAD_GATEWAY }).get(|| async { StatusCode::BAD_GATEWAY })
+}
+
+/// Builds a `GET` mock route returning a fixed JSON payload.
+fn json_route(payload: serde_json::Value) -> MethodRouter {
+    get(move || std::future::ready(Json(payload.clone())))
 }
 
 #[test]
@@ -53,157 +175,83 @@ fn default_catalog_includes_only_gguf_variants_with_unique_identities() {
 
     // Every catalog entry must have a unique ID and unique display name so active-weight matching
     // and delete protection stay unambiguous across 4-bit and 8-bit variants.
-    let ids: std::collections::HashSet<&str> = defaults.iter().map(|w| w.id.as_str()).collect();
-    let names: std::collections::HashSet<&str> = defaults.iter().map(|w| w.name.as_str()).collect();
+    let ids: HashSet<&str> = defaults.iter().map(|w| w.id.as_str()).collect();
+    let names: HashSet<&str> = defaults.iter().map(|w| w.name.as_str()).collect();
     assert_eq!(ids.len(), defaults.len());
     assert_eq!(names.len(), defaults.len());
 
-    assert!(defaults.iter().any(|w| {
-        w.id == "qwen3.5-0.8b-gguf-q4_k_m"
-            && w.format == WeightsFormat::Gguf
-            && w.repo == "unsloth/Qwen3.5-0.8B-GGUF"
-            && w.files == vec!["Qwen3.5-0.8B-Q4_K_M.gguf"]
-    }));
-
-    // Qwen3.6 35B A3B: 4-bit and 8-bit GGUF.
-    assert!(defaults.iter().any(|w| {
-        w.id == "qwen3.6-35b-a3b-gguf-ud-q4_k_m"
-            && w.format == WeightsFormat::Gguf
-            && w.quantization == "UD-Q4_K_M"
-            && w.repo == "unsloth/Qwen3.6-35B-A3B-GGUF"
-            && w.files == vec!["Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"]
-    }));
-    assert!(defaults.iter().any(|w| {
-        w.id == "qwen3.6-35b-a3b-gguf-q8_0"
-            && w.format == WeightsFormat::Gguf
-            && w.quantization == "Q8_0"
-            && w.repo == "unsloth/Qwen3.6-35B-A3B-GGUF"
-            && w.files == vec!["Qwen3.6-35B-A3B-Q8_0.gguf"]
-    }));
-
-    // Inkling 2 Mini: 4-bit and 8-bit GGUF.
-    assert!(defaults.iter().any(|w| {
-        w.id == "inkling-2-mini-gguf-ud-q4_k_m"
-            && w.format == WeightsFormat::Gguf
-            && w.quantization == "UD-Q4_K_M"
-            && w.repo == "unsloth/Inkling-2-Mini-GGUF"
-            && w.files == vec!["Inkling-2-Mini-UD-Q4_K_M.gguf"]
-    }));
-    assert!(defaults.iter().any(|w| {
-        w.id == "inkling-2-mini-gguf-ud-q8_k_xl"
-            && w.format == WeightsFormat::Gguf
-            && w.quantization == "UD-Q8_K_XL"
-            && w.repo == "unsloth/Inkling-2-Mini-GGUF"
-            && w.files == vec!["Inkling-2-Mini-UD-Q8_K_XL.gguf"]
-    }));
+    let expected = [
+        (
+            "qwen3.5-0.8b-gguf-q4_k_m",
+            "Q4_K_M",
+            "unsloth/Qwen3.5-0.8B-GGUF",
+            "Qwen3.5-0.8B-Q4_K_M.gguf",
+        ),
+        (
+            "qwen3.6-35b-a3b-gguf-ud-q4_k_m",
+            "UD-Q4_K_M",
+            "unsloth/Qwen3.6-35B-A3B-GGUF",
+            "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+        ),
+        (
+            "qwen3.6-35b-a3b-gguf-q8_0",
+            "Q8_0",
+            "unsloth/Qwen3.6-35B-A3B-GGUF",
+            "Qwen3.6-35B-A3B-Q8_0.gguf",
+        ),
+        (
+            "inkling-2-mini-gguf-ud-q4_k_m",
+            "UD-Q4_K_M",
+            "unsloth/Inkling-2-Mini-GGUF",
+            "Inkling-2-Mini-UD-Q4_K_M.gguf",
+        ),
+        (
+            "inkling-2-mini-gguf-ud-q8_k_xl",
+            "UD-Q8_K_XL",
+            "unsloth/Inkling-2-Mini-GGUF",
+            "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+        ),
+    ];
+    for (id, quant, repo, file) in expected {
+        assert!(defaults.iter().any(|w| {
+            w.id == id
+                && w.format == WeightsFormat::Gguf
+                && w.quantization == quant
+                && w.repo == repo
+                && w.files == vec![file]
+        }));
+    }
 }
 
 #[tokio::test]
 async fn shared_repo_cancel_and_delete_do_not_clobber_sibling_download_or_cache() {
     let cache_dir = tempfile::tempdir().unwrap();
-    let mock_hf = spawn_router(
-        Router::new()
-            .route(
-                "/test/shared/resolve/main/q4.gguf",
-                head(|| async {
-                    [
-                        (header::CONTENT_LENGTH, "51200".to_string()),
-                        (header::ETAG, "\"q4-etag\"".to_string()),
-                        (
-                            header::HeaderName::from_static("x-repo-commit"),
-                            COMMIT_SHA.to_string(),
-                        ),
-                    ]
-                })
-                .get(|| async {
-                    let stream = futures::stream::unfold(0usize, |i| async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-                        if i >= 200 {
-                            None
-                        } else {
-                            Some((Ok::<Vec<u8>, Infallible>(vec![b'4'; 256]), i + 1))
-                        }
-                    });
-                    (
-                        [
-                            (header::CONTENT_LENGTH, "51200".to_string()),
-                            (header::ETAG, "\"q4-etag\"".to_string()),
-                            (
-                                header::HeaderName::from_static("x-repo-commit"),
-                                COMMIT_SHA.to_string(),
-                            ),
-                        ],
-                        axum::body::Body::from_stream(stream),
-                    )
-                }),
-            )
-            .route(
-                "/test/shared/resolve/main/q8.gguf",
-                head(|| async { StatusCode::BAD_GATEWAY })
-                    .get(|| async { StatusCode::BAD_GATEWAY }),
-            ),
-    )
+    let mock_hf = spawn_routes([
+        (
+            "/test/shared/resolve/main/q4.gguf",
+            slow_file_route("q4-etag", b'4', 35),
+        ),
+        ("/test/shared/resolve/main/q8.gguf", bad_gateway_route()),
+    ])
     .await;
 
     let catalog = vec![
-        CatalogWeight {
-            id: "shared-q4".to_string(),
-            name: "Shared 4-bit (GGUF)".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "35B-A3B".to_string(),
-            quantization: "UD-Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/shared".to_string(),
-            files: vec!["q4.gguf".to_string()],
-            size_bytes: 51_200,
-        },
-        CatalogWeight {
-            id: "shared-q8".to_string(),
-            name: "Shared 8-bit (GGUF)".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "35B-A3B".to_string(),
-            quantization: "Q8_0".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/shared".to_string(),
-            files: vec!["q8.gguf".to_string()],
-            size_bytes: 102_400,
-        },
+        test_weight("shared-q4", "test/shared", &["q4.gguf"], 51_200),
+        test_weight("shared-q8", "test/shared", &["q8.gguf"], 102_400),
     ];
-
-    let store = Arc::new(
-        WeightStore::new(cache_dir.path().to_path_buf(), catalog).with_endpoint(Some(mock_hf)),
-    );
+    let store = test_store(cache_dir.path(), catalog, mock_hf);
 
     // Start slow q4 download and wait until its .incomplete blob is created on disk.
     store.start_download("shared-q4").unwrap();
-    let q4_incomplete = cache_dir
-        .path()
-        .join("models--test--shared")
-        .join("blobs")
-        .join("q4-etag.incomplete");
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !q4_incomplete.exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+    let q4_incomplete = blob_path(cache_dir.path(), "test/shared", "q4-etag.incomplete");
+    wait_until("q4 download should create .incomplete blob", || {
+        q4_incomplete.exists()
     })
-    .await
-    .expect("q4 download should create .incomplete blob");
+    .await;
 
     // A failing or cancelled sibling in the same repo must not delete q4's active .incomplete file.
     store.start_download("shared-q8").unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if matches!(
-                store.snapshot("").weights[1].download,
-                WeightDownloadState::Failed { .. }
-            ) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("shared-q8 should fail");
+    wait_failed(&store, "shared-q8").await;
     assert!(
         q4_incomplete.exists(),
         "failed sibling download must not wipe active .incomplete blob in shared repo"
@@ -229,93 +277,47 @@ async fn shared_repo_cancel_and_delete_do_not_clobber_sibling_download_or_cache(
 #[tokio::test]
 async fn xet_advertised_files_use_direct_xet_token_endpoint_and_clean_up_on_error() {
     let cache_dir = tempfile::tempdir().unwrap();
-    let token_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let token_hits = Arc::new(AtomicUsize::new(0));
     let token_hits_route = Arc::clone(&token_hits);
 
-    let mock_hf = spawn_router(
-        Router::new()
-            .route(
-                "/test/xetrepo/resolve/main/part-1.gguf",
-                head(|| async {
-                    (
-                        StatusCode::FOUND,
-                        [
-                            (header::LOCATION, "https://cdn.example.invalid/part-1"),
-                            (header::HeaderName::from_static("x-linked-etag"), "\"xet-part-1\""),
-                            (header::HeaderName::from_static("x-linked-size"), "4096"),
-                            (header::HeaderName::from_static("x-repo-commit"), COMMIT_SHA),
-                            (
-                                header::HeaderName::from_static("x-xet-hash"),
-                                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-                            ),
-                        ],
-                    )
-                }),
-            )
-            .route(
-                "/test/xetrepo/resolve/main/part-2.gguf",
-                head(|| async {
-                    (
-                        StatusCode::FOUND,
-                        [
-                            (header::LOCATION, "https://cdn.example.invalid/part-2"),
-                            (header::HeaderName::from_static("x-linked-etag"), "\"xet-part-2\""),
-                            (header::HeaderName::from_static("x-linked-size"), "4096"),
-                            (header::HeaderName::from_static("x-repo-commit"), COMMIT_SHA),
-                            (
-                                header::HeaderName::from_static("x-xet-hash"),
-                                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-                            ),
-                        ],
-                    )
-                }),
-            )
-            .route(
-                "/api/models/test/xetrepo/xet-read-token/{rev}",
-                get(move || {
-                    let hits = Arc::clone(&token_hits_route);
-                    async move {
-                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        StatusCode::SERVICE_UNAVAILABLE
-                    }
-                }),
+    let mock_hf = spawn_routes([
+        (
+            "/test/xetrepo/resolve/main/part-1.gguf",
+            xet_redirect_route(
+                "part-1",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             ),
-    )
+        ),
+        (
+            "/test/xetrepo/resolve/main/part-2.gguf",
+            xet_redirect_route(
+                "part-2",
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            ),
+        ),
+        (
+            "/api/models/test/xetrepo/xet-read-token/{rev}",
+            get(move || {
+                token_hits_route.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        ),
+    ])
     .await;
 
-    let catalog = vec![CatalogWeight {
-        id: "xet-weights".to_string(),
-        name: "Xet Weights (GGUF)".to_string(),
-        format: WeightsFormat::Gguf,
-        parameters: "35B-A3B".to_string(),
-        quantization: "UD-Q4_K_M".to_string(),
-        license: "Apache 2.0".to_string(),
-        repo: "test/xetrepo".to_string(),
-        files: vec!["part-1.gguf".to_string(), "part-2.gguf".to_string()],
-        size_bytes: 8192,
-    }];
-
-    let store = Arc::new(
-        WeightStore::new(cache_dir.path().to_path_buf(), catalog).with_endpoint(Some(mock_hf)),
-    );
+    let catalog = vec![test_weight(
+        "xet-weights",
+        "test/xetrepo",
+        &["part-1.gguf", "part-2.gguf"],
+        8192,
+    )];
+    let store = test_store(cache_dir.path(), catalog, mock_hf);
 
     store.start_download("xet-weights").unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if matches!(
-                store.snapshot("").weights[0].download,
-                WeightDownloadState::Failed { .. }
-            ) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("xet-model should fail cleanly when xet-read-token fails");
+    wait_failed(&store, "xet-weights").await;
 
     assert_eq!(
-        token_hits.load(std::sync::atomic::Ordering::SeqCst),
+        token_hits.load(Ordering::SeqCst),
         1,
         "direct Xet download path should request xet-read-token once from the Hub"
     );
@@ -339,19 +341,9 @@ fn weight_store_reuses_preexisting_shared_hf_cache_without_network() {
         b"cached-gguf-payload",
     );
 
-    let catalog = vec![CatalogWeight {
-        id: "preexisting".to_string(),
-        name: "Preexisting (GGUF)".to_string(),
-        format: WeightsFormat::Gguf,
-        parameters: "0.8B".to_string(),
-        quantization: "Q4_K_M".to_string(),
-        license: "Apache 2.0".to_string(),
-        repo: "test/preexisting".to_string(),
-        files: vec!["preexisting.gguf".to_string()],
-        size_bytes: 19,
-    }];
-
-    let store = WeightStore::new(cache_dir.path().to_path_buf(), catalog);
+    let mut entry = test_weight("preexisting", "test/preexisting", &["preexisting.gguf"], 19);
+    entry.name = "Preexisting (GGUF)".to_string();
+    let store = WeightStore::new(cache_dir.path().to_path_buf(), vec![entry]);
     let snap = store.snapshot("");
     assert_eq!(
         snap.weights[0].download,
@@ -367,118 +359,37 @@ fn weight_store_reuses_preexisting_shared_hf_cache_without_network() {
 #[tokio::test]
 async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
     let cache_dir = tempfile::tempdir().unwrap();
-    let stale_dir = cache_dir
-        .path()
-        .join("models--test--fast")
-        .join("blobs");
-    std::fs::create_dir_all(&stale_dir).unwrap();
-    let stale_incomplete = stale_dir.join("old-etag.incomplete");
+    let stale_incomplete = blob_path(cache_dir.path(), "test/fast", "old-etag.incomplete");
+    std::fs::create_dir_all(stale_incomplete.parent().unwrap()).unwrap();
     std::fs::write(&stale_incomplete, b"stale").unwrap();
 
     let payload = vec![b'G'; 4096];
-    let payload_for_route = payload.clone();
-    let mock_hf = spawn_router(
-        Router::new()
-            .route(
-                "/test/fast/resolve/main/fast.gguf",
-                get(move || {
-                    let body = payload_for_route.clone();
-                    async move {
-                        (
-                            [
-                                (header::CONTENT_LENGTH, body.len().to_string()),
-                                (header::ETAG, "\"fast-etag-sha\"".to_string()),
-                                (
-                                    header::HeaderName::from_static("x-repo-commit"),
-                                    COMMIT_SHA.to_string(),
-                                ),
-                            ],
-                            body,
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/test/slow/resolve/main/slow.gguf",
-                head(|| async {
-                    [
-                        (header::CONTENT_LENGTH, "51200".to_string()),
-                        (header::ETAG, "\"slow-etag-sha\"".to_string()),
-                        (
-                            header::HeaderName::from_static("x-repo-commit"),
-                            COMMIT_SHA.to_string(),
-                        ),
-                    ]
-                })
-                .get(|| async {
-                    let stream = futures::stream::unfold(0usize, |i| async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                        if i >= 200 {
-                            None
-                        } else {
-                            Some((Ok::<Vec<u8>, Infallible>(vec![b'x'; 256]), i + 1))
-                        }
-                    });
-                    (
-                        [
-                            (header::CONTENT_LENGTH, "51200".to_string()),
-                            (header::ETAG, "\"slow-etag-sha\"".to_string()),
-                            (
-                                header::HeaderName::from_static("x-repo-commit"),
-                                COMMIT_SHA.to_string(),
-                            ),
-                        ],
-                        axum::body::Body::from_stream(stream),
-                    )
-                }),
-            )
-            .route(
-                "/test/fail/resolve/main/fail.gguf",
-                head(|| async { StatusCode::BAD_GATEWAY })
-                    .get(|| async { StatusCode::BAD_GATEWAY }),
-            ),
-    )
+    let mock_hf = spawn_routes([
+        (
+            "/test/fast/resolve/main/fast.gguf",
+            static_file_route("fast-etag-sha", payload.clone()),
+        ),
+        (
+            "/test/slow/resolve/main/slow.gguf",
+            slow_file_route("slow-etag-sha", b'x', 40),
+        ),
+        ("/test/fail/resolve/main/fail.gguf", bad_gateway_route()),
+    ])
     .await;
 
-    let catalog = vec![
-        CatalogWeight {
-            id: "fast-weights".to_string(),
-            name: "Fast Test".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            quantization: "Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/fast".to_string(),
-            files: vec!["fast.gguf".to_string()],
-            size_bytes: payload.len() as u64,
-        },
-        CatalogWeight {
-            id: "slow-weights".to_string(),
-            name: "Slow Test".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            quantization: "Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/slow".to_string(),
-            files: vec!["slow.gguf".to_string()],
-            size_bytes: 51_200,
-        },
-        CatalogWeight {
-            id: "fail-weights".to_string(),
-            name: "Fail Test".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            quantization: "Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "test/fail".to_string(),
-            files: vec!["fail.gguf".to_string()],
-            size_bytes: 1024,
-        },
-    ];
-
-    let store = Arc::new(
-        WeightStore::new(cache_dir.path().to_path_buf(), catalog).with_endpoint(Some(mock_hf)),
+    let mut fast = test_weight(
+        "fast-weights",
+        "test/fast",
+        &["fast.gguf"],
+        payload.len() as u64,
     );
+    fast.name = "Fast Test".to_string();
+    let catalog = vec![
+        fast,
+        test_weight("slow-weights", "test/slow", &["slow.gguf"], 51_200),
+        test_weight("fail-weights", "test/fail", &["fail.gguf"], 1024),
+    ];
+    let store = test_store(cache_dir.path(), catalog, mock_hf);
 
     // Stale .incomplete files are cleaned at construction time.
     assert!(!stale_incomplete.exists());
@@ -495,30 +406,13 @@ async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
 
     // Fast GGUF download completes into standard HF cache blobs + snapshots symlink.
     store.start_download("fast-weights").unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let snap = store.snapshot("");
-            if matches!(
-                snap.weights[0].download,
-                WeightDownloadState::Downloaded { size_bytes } if size_bytes == payload.len() as u64
-            ) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("fast-weights should finish downloading");
+    wait_downloaded(&store, "fast-weights", payload.len() as u64).await;
 
     let loadable = store.resolve_loadable("fast-weights").unwrap();
-    let blob_path = cache_dir
-        .path()
-        .join("models--test--fast")
-        .join("blobs")
-        .join("fast-etag-sha");
+    let fast_blob = blob_path(cache_dir.path(), "test/fast", "fast-etag-sha");
     assert_eq!(loadable.format, WeightsFormat::Gguf);
     assert_eq!(std::fs::read(&loadable.path).unwrap(), payload);
-    assert!(blob_path.is_file());
+    assert!(fast_blob.is_file());
 
     // Active weights cannot be deleted; inactive weights delete both snapshot pointer and blob.
     assert!(matches!(
@@ -527,11 +421,11 @@ async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
     ));
     store.delete("fast-weights", "").unwrap();
     assert!(!loadable.path.exists());
-    assert!(!blob_path.exists());
+    assert!(!fast_blob.exists());
 
     // Slow download rejects delete/load while active, then cancels and deletes .incomplete.
     store.start_download("slow-weights").unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(matches!(
         store.resolve_loadable("slow-weights"),
         Err(WeightError::Conflict(_))
@@ -545,44 +439,25 @@ async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
         store.snapshot("").weights[1].download,
         WeightDownloadState::NotDownloaded
     );
-    let slow_incomplete = cache_dir
-        .path()
-        .join("models--test--slow")
-        .join("blobs")
-        .join("slow-etag-sha.incomplete");
-    assert!(!slow_incomplete.exists());
+    assert!(!blob_path(cache_dir.path(), "test/slow", "slow-etag-sha.incomplete").exists());
 
     // Upstream HTTP failure records Failed state.
     store.start_download("fail-weights").unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if matches!(
-                store.snapshot("").weights[2].download,
-                WeightDownloadState::Failed { .. }
-            ) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("fail-weights should report Failed");
+    wait_failed(&store, "fail-weights").await;
 }
 
 #[tokio::test]
 async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values() {
-    let seen_query = Arc::new(std::sync::Mutex::new(String::new()));
-    let seen_sort = Arc::new(std::sync::Mutex::new(String::new()));
-    let seen_for_route = Arc::clone(&seen_query);
-    let sort_for_route = Arc::clone(&seen_sort);
-    let mock_hf = spawn_router(Router::new().route(
+    let seen = Arc::new(Mutex::new((String::new(), String::new())));
+    let seen_route = Arc::clone(&seen);
+    let mock_hf = spawn_routes([(
         "/api/models",
-        get(move |Query(params): Query<std::collections::HashMap<String, String>>| {
-            let seen = Arc::clone(&seen_for_route);
-            let sort = Arc::clone(&sort_for_route);
-            async move {
-                *seen.lock().unwrap() = params.get("search").cloned().unwrap_or_default();
-                *sort.lock().unwrap() = params.get("sort").cloned().unwrap_or_default();
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            *seen_route.lock().unwrap() = (
+                params.get("search").cloned().unwrap_or_default(),
+                params.get("sort").cloned().unwrap_or_default(),
+            );
+            async {
                 Json(serde_json::json!([
                     {
                         "id": "unsloth/gemma-3-4b-it-GGUF",
@@ -622,11 +497,11 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
                 ]))
             }
         }),
-    ))
+    )])
     .await;
 
     let cache_dir = tempfile::tempdir().unwrap();
-    let store = WeightStore::new(cache_dir.path().to_path_buf(), vec![]).with_endpoint(Some(mock_hf));
+    let store = test_store(cache_dir.path(), vec![], mock_hf);
 
     let resp = store
         .search_hub(
@@ -636,8 +511,13 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
         )
         .await
         .unwrap();
-    assert_eq!(*seen_query.lock().unwrap(), "unsloth/gemma-3-4b-it-GGUF");
-    assert_eq!(*seen_sort.lock().unwrap(), "downloads");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        (
+            "unsloth/gemma-3-4b-it-GGUF".to_string(),
+            "downloads".to_string()
+        )
+    );
     assert_eq!(resp.results.len(), 2);
 
     // Gemma 3 4B IT merges unsloth, ggml-org, and atomicchat (even without base_model tag) into one model.
@@ -661,7 +541,7 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
         .search_hub("gemma", HubWeightSort::Likes, 12)
         .await
         .unwrap();
-    assert_eq!(*seen_sort.lock().unwrap(), "likes");
+    assert_eq!(seen.lock().unwrap().1, "likes");
     assert_eq!(by_likes.results[0].display_name, "Llama 3.2 3B Instruct");
 
     // Blank search query is rejected as InvalidInput.
@@ -673,47 +553,29 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
 
 #[tokio::test]
 async fn list_hub_variants_excludes_aux_groups_split_shards_and_sorts_by_size() {
-    let mock_hf = spawn_router(Router::new().route(
+    let mock_hf = spawn_routes([(
         "/api/models/unsloth/Qwen3.6-35B-A3B-GGUF/tree/main",
-        get(|| async {
-            Json(serde_json::json!([
-                { "type": "file", "path": "mmproj-BF16.gguf", "size": 902_822_624 },
-                { "type": "file", "path": "imatrix_unsloth.gguf", "size": 12_000_000 },
-                {
-                    "type": "file",
-                    "path": "BF16/Qwen3.6-35B-A3B-BF16-00002-of-00002.gguf",
-                    "size": 19_462_922_752u64,
-                    "lfs": { "size": 19_462_922_752u64 }
-                },
-                {
-                    "type": "file",
-                    "path": "BF16/Qwen3.6-35B-A3B-BF16-00001-of-00002.gguf",
-                    "size": 49_913_715_424u64,
-                    "lfs": { "size": 49_913_715_424u64 }
-                },
-                {
-                    "type": "file",
-                    "path": "Qwen3.6-35B-A3B-Q8_0.gguf",
-                    "size": 36_903_140_320u64
-                },
-                {
-                    "type": "file",
-                    "path": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
-                    "size": 22_134_528_992u64
-                },
-                {
-                    "type": "file",
-                    "path": "Qwen3.6-35B-A3B-IQ2_XXS.gguf",
-                    "size": 10_756_586_464u64
-                },
-                {
-                    "type": "file",
-                    "path": "broken/model-00001-of-00003.gguf",
-                    "size": 1_000
-                }
-            ]))
-        }),
-    ))
+        json_route(serde_json::json!([
+            { "type": "file", "path": "mmproj-BF16.gguf", "size": 902_822_624 },
+            { "type": "file", "path": "imatrix_unsloth.gguf", "size": 12_000_000 },
+            {
+                "type": "file",
+                "path": "BF16/Qwen3.6-35B-A3B-BF16-00002-of-00002.gguf",
+                "size": 19_462_922_752u64,
+                "lfs": { "size": 19_462_922_752u64 }
+            },
+            {
+                "type": "file",
+                "path": "BF16/Qwen3.6-35B-A3B-BF16-00001-of-00002.gguf",
+                "size": 49_913_715_424u64,
+                "lfs": { "size": 49_913_715_424u64 }
+            },
+            { "type": "file", "path": "Qwen3.6-35B-A3B-Q8_0.gguf", "size": 36_903_140_320u64 },
+            { "type": "file", "path": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf", "size": 22_134_528_992u64 },
+            { "type": "file", "path": "Qwen3.6-35B-A3B-IQ2_XXS.gguf", "size": 10_756_586_464u64 },
+            { "type": "file", "path": "broken/model-00001-of-00003.gguf", "size": 1_000 }
+        ])),
+    )])
     .await;
 
     let cache_dir = tempfile::tempdir().unwrap();
@@ -726,18 +588,24 @@ async fn list_hub_variants_excludes_aux_groups_split_shards_and_sorts_by_size() 
         b"cached-q8-bytes",
     );
 
-    let store = WeightStore::new(cache_dir.path().to_path_buf(), CatalogWeight::defaults())
-        .with_endpoint(Some(mock_hf));
+    let store = test_store(cache_dir.path(), CatalogWeight::defaults(), mock_hf);
     let files = store
         .list_hub_variants(&["unsloth/Qwen3.6-35B-A3B-GGUF".to_string()], None)
         .await
         .unwrap();
 
-    let quants: Vec<&str> = files.variants.iter().map(|v| v.quantization.as_str()).collect();
+    let quants: Vec<&str> = files
+        .variants
+        .iter()
+        .map(|v| v.quantization.as_str())
+        .collect();
     assert_eq!(quants, vec!["IQ2_XXS", "UD-Q4_K_M", "Q8_0", "BF16"]);
 
     // Matching built-in entry reuses its canonical built-in catalog ID.
-    assert_eq!(files.variants[1].weight_id, "qwen3.6-35b-a3b-gguf-ud-q4_k_m");
+    assert_eq!(
+        files.variants[1].weight_id,
+        "qwen3.6-35b-a3b-gguf-ud-q4_k_m"
+    );
     assert_eq!(files.variants[2].weight_id, "qwen3.6-35b-a3b-gguf-q8_0");
     assert!(matches!(
         files.variants[2].download,
@@ -761,103 +629,46 @@ async fn list_hub_variants_excludes_aux_groups_split_shards_and_sorts_by_size() 
 #[tokio::test]
 async fn custom_hub_download_persists_across_restart_and_cleans_up_on_cancel_and_delete() {
     let payload = b"custom-gguf-weights-payload".to_vec();
-    let payload_for_get = payload.clone();
-    let mock_hf = spawn_router(
-        Router::new()
-            .route(
-                "/custom/Demo-3B-GGUF/resolve/main/Demo-3B-Q4_K_M.gguf",
-                head({
-                    let len = payload.len();
-                    move || async move {
-                        [
-                            (header::CONTENT_LENGTH, len.to_string()),
-                            (header::ETAG, "\"demo-q4-etag\"".to_string()),
-                            (
-                                header::HeaderName::from_static("x-repo-commit"),
-                                COMMIT_SHA.to_string(),
-                            ),
-                        ]
-                    }
-                })
-                .get(move || {
-                    let body = payload_for_get.clone();
-                    async move {
-                        (
-                            [(header::CONTENT_LENGTH, body.len().to_string())],
-                            body,
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/custom/Demo-3B-GGUF/resolve/main/Demo-3B-Q8_0.gguf",
-                head(|| async {
-                    [
-                        (header::CONTENT_LENGTH, "51200".to_string()),
-                        (header::ETAG, "\"demo-q8-etag\"".to_string()),
-                        (
-                            header::HeaderName::from_static("x-repo-commit"),
-                            COMMIT_SHA.to_string(),
-                        ),
-                    ]
-                })
-                .get(|| async {
-                    let stream = futures::stream::unfold(0usize, |i| async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-                        if i >= 200 {
-                            None
-                        } else {
-                            Some((Ok::<_, Infallible>(vec![0xABu8; 256]), i + 1))
-                        }
-                    });
-                    (
-                        [(header::CONTENT_LENGTH, "51200".to_string())],
-                        axum::body::Body::from_stream(stream),
-                    )
-                }),
-            ),
-    )
+    let mock_hf = spawn_routes([
+        (
+            "/custom/Demo-3B-GGUF/resolve/main/Demo-3B-Q4_K_M.gguf",
+            static_file_route("demo-q4-etag", payload.clone()),
+        ),
+        (
+            "/custom/Demo-3B-GGUF/resolve/main/Demo-3B-Q8_0.gguf",
+            slow_file_route("demo-q8-etag", 0xAB, 35),
+        ),
+    ])
     .await;
 
     let cache_dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        WeightStore::new(cache_dir.path().to_path_buf(), vec![]).with_endpoint(Some(mock_hf.clone())),
-    );
+    let store = test_store(cache_dir.path(), vec![], mock_hf.clone());
+
+    let demo_req = |file: &str, size_bytes: u64, quant: &str, license: Option<&str>| {
+        DownloadHubWeightRequest {
+            repo: "custom/Demo-3B-GGUF".to_string(),
+            display_name: Some("Demo 3B".to_string()),
+            files: vec![file.to_string()],
+            size_bytes,
+            quantization: Some(quant.to_string()),
+            license: license.map(str::to_string),
+        }
+    };
 
     // Start custom download and wait for completion.
     let started_id = store
-        .start_hub_download(&DownloadHubWeightRequest {
-            repo: "custom/Demo-3B-GGUF".to_string(),
-            display_name: Some("Demo 3B".to_string()),
-            files: vec!["Demo-3B-Q4_K_M.gguf".to_string()],
-            size_bytes: payload.len() as u64,
-            quantization: Some("Q4_K_M".to_string()),
-            license: Some("MIT".to_string()),
-        })
+        .start_hub_download(&demo_req(
+            "Demo-3B-Q4_K_M.gguf",
+            payload.len() as u64,
+            "Q4_K_M",
+            Some("MIT"),
+        ))
         .unwrap();
 
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let snap = store.snapshot("");
-            if snap.weights.iter().any(|w| {
-                w.id == started_id
-                    && matches!(
-                        w.download,
-                        WeightDownloadState::Downloaded { size_bytes } if size_bytes == payload.len() as u64
-                    )
-            }) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("custom hub download should finish");
+    wait_downloaded(&store, &started_id, payload.len() as u64).await;
 
     // Simulate restart with an empty built-in catalog: cached custom GGUF is rediscovered with the same ID.
-    let restarted = Arc::new(
-        WeightStore::new(cache_dir.path().to_path_buf(), vec![]).with_endpoint(Some(mock_hf)),
-    );
+    let restarted = test_store(cache_dir.path(), vec![], mock_hf);
     let restarted_snap = restarted.snapshot("");
     assert_eq!(restarted_snap.weights.len(), 1);
     assert_eq!(restarted_snap.weights[0].id, started_id);
@@ -867,18 +678,17 @@ async fn custom_hub_download_persists_across_restart_and_cleans_up_on_cancel_and
 
     // Start a slow custom download and cancel it: dynamic entry disappears cleanly.
     let slow_id = restarted
-        .start_hub_download(&DownloadHubWeightRequest {
-            repo: "custom/Demo-3B-GGUF".to_string(),
-            display_name: Some("Demo 3B".to_string()),
-            files: vec!["Demo-3B-Q8_0.gguf".to_string()],
-            size_bytes: 51_200,
-            quantization: Some("Q8_0".to_string()),
-            license: None,
-        })
+        .start_hub_download(&demo_req("Demo-3B-Q8_0.gguf", 51_200, "Q8_0", None))
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
     restarted.cancel_download(&slow_id).unwrap();
-    assert!(restarted.snapshot("").weights.iter().all(|w| w.id != slow_id));
+    assert!(
+        restarted
+            .snapshot("")
+            .weights
+            .iter()
+            .all(|w| w.id != slow_id)
+    );
 
     // Deleting the downloaded custom entry removes it from both disk and snapshot.
     restarted.delete(&started_id, "").unwrap();
@@ -888,57 +698,50 @@ async fn custom_hub_download_persists_across_restart_and_cleans_up_on_cancel_and
 
 #[tokio::test]
 async fn list_hub_variants_merges_multiple_uploaders_and_fetches_cleaned_model_card() {
-    let mock_hf = spawn_router(
-        Router::new()
-            .route(
-                "/api/models/unsloth/gemma-3-4b-it-GGUF/tree/main",
-                get(|| async {
-                    Json(serde_json::json!([
-                        { "type": "file", "path": "gemma-3-4b-it-Q4_K_M.gguf", "size": 2_500_000_000u64 },
-                        { "type": "file", "path": "gemma-3-4b-it-UD-Q4_K_XL.gguf", "size": 2_600_000_000u64 }
-                    ]))
-                }),
-            )
-            .route(
-                "/api/models/ggml-org/gemma-3-4b-it-GGUF/tree/main",
-                get(|| async {
-                    Json(serde_json::json!([
-                        { "type": "file", "path": "gemma-3-4b-it-Q4_K_M.gguf", "size": 2_490_000_000u64 },
-                        { "type": "file", "path": "gemma-3-4b-it-f16.gguf", "size": 7_800_000_000u64 }
-                    ]))
-                }),
-            )
-            .route(
-                "/api/models/unsloth/gemma-3-4b-it-GGUF",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "id": "unsloth/gemma-3-4b-it-GGUF",
-                        "lastModified": "2025-08-14T19:57:28.000Z",
-                        "pipeline_tag": "image-text-to-text",
-                        "tags": ["gguf", "license:gemma"],
-                        "gguf": {
-                            "architecture": "gemma3",
-                            "context_length": 131072,
-                            "total": 3_880_263_168u64
-                        }
-                    }))
-                }),
-            )
-            .route(
-                "/google/gemma-3-4b-it/raw/main/README.md",
-                get(|| async { StatusCode::UNAUTHORIZED }),
-            )
-            .route(
-                "/unsloth/gemma-3-4b-it-GGUF/raw/main/README.md",
-                get(|| async {
-                    "---\nlicense: gemma\n---\n<div><p><strong>Gemma 3 4B IT</strong> is a lightweight open model.</p></div>\n\n[![badge](https://example.com/b.svg)](https://example.com)\n\nSupports [128K context](https://example.com) and [Gemma Terms][terms].\n\n[terms]: https://example.com/terms\n"
-                }),
-            ),
-    )
+    let mock_hf = spawn_routes([
+        (
+            "/api/models/unsloth/gemma-3-4b-it-GGUF/tree/main",
+            json_route(serde_json::json!([
+                { "type": "file", "path": "gemma-3-4b-it-Q4_K_M.gguf", "size": 2_500_000_000u64 },
+                { "type": "file", "path": "gemma-3-4b-it-UD-Q4_K_XL.gguf", "size": 2_600_000_000u64 }
+            ])),
+        ),
+        (
+            "/api/models/ggml-org/gemma-3-4b-it-GGUF/tree/main",
+            json_route(serde_json::json!([
+                { "type": "file", "path": "gemma-3-4b-it-Q4_K_M.gguf", "size": 2_490_000_000u64 },
+                { "type": "file", "path": "gemma-3-4b-it-f16.gguf", "size": 7_800_000_000u64 }
+            ])),
+        ),
+        (
+            "/api/models/unsloth/gemma-3-4b-it-GGUF",
+            json_route(serde_json::json!({
+                "id": "unsloth/gemma-3-4b-it-GGUF",
+                "lastModified": "2025-08-14T19:57:28.000Z",
+                "pipeline_tag": "image-text-to-text",
+                "tags": ["gguf", "license:gemma"],
+                "gguf": {
+                    "architecture": "gemma3",
+                    "context_length": 131072,
+                    "total": 3_880_263_168u64
+                }
+            })),
+        ),
+        (
+            "/google/gemma-3-4b-it/raw/main/README.md",
+            get(|| async { StatusCode::UNAUTHORIZED }),
+        ),
+        (
+            "/unsloth/gemma-3-4b-it-GGUF/raw/main/README.md",
+            get(|| async {
+                "---\nlicense: gemma\n---\n<div><p><strong>Gemma 3 4B IT</strong> is a lightweight open model.</p></div>\n\n[![badge](https://example.com/b.svg)](https://example.com)\n\nSupports [128K context](https://example.com) and [Gemma Terms][terms].\n\n[terms]: https://example.com/terms\n"
+            }),
+        ),
+    ])
     .await;
 
     let cache_dir = tempfile::tempdir().unwrap();
-    let store = WeightStore::new(cache_dir.path().to_path_buf(), vec![]).with_endpoint(Some(mock_hf));
+    let store = test_store(cache_dir.path(), vec![], mock_hf);
     let detail = store
         .list_hub_variants(
             &[
@@ -972,8 +775,14 @@ async fn list_hub_variants_merges_multiple_uploaders_and_fetches_cleaned_model_c
     assert_eq!(card.parameters.as_deref(), Some("3.9B"));
     assert_eq!(card.context_length, Some(131_072));
     assert_eq!(card.license.as_deref(), Some("gemma"));
-    assert!(card.summary.contains("Gemma 3 4B IT is a lightweight open model."));
-    assert!(card.summary.contains("Supports 128K context and Gemma Terms."));
+    assert!(
+        card.summary
+            .contains("Gemma 3 4B IT is a lightweight open model.")
+    );
+    assert!(
+        card.summary
+            .contains("Supports 128K context and Gemma Terms.")
+    );
     assert!(!card.summary.contains("[terms]"));
     assert!(!card.summary.contains("<div>"));
     assert!(!card.summary.contains("license: gemma"));

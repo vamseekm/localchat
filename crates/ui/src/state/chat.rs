@@ -1,5 +1,6 @@
 use protocol::{
-    Conversation, EngineStatus, WeightHealthResponse, Role, SendConversationMessageRequest, StreamEvent,
+    Conversation, EngineStatus, Role, SendConversationMessageRequest, StreamEvent,
+    WeightHealthResponse,
 };
 
 /// One chat turn displayed in the active conversation thread.
@@ -16,10 +17,19 @@ pub struct DisplayMessage {
 pub enum ConnectionState {
     Checking,
     NoWeights,
-    Loading { weights_name: String },
-    Ready { weights_name: String },
-    LoadFailed { weights_name: String, reason: String },
-    Offline { reason: String },
+    Loading {
+        weights_name: String,
+    },
+    Ready {
+        weights_name: String,
+    },
+    LoadFailed {
+        weights_name: String,
+        reason: String,
+    },
+    Offline {
+        reason: String,
+    },
 }
 
 /// Target-independent state for the active chat thread, streaming flag, and weights readiness.
@@ -47,34 +57,24 @@ impl ChatState {
     /// Updates [`ChatState::connection`] from a `GET /api/weights/status` result using the typed
     /// [`EngineStatus`] variant, keeping load failures distinct from an offline backend.
     pub fn apply_weights_status(&mut self, status: Result<WeightHealthResponse, String>) {
-        match status {
+        self.connection = match status {
             Ok(resp) => match resp.status {
-                EngineStatus::Ready => {
-                    self.connection = ConnectionState::Ready {
-                        weights_name: resp.weights_name,
-                    };
-                }
-                EngineStatus::Loading => {
-                    self.connection = ConnectionState::Loading {
-                        weights_name: resp.weights_name,
-                    };
-                }
-                EngineStatus::Unloaded => {
-                    self.connection = ConnectionState::NoWeights;
-                }
-                EngineStatus::Failed => {
-                    self.connection = ConnectionState::LoadFailed {
-                        weights_name: resp.weights_name,
-                        reason: resp
-                            .error
-                            .unwrap_or_else(|| "Weights failed to load".to_string()),
-                    };
-                }
+                EngineStatus::Ready => ConnectionState::Ready {
+                    weights_name: resp.weights_name,
+                },
+                EngineStatus::Loading => ConnectionState::Loading {
+                    weights_name: resp.weights_name,
+                },
+                EngineStatus::Unloaded => ConnectionState::NoWeights,
+                EngineStatus::Failed => ConnectionState::LoadFailed {
+                    weights_name: resp.weights_name,
+                    reason: resp
+                        .error
+                        .unwrap_or_else(|| "Weights failed to load".to_string()),
+                },
             },
-            Err(reason) => {
-                self.connection = ConnectionState::Offline { reason };
-            }
-        }
+            Err(reason) => ConnectionState::Offline { reason },
+        };
     }
 
     /// Hydrates the active thread messages from a backend [`Conversation`], stopping any prior
@@ -170,13 +170,7 @@ impl ChatState {
             StreamEvent::Error(err) => {
                 // Stop streaming and drop any empty assistant placeholder so errors show cleanly.
                 self.streaming = false;
-                if self
-                    .messages
-                    .last()
-                    .is_some_and(|msg| msg.role == Role::Assistant && msg.content.is_empty())
-                {
-                    self.messages.pop();
-                }
+                self.drop_empty_assistant_tail();
                 self.error = Some(err);
             }
         }
@@ -185,6 +179,11 @@ impl ChatState {
     /// Marks any active response stream as stopped while keeping already-received text visible.
     pub fn stop_streaming(&mut self) {
         self.streaming = false;
+        self.drop_empty_assistant_tail();
+    }
+
+    /// Removes a trailing empty assistant placeholder message when a stream aborts before tokens.
+    fn drop_empty_assistant_tail(&mut self) {
         if self
             .messages
             .last()

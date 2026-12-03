@@ -1,5 +1,7 @@
 //! Prompt formatting and Qwen-style thinking control for `llama.cpp` GGUF inference.
 
+use std::fmt::Write as _;
+
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use protocol::{ChatMessage, ParsedMessage, Role, THINK_CLOSE_TAG, THINK_OPEN_TAG};
 
@@ -55,17 +57,12 @@ pub(crate) fn format_prompt(
 
     // Append Qwen-style thinking prefix/skip block because llama.cpp's heuristic ChatML formatter
     // does not evaluate Jinja `enable_thinking` branches.
-    let mut thinking_prefilled = false;
+    let thinking_prefilled = supports_thinking && enable_thinking;
     if supports_thinking {
         if enable_thinking {
-            prompt.push_str(THINK_OPEN_TAG);
-            prompt.push('\n');
-            thinking_prefilled = true;
+            let _ = writeln!(prompt, "{THINK_OPEN_TAG}");
         } else {
-            prompt.push_str(THINK_OPEN_TAG);
-            prompt.push_str("\n\n");
-            prompt.push_str(THINK_CLOSE_TAG);
-            prompt.push_str("\n\n");
+            let _ = write!(prompt, "{THINK_OPEN_TAG}\n\n{THINK_CLOSE_TAG}\n\n");
         }
     }
 
@@ -104,16 +101,15 @@ fn template_supports_thinking(template: &str) -> bool {
 fn format_chatml_fallback(messages: &[ChatMessage], system_prompt: Option<&str>) -> String {
     let mut out = String::new();
     if let Some(system) = system_prompt {
-        out.push_str("<|im_start|>system\n");
-        out.push_str(system);
-        out.push_str("<|im_end|>\n");
+        let _ = write!(out, "<|im_start|>system\n{system}<|im_end|>\n");
     }
     for msg in messages {
-        out.push_str("<|im_start|>");
-        out.push_str(msg.role.as_str());
-        out.push('\n');
-        out.push_str(&msg.content);
-        out.push_str("<|im_end|>\n");
+        let _ = write!(
+            out,
+            "<|im_start|>{}\n{}<|im_end|>\n",
+            msg.role.as_str(),
+            msg.content
+        );
     }
     out.push_str("<|im_start|>assistant\n");
     out

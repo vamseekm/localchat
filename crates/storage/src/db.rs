@@ -37,6 +37,14 @@ pub(crate) fn now_millis() -> i64 {
     }
 }
 
+/// Trims an optional string and converts empty or whitespace-only strings into `None`.
+pub(crate) fn normalize_optional_text(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
 /// Opens SQLite off the async executor thread, configures pragmas, runs embedded Diesel
 /// migrations, wraps the connection in [`SyncConnectionWrapper`], and seeds default settings.
 ///
@@ -45,27 +53,25 @@ pub(crate) fn now_millis() -> i64 {
 /// or seeding the default settings row fails.
 pub(crate) async fn open_and_initialize(db_url: String) -> Result<AsyncSqliteConn, StorageError> {
     // Open SQLite, configure WAL/FK pragmas, and apply compiled-in migrations off the async worker.
-    let sync_conn = tokio::task::spawn_blocking(move || -> Result<SqliteConnection, StorageError> {
-        let mut conn = SqliteConnection::establish(&db_url)
-            .map_err(|err| StorageError::Internal(format!("failed to open database: {err}")))?;
+    let sync_conn =
+        tokio::task::spawn_blocking(move || -> Result<SqliteConnection, StorageError> {
+            let mut conn = SqliteConnection::establish(&db_url)
+                .map_err(StorageError::db_err("failed to open database"))?;
 
-        conn.batch_execute(
-            "PRAGMA journal_mode = WAL;
+            conn.batch_execute(
+                "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(|err| {
-            StorageError::Internal(format!("failed to configure sqlite pragmas: {err}"))
-        })?;
+            )
+            .map_err(StorageError::db_err("failed to configure sqlite pragmas"))?;
 
-        conn.run_pending_migrations(MIGRATIONS).map_err(|err| {
-            StorageError::Internal(format!("failed to run database migrations: {err}"))
-        })?;
+            conn.run_pending_migrations(MIGRATIONS)
+                .map_err(StorageError::db_err("failed to run database migrations"))?;
 
-        Ok(conn)
-    })
-    .await
-    .map_err(|err| StorageError::Internal(format!("database bootstrap task failed: {err}")))??;
+            Ok(conn)
+        })
+        .await
+        .map_err(StorageError::db_err("database bootstrap task failed"))??;
 
     // Wrap the migrated connection for diesel-async queries and seed the singleton settings row.
     let mut conn = SyncConnectionWrapper::new(sync_conn);
@@ -85,7 +91,7 @@ pub(crate) async fn open_and_initialize(db_url: String) -> Result<AsyncSqliteCon
         .on_conflict_do_nothing()
         .execute(&mut conn)
         .await
-        .map_err(|err| StorageError::Internal(format!("failed to seed default settings: {err}")))?;
+        .map_err(StorageError::db_err("failed to seed default settings"))?;
 
     Ok(conn)
 }

@@ -6,10 +6,7 @@ use std::task::{Context, Poll};
 
 use axum::{
     extract::{Path as AxumPath, State},
-    response::{
-        IntoResponse, Response,
-        sse::{Event, KeepAlive, Sse},
-    },
+    response::{Response, sse::Event},
 };
 use futures::Stream;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -17,13 +14,14 @@ use protocol::{ChatMessage, Role, SendConversationMessageRequest, StoredMessage,
 use storage::{Storage, StorageError};
 
 use crate::{
-    http_error::map_storage_error,
-    sse::{single_error_sse, to_axum_event},
+    http_error::ApiError,
+    sse::{single_error_sse, sse_response, to_axum_event},
     state::AppState,
     validated_json::ValidatedJson,
 };
 
-type SaveFuture = Pin<Box<dyn Future<Output = Result<StoredMessage, StorageError>> + Send + 'static>>;
+type SaveFuture =
+    Pin<Box<dyn Future<Output = Result<StoredMessage, StorageError>> + Send + 'static>>;
 
 /// Handles `POST /api/conversations/{id}/messages`, persisting the user prompt, loading the saved
 /// history and generation settings, and streaming assistant [`StreamEvent`] SSE frames while
@@ -37,16 +35,13 @@ pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
     ValidatedJson(req): ValidatedJson<SendConversationMessageRequest>,
-) -> Response {
+) -> Result<Response, ApiError> {
     // Load current settings so sampling defaults and active weight ID stay consistent for this turn.
-    let settings = match state.storage.get_settings().await {
-        Ok(settings) => settings,
-        Err(err) => return map_storage_error(err),
-    };
+    let settings = state.storage.get_settings().await?;
 
     // Save the user message before inference starts so the prompt is preserved even if generation
     // fails or no weights are loaded.
-    if let Err(err) = state
+    state
         .storage
         .append_message(
             &id,
@@ -55,16 +50,10 @@ pub(crate) async fn handle(
             None,
             settings.active_weight_id.as_deref(),
         )
-        .await
-    {
-        return map_storage_error(err);
-    }
+        .await?;
 
     // Reload the full saved conversation as the single source of truth for weights context.
-    let conversation = match state.storage.get_conversation(&id).await {
-        Ok(conv) => conv,
-        Err(err) => return map_storage_error(err),
-    };
+    let conversation = state.storage.get_conversation(&id).await?;
     let messages: Vec<ChatMessage> = conversation
         .messages
         .into_iter()
@@ -78,22 +67,21 @@ pub(crate) async fn handle(
     let weights_name = state
         .active_weights_name()
         .unwrap_or_else(|| state.engine.status().weights_name);
-    match state.engine.stream_chat(messages, settings.generation_params()) {
-        Ok(rx) => {
-            let stream = PersistingStream {
-                rx,
-                storage: Arc::clone(&state.storage),
-                conversation_id: id,
-                weights_name,
-                weight_id: settings.active_weight_id,
-                persist: PersistState::Buffering(String::new()),
-            };
-            Sse::new(stream)
-                .keep_alive(KeepAlive::default())
-                .into_response()
-        }
-        Err(message) => single_error_sse(message).into_response(),
-    }
+    let response = match state
+        .engine
+        .stream_chat(messages, settings.generation_params())
+    {
+        Ok(rx) => sse_response(PersistingStream {
+            rx,
+            storage: Arc::clone(&state.storage),
+            conversation_id: id,
+            weights_name,
+            weight_id: settings.active_weight_id,
+            persist: PersistState::Buffering(String::new()),
+        }),
+        Err(message) => single_error_sse(message),
+    };
+    Ok(response)
 }
 
 /// Discriminated persistence lifecycle for [`PersistingStream`] ensuring at-most-once writes.
@@ -147,7 +135,10 @@ impl PersistingStream {
 
     /// Polls an active [`PersistState::Flushing`] write, transitioning to [`PersistState::Done`]
     /// and emitting any buffered terminal event once the SQLite write finishes.
-    fn poll_flushing(&mut self, cx: &mut Context<'_>) -> Option<Poll<Option<Result<Event, Infallible>>>> {
+    fn poll_flushing(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Option<Poll<Option<Result<Event, Infallible>>>> {
         let PersistState::Flushing { save, .. } = &mut self.persist else {
             return None;
         };
@@ -161,6 +152,20 @@ impl PersistingStream {
         };
         let item = pending_event.map(|event| Ok(to_axum_event(&event)));
         Some(Poll::Ready(item))
+    }
+    /// Starts persisting any buffered assistant text and polls the save once, or emits
+    /// `pending_event` immediately when nothing needs persistence.
+    fn flush_or_emit(
+        &mut self,
+        cx: &mut Context<'_>,
+        pending_event: Option<StreamEvent>,
+    ) -> Poll<Option<Result<Event, Infallible>>> {
+        if self.begin_persist(pending_event.clone())
+            && let Some(poll) = self.poll_flushing(cx)
+        {
+            return poll;
+        }
+        Poll::Ready(pending_event.map(|event| Ok(to_axum_event(&event))))
     }
 }
 
@@ -178,31 +183,14 @@ impl Stream for PersistingStream {
         }
 
         match Pin::new(&mut this.rx).poll_next(cx) {
-            Poll::Ready(Some(event)) => match &event {
-                StreamEvent::Token(chunk) => {
-                    if let PersistState::Buffering(acc) = &mut this.persist {
-                        acc.push_str(chunk);
-                    }
-                    Poll::Ready(Some(Ok(to_axum_event(&event))))
+            Poll::Ready(Some(StreamEvent::Token(chunk))) => {
+                if let PersistState::Buffering(acc) = &mut this.persist {
+                    acc.push_str(&chunk);
                 }
-                StreamEvent::Done | StreamEvent::Error(_) => {
-                    if this.begin_persist(Some(event.clone()))
-                        && let Some(poll) = this.poll_flushing(cx)
-                    {
-                        return poll;
-                    }
-                    Poll::Ready(Some(Ok(to_axum_event(&event))))
-                }
-            },
-            Poll::Ready(None) => {
-                // Flush any remaining accumulated text if the engine closes without a Done event.
-                if this.begin_persist(None)
-                    && let Some(poll) = this.poll_flushing(cx)
-                {
-                    return poll;
-                }
-                Poll::Ready(None)
+                Poll::Ready(Some(Ok(to_axum_event(&StreamEvent::Token(chunk)))))
             }
+            Poll::Ready(Some(terminal)) => this.flush_or_emit(cx, Some(terminal)),
+            Poll::Ready(None) => this.flush_or_emit(cx, None),
             Poll::Pending => Poll::Pending,
         }
     }

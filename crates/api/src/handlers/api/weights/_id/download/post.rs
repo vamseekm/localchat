@@ -3,10 +3,10 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Path as AxumPath, State},
-    response::{IntoResponse, Response},
 };
+use protocol::WeightsResponse;
 
-use crate::{http_error::map_weight_error, state::AppState};
+use crate::{http_error::ApiError, state::AppState};
 
 /// Handles `POST /api/weights/{id}/download`, delegating download startup to
 /// [`weights::WeightStore`] and returning the updated weights list.
@@ -17,9 +17,7 @@ use crate::{http_error::map_weight_error, state::AppState};
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Err(err) = state.weights.start_download(&id) {
-        return map_weight_error(err);
-    }
-    Json(state.weights_snapshot()).into_response()
+) -> Result<Json<WeightsResponse>, ApiError> {
+    state.weights.start_download(&id)?;
+    Ok(Json(state.weights_snapshot()))
 }

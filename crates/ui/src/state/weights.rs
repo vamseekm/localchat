@@ -185,18 +185,18 @@ pub fn format_context_length(tokens: u64) -> String {
 /// Returns the primary Hugging Face repository (`owner/name`) to display for a grouped search
 /// result, preferring the canonical `base_repo` and falling back to the top-downloaded GGUF repo.
 pub fn primary_group_repo(group: &HubWeightGroup) -> Option<&str> {
-    group
+    let base = group
         .base_repo
         .as_deref()
         .map(str::trim)
-        .filter(|repo| !repo.is_empty())
-        .or_else(|| {
-            group
-                .sources
-                .first()
-                .map(|source| source.repo.trim())
-                .filter(|repo| !repo.is_empty())
-        })
+        .filter(|r| !r.is_empty());
+    base.or_else(|| {
+        group
+            .sources
+            .first()
+            .map(|s| s.repo.trim())
+            .filter(|r| !r.is_empty())
+    })
 }
 
 /// Formats unique GGUF publisher names for `group` in download order, showing up to `max_visible`
@@ -281,8 +281,7 @@ impl WeightsSearchState {
     pub fn begin_search(&mut self, query: String) {
         self.query = query;
         self.status = HubSearchStatus::Searching;
-        self.selected_group_id = None;
-        self.card_expanded = false;
+        self.clear_selection();
     }
 
     /// Applies a `GET /api/weights/search` response, automatically selecting the top model and
@@ -291,20 +290,17 @@ impl WeightsSearchState {
         &mut self,
         result: Result<HubWeightSearchResponse, String>,
     ) -> Option<HubWeightGroup> {
+        self.clear_selection();
         match result {
             Ok(resp) => {
                 self.query = resp.query;
                 self.results = resp.results;
                 self.status = HubSearchStatus::Loaded;
-                self.selected_group_id = None;
-                self.card_expanded = false;
                 let first_id = self.results.first().map(|group| group.id.clone())?;
                 self.select_group(&first_id)
             }
             Err(err) => {
                 self.results.clear();
-                self.selected_group_id = None;
-                self.card_expanded = false;
                 self.status = HubSearchStatus::Failed(err);
                 None
             }
@@ -314,21 +310,14 @@ impl WeightsSearchState {
     /// Selects a model group in Split View, returning `Some(group)` when its merged precision list
     /// and model card still need to be fetched.
     pub fn select_group(&mut self, group_id: &str) -> Option<HubWeightGroup> {
-        let group = self
-            .results
-            .iter()
-            .find(|group| group.id == group_id)
-            .cloned()?;
+        let group = self.results.iter().find(|g| g.id == group_id)?.clone();
         self.selected_group_id = Some(group.id.clone());
         self.card_expanded = false;
-        if matches!(
+        let loaded = matches!(
             self.details_by_group.get(&group.id),
             Some(GroupDetailState::Loaded { .. })
-        ) {
-            None
-        } else {
-            Some(group)
-        }
+        );
+        (!loaded).then_some(group)
     }
 
     /// Clears the active Split View detail selection (used by the narrow-screen Back button).
@@ -354,21 +343,14 @@ impl WeightsSearchState {
         group_id: &str,
         result: Result<HubWeightFilesResponse, String>,
     ) {
-        match result {
-            Ok(resp) => {
-                self.details_by_group.insert(
-                    group_id.to_string(),
-                    GroupDetailState::Loaded {
-                        variants: resp.variants,
-                        card: resp.card,
-                    },
-                );
-            }
-            Err(err) => {
-                self.details_by_group
-                    .insert(group_id.to_string(), GroupDetailState::Failed(err));
-            }
-        }
+        let state = match result {
+            Ok(resp) => GroupDetailState::Loaded {
+                variants: resp.variants,
+                card: resp.card,
+            },
+            Err(err) => GroupDetailState::Failed(err),
+        };
+        self.details_by_group.insert(group_id.to_string(), state);
     }
 
     /// Returns the cached loading/loaded/failed merged detail state for `group_id`, if any.
@@ -408,7 +390,6 @@ impl WeightsSearchState {
         self.query.clear();
         self.status = HubSearchStatus::Idle;
         self.results.clear();
-        self.selected_group_id = None;
-        self.card_expanded = false;
+        self.clear_selection();
     }
 }

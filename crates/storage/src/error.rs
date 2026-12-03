@@ -10,13 +10,24 @@ pub enum StorageError {
     Internal(String),
 }
 
+impl StorageError {
+    /// Returns a mapper that wraps any displayable error into [`StorageError::Internal`] with
+    /// `context`.
+    pub(crate) fn db_err<E: fmt::Display>(context: &'static str) -> impl FnOnce(E) -> Self {
+        move |err| Self::Internal(format!("{context}: {err}"))
+    }
+
+    /// Builds the canonical [`StorageError::NotFound`] message for a missing conversation `id`.
+    pub(crate) fn conv_not_found(id: &str) -> Self {
+        Self::NotFound(format!("conversation `{id}` was not found"))
+    }
+}
+
 impl fmt::Display for StorageError {
     /// Formats the human-readable storage error message.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound(msg) | Self::InvalidInput(msg) | Self::Internal(msg) => {
-                f.write_str(msg)
-            }
+            Self::NotFound(msg) | Self::InvalidInput(msg) | Self::Internal(msg) => f.write_str(msg),
         }
     }
 }

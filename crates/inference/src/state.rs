@@ -1,24 +1,11 @@
 //! Shared weights lifecycle state and GGUF target path validation for embedded inference.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
 use protocol::{EngineStatus, WeightHealthResponse, WeightsFormat};
 
 use crate::interface::WeightsTarget;
-
-/// Default error message returned when chat is requested before any weights are loaded.
-const UNLOADED_STREAM_ERROR: &str =
-    "No weights loaded. Download weights on the Weights page.";
-
-/// Builds the canonical unloaded [`WeightHealthResponse`] reported before any weights are loaded.
-fn unloaded_health() -> WeightHealthResponse {
-    WeightHealthResponse {
-        status: EngineStatus::Unloaded,
-        weights_name: "No weights loaded".to_string(),
-        error: Some("Download weights on the Weights page to run locally.".to_string()),
-    }
-}
 
 /// Validates that `target.path` points to an existing GGUF file on disk.
 ///
@@ -55,13 +42,17 @@ impl<T> WeightsLifecycle<T> {
         }
     }
 
+    /// Locks the internal lifecycle mutex, panicking if a prior holder poisoned it.
+    fn lock(&self) -> MutexGuard<'_, LifecycleState<T>> {
+        self.state.lock().expect("inference state lock poisoned")
+    }
+
     /// Transitions the lifecycle to [`LifecycleState::Loading`], dropping any previously loaded weights.
     ///
     /// # Panics
     /// Panics if the internal state mutex is poisoned.
     pub(crate) fn begin_loading(&self, weights_name: String) {
-        let mut state = self.state.lock().expect("inference state lock poisoned");
-        *state = LifecycleState::Loading { weights_name };
+        *self.lock() = LifecycleState::Loading { weights_name };
     }
 
     /// Commits a blocking load outcome to [`LifecycleState::Ready`] or [`LifecycleState::Failed`].
@@ -72,7 +63,7 @@ impl<T> WeightsLifecycle<T> {
     /// # Panics
     /// Panics if the internal state mutex is poisoned.
     pub(crate) fn finish_loading(&self, weights_name: String, loaded: Result<T>) -> Result<String> {
-        let mut state = self.state.lock().expect("inference state lock poisoned");
+        let mut state = self.lock();
         match loaded {
             Ok(weights) => {
                 *state = LifecycleState::Ready(Arc::new(weights));
@@ -93,9 +84,12 @@ impl<T> WeightsLifecycle<T> {
     /// # Panics
     /// Panics if the internal state mutex is poisoned.
     pub(crate) fn status(&self, name_of: impl FnOnce(&T) -> &str) -> WeightHealthResponse {
-        let state = self.state.lock().expect("inference state lock poisoned");
-        match &*state {
-            LifecycleState::Unloaded => unloaded_health(),
+        match &*self.lock() {
+            LifecycleState::Unloaded => WeightHealthResponse {
+                status: EngineStatus::Unloaded,
+                weights_name: "No weights loaded".to_string(),
+                error: Some("Download weights on the Weights page to run locally.".to_string()),
+            },
             LifecycleState::Loading { weights_name } => WeightHealthResponse {
                 status: EngineStatus::Loading,
                 weights_name: weights_name.clone(),
@@ -125,14 +119,15 @@ impl<T> WeightsLifecycle<T> {
     /// # Panics
     /// Panics if the internal state mutex is poisoned.
     pub(crate) fn ready_handle(&self) -> Result<Arc<T>, String> {
-        let state = self.state.lock().expect("inference state lock poisoned");
-        match &*state {
+        match &*self.lock() {
             LifecycleState::Ready(loaded) => Ok(Arc::clone(loaded)),
             LifecycleState::Loading { .. } => {
                 Err("Weights are still loading. Try again in a moment.".to_string())
             }
             LifecycleState::Failed { error, .. } => Err(error.clone()),
-            LifecycleState::Unloaded => Err(UNLOADED_STREAM_ERROR.to_string()),
+            LifecycleState::Unloaded => {
+                Err("No weights loaded. Download weights on the Weights page.".to_string())
+            }
         }
     }
 }

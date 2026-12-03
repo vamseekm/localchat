@@ -30,6 +30,14 @@ pub fn thinking_tail_preview(
 
     // Wrap each explicit line into named WrappedLine segments using Unicode char counts.
     let mut wrapped: Vec<WrappedLine> = Vec::new();
+    let push_line = |wrapped: &mut Vec<WrappedLine>, paragraph: usize, buf: &mut String| {
+        if !buf.is_empty() {
+            wrapped.push(WrappedLine {
+                paragraph,
+                text: std::mem::take(buf),
+            });
+        }
+    };
     for (paragraph, raw_line) in trimmed.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -41,29 +49,15 @@ pub fn thinking_tail_preview(
         for word in line.split_whitespace() {
             let word_len = word.chars().count();
             if word_len > max_chars_per_line {
-                if !current.is_empty() {
-                    wrapped.push(WrappedLine {
-                        paragraph,
-                        text: std::mem::take(&mut current),
-                    });
-                    current_len = 0;
-                }
-                let mut chunk = String::new();
-                let mut chunk_len = 0usize;
+                push_line(&mut wrapped, paragraph, &mut current);
+                current_len = 0;
                 for ch in word.chars() {
-                    if chunk_len == max_chars_per_line {
-                        wrapped.push(WrappedLine {
-                            paragraph,
-                            text: std::mem::take(&mut chunk),
-                        });
-                        chunk_len = 0;
+                    if current_len == max_chars_per_line {
+                        push_line(&mut wrapped, paragraph, &mut current);
+                        current_len = 0;
                     }
-                    chunk.push(ch);
-                    chunk_len += 1;
-                }
-                if !chunk.is_empty() {
-                    current = chunk;
-                    current_len = chunk_len;
+                    current.push(ch);
+                    current_len += 1;
                 }
                 continue;
             }
@@ -76,20 +70,12 @@ pub fn thinking_tail_preview(
                 current.push_str(word);
                 current_len += 1 + word_len;
             } else {
-                wrapped.push(WrappedLine {
-                    paragraph,
-                    text: std::mem::take(&mut current),
-                });
+                push_line(&mut wrapped, paragraph, &mut current);
                 current.push_str(word);
                 current_len = word_len;
             }
         }
-        if !current.is_empty() {
-            wrapped.push(WrappedLine {
-                paragraph,
-                text: current,
-            });
-        }
+        push_line(&mut wrapped, paragraph, &mut current);
     }
 
     if wrapped.len() <= max_lines {

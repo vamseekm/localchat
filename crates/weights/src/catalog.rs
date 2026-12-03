@@ -1,5 +1,7 @@
 use protocol::WeightsFormat;
 
+use crate::hub::{custom_entry_display_name, deterministic_weight_id};
+
 /// Static metadata describing a downloadable GGUF weights entry in the Hugging Face catalog.
 #[derive(Debug, Clone)]
 pub struct CatalogWeight {
@@ -76,5 +78,30 @@ impl CatalogWeight {
                 size_bytes: 22_867_452_896,
             },
         ]
+    }
+
+    /// Constructs a dynamically registered or cache-discovered custom Hugging Face GGUF entry
+    /// with a deterministic ID and collision-free display name.
+    pub(crate) fn custom_gguf(
+        repo: String,
+        display_name: Option<&str>,
+        quantization: String,
+        license: String,
+        files: Vec<String>,
+        size_bytes: u64,
+    ) -> Self {
+        let id = deterministic_weight_id(&repo, &files, &quantization);
+        let name = custom_entry_display_name(&repo, display_name, &quantization);
+        Self {
+            id,
+            name,
+            format: WeightsFormat::Gguf,
+            parameters: String::new(),
+            quantization,
+            license,
+            repo,
+            files,
+            size_bytes,
+        }
     }
 }

@@ -1,8 +1,10 @@
-use gpui::{Context, Div, FontWeight, MouseButton, Stateful, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, px, rgb};
 use protocol::ConversationSummary;
 
 use crate::{
-    components::error_banner,
+    components::{
+        ClickExt, DivExt, bold_label, compact_button, error_banner, hstack, muted_label, vstack,
+    },
     state::{LoadStatus, current_unix_ms},
     theme,
 };
@@ -15,99 +17,53 @@ impl AppShell {
     /// delete controls, and local database count footer.
     pub(super) fn render_sidebar(&self, drawer_mode: bool, cx: &mut Context<Self>) -> Div {
         // Top action button to create and switch to a fresh conversation.
-        let new_chat_btn = div()
-            .id("new-chat-btn")
-            .h(px(34.0))
+        let new_chat_btn = compact_button("new-chat-btn", "+ New chat", 34.0, 0.0, 8.0, 13.0)
             .w_full()
-            .rounded(px(8.0))
-            .bg(rgb(theme::BG_ELEVATED))
-            .border_1()
-            .border_color(rgb(theme::BORDER_STRONG))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .text_size(px(13.0))
+            .box_style(theme::BG_ELEVATED, theme::BORDER_STRONG, 8.0)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(theme::TEXT_PRIMARY))
-            .cursor_pointer()
             .hover(|style| style.bg(rgb(theme::BG_STOP)))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.start_new_conversation(window, cx)),
-            )
-            .child("+ New chat");
+            .on_press_win(cx, |this, window, cx| {
+                this.start_new_conversation(window, cx)
+            });
 
-        let mut list_col = div().flex().flex_col().gap(px(14.0)).w_full();
-
+        let mut list_col = vstack(14.0).w_full();
         if let Some(error) = &self.conversations.error {
             list_col = list_col.child(error_banner(error.clone()));
         }
 
         // Render explicit loading, failed-initial-load, empty, or grouped conversation lists.
         let groups = self.conversations.grouped_items(current_unix_ms());
-        match self.conversations.load_status {
-            LoadStatus::Loading => {
-                list_col = list_col.child(
-                    div()
+        let empty_message = match self.conversations.load_status {
+            LoadStatus::Loading => Some("Loading chats..."),
+            LoadStatus::Failed => Some("Unable to load saved chats."),
+            LoadStatus::Loaded if groups.is_empty() => Some("No saved chats yet."),
+            LoadStatus::Loaded => None,
+        };
+        if let Some(msg) = empty_message {
+            list_col = list_col.child(muted_label(12.5, msg).px(px(8.0)).py(px(6.0)));
+        } else {
+            let mut row_idx = 0usize;
+            for group in groups {
+                let mut group_el = vstack(2.0).w_full().child(
+                    bold_label(11.0, theme::TEXT_MUTED, group.label)
                         .px(px(8.0))
-                        .py(px(6.0))
-                        .text_size(px(12.5))
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("Loading chats..."),
+                        .pb(px(4.0)),
                 );
-            }
-            LoadStatus::Failed => {
-                list_col = list_col.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .text_size(px(12.5))
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("Unable to load saved chats."),
-                );
-            }
-            LoadStatus::Loaded if groups.is_empty() => {
-                list_col = list_col.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .text_size(px(12.5))
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child("No saved chats yet."),
-                );
-            }
-            LoadStatus::Loaded => {
-                let mut row_idx = 0usize;
-                for group in groups {
-                    let mut group_el = div().flex().flex_col().gap(px(2.0)).w_full().child(
-                        div()
-                            .px(px(8.0))
-                            .pb(px(4.0))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(group.label),
-                    );
-
-                    for item in group.items {
-                        let idx = row_idx;
-                        row_idx += 1;
-                        let is_active =
-                            self.conversations.active_id.as_deref() == Some(item.id.as_str());
-                        let is_renaming =
-                            self.conversations.renaming_id.as_deref() == Some(item.id.as_str());
-
-                        if is_renaming {
-                            group_el = group_el.child(self.render_rename_row(idx, cx));
-                        } else {
-                            group_el = group_el
-                                .child(self.render_conversation_row(idx, item, is_active, cx));
-                        }
-                    }
-                    list_col = list_col.child(group_el);
+                for item in group.items {
+                    let idx = row_idx;
+                    row_idx += 1;
+                    let is_active =
+                        self.conversations.active_id.as_deref() == Some(item.id.as_str());
+                    let is_renaming =
+                        self.conversations.renaming_id.as_deref() == Some(item.id.as_str());
+                    group_el = if is_renaming {
+                        group_el.child(self.render_rename_row(idx, cx))
+                    } else {
+                        group_el.child(self.render_conversation_row(idx, item, is_active, cx))
+                    };
                 }
+                list_col = list_col.child(group_el);
             }
         }
 
@@ -127,22 +83,19 @@ impl AppShell {
             format!("{count} saved chats")
         };
 
-        let footer = div()
+        let footer = hstack(0.0)
             .w_full()
             .border_t_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
             .pt(px(10.0))
             .px(px(4.0))
-            .flex()
-            .flex_row()
-            .items_center()
             .justify_between()
             .text_size(px(11.5))
             .text_color(rgb(theme::TEXT_MUTED))
             .child(count_label)
             .child("Local DB");
 
-        div()
+        vstack(14.0)
             .w(if drawer_mode { px(268.0) } else { px(248.0) })
             .h_full()
             .flex_shrink_0()
@@ -154,9 +107,6 @@ impl AppShell {
                 theme::BORDER_SUBTLE
             }))
             .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
             .min_h_0()
             .child(new_chat_btn)
             .child(scroll)
@@ -165,74 +115,32 @@ impl AppShell {
 
     /// Renders the inline conversation title editor with `Cancel` and `Save` actions.
     fn render_rename_row(&self, idx: usize, cx: &mut Context<Self>) -> Div {
-        div()
+        let cancel_btn =
+            compact_button(("conv-rename-cancel", idx), "Cancel", 24.0, 8.0, 5.0, 11.5)
+                .border_rgb(theme::BORDER_SUBTLE)
+                .text_color(rgb(theme::TEXT_MUTED))
+                .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
+                .on_press_win(cx, |this, window, cx| this.cancel_rename(window, cx));
+        let save_btn = compact_button(("conv-rename-save", idx), "Save", 24.0, 9.0, 5.0, 11.5)
+            .bg(rgb(theme::PRIMARY_BUTTON_BG))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::PRIMARY_BUTTON_TEXT))
+            .hover(|s| s.bg(rgb(theme::TEXT_SECONDARY)))
+            .on_press_win(cx, |this, window, cx| this.commit_rename(window, cx));
+
+        vstack(6.0)
             .w_full()
             .p(px(6.0))
-            .rounded(px(8.0))
-            .bg(rgb(theme::BG_ELEVATED))
-            .border_1()
-            .border_color(rgb(theme::BORDER_STRONG))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
+            .box_style(theme::BG_ELEVATED, theme::BORDER_STRONG, 8.0)
             .child(
                 div()
                     .w_full()
-                    .bg(rgb(theme::BG_CANVAS))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .rounded(px(6.0))
                     .px(px(6.0))
                     .py(px(2.0))
+                    .box_style(theme::BG_CANVAS, theme::BORDER_STRONG, 6.0)
                     .child(self.rename_input.clone()),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id(("conv-rename-cancel", idx))
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_SUBTLE))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(theme::TEXT_PRIMARY)))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| this.cancel_rename(window, cx)),
-                            )
-                            .child("Cancel"),
-                    )
-                    .child(
-                        div()
-                            .id(("conv-rename-save", idx))
-                            .h(px(24.0))
-                            .px(px(9.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(theme::PRIMARY_BUTTON_BG))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::PRIMARY_BUTTON_TEXT))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::TEXT_SECONDARY)))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| this.commit_rename(window, cx)),
-                            )
-                            .child("Save"),
-                    ),
-            )
+            .child(hstack(6.0).justify_end().child(cancel_btn).child(save_btn))
     }
 
     /// Renders one sidebar conversation row with inline `Edit` and `Del` actions when active.
@@ -244,21 +152,13 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id_for_select = item.id.clone();
-        let id_for_rename = item.id.clone();
-        let title_for_rename = item.title.clone();
-        let id_for_delete = item.id.clone();
-
-        let mut row = div()
+        hstack(6.0)
             .id(("conv-row", idx))
             .h(px(34.0))
             .w_full()
             .px(px(10.0))
             .rounded(px(8.0))
-            .flex()
-            .flex_row()
-            .items_center()
             .justify_between()
-            .gap(px(6.0))
             .cursor_pointer()
             .when(is_active, |el| {
                 el.bg(rgb(theme::BG_ELEVATED))
@@ -272,12 +172,9 @@ impl AppShell {
                         .text_color(rgb(theme::TEXT_PRIMARY))
                 })
             })
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.select_conversation(id_for_select.clone(), window, cx)
-                }),
-            )
+            .on_press_win(cx, move |this, window, cx| {
+                this.select_conversation(id_for_select.clone(), window, cx)
+            })
             .child(
                 div()
                     .flex_1()
@@ -286,147 +183,88 @@ impl AppShell {
                     .whitespace_nowrap()
                     .text_size(px(13.0))
                     .child(item.title.clone()),
-            );
-
-        if is_active {
-            row = row.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .id(("conv-rename-btn", idx))
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(theme::BG_STOP))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(rgb(theme::BORDER_STRONG))
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                            })
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.begin_rename(
-                                        id_for_rename.clone(),
-                                        title_for_rename.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child("Edit"),
-                    )
-                    .child(
-                        div()
-                            .id(("conv-delete-btn", idx))
-                            .h(px(22.0))
-                            .px(px(6.0))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(rgb(theme::BG_STOP))
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                            })
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.delete_conversation(id_for_delete.clone(), window, cx);
-                                }),
-                            )
-                            .child("Del"),
-                    ),
-            );
-        }
-
-        row
+            )
+            .when(is_active, |el| {
+                let (id_rename, title_rename, id_del) =
+                    (item.id.clone(), item.title.clone(), item.id.clone());
+                let row_btn = |id: (&'static str, usize),
+                               label: &'static str,
+                               color: u32,
+                               hover_bg: u32| {
+                    compact_button(id, label, 22.0, 6.0, 5.0, 11.0)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(color))
+                        .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme::TEXT_PRIMARY)))
+                };
+                let edit_btn = row_btn(
+                    ("conv-rename-btn", idx),
+                    "Edit",
+                    theme::TEXT_SECONDARY,
+                    theme::BORDER_STRONG,
+                )
+                .bg(rgb(theme::BG_STOP))
+                .on_press_win(cx, move |this, window, cx| {
+                    cx.stop_propagation();
+                    this.begin_rename(id_rename.clone(), title_rename.clone(), window, cx);
+                });
+                let del_btn = row_btn(
+                    ("conv-delete-btn", idx),
+                    "Del",
+                    theme::TEXT_MUTED,
+                    theme::BG_STOP,
+                )
+                .on_press_win(cx, move |this, window, cx| {
+                    cx.stop_propagation();
+                    this.delete_conversation(id_del.clone(), window, cx);
+                });
+                el.child(hstack(4.0).flex_shrink_0().child(edit_btn).child(del_btn))
+            })
     }
 
     /// Renders the compact conversation title strip displayed on narrow viewports (`< 760 px`)
     /// when the sidebar is collapsed.
     pub(super) fn render_narrow_conversation_bar(&self, cx: &mut Context<Self>) -> Div {
         // Show active conversation title (opens drawer on tap) alongside a compact "+ New" action.
-        let title = self.conversations.active_title();
-        div()
+        let title_btn = hstack(0.0)
+            .id("narrow-conv-title")
+            .h(px(30.0))
+            .px(px(10.0))
+            .box_style(theme::BG_SURFACE, theme::BORDER_SUBTLE, 7.0)
+            .min_w_0()
+            .flex_1()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::TEXT_PRIMARY))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
+            .on_press(cx, |this, cx| this.toggle_sidebar(true, cx))
+            .child(self.conversations.active_title());
+
+        let new_btn = compact_button("narrow-new-chat", "+ New", 30.0, 10.0, 7.0, 12.0)
+            .border_rgb(theme::BORDER_SUBTLE)
+            .flex_shrink_0()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::TEXT_SECONDARY))
+            .hover(|s| {
+                s.bg(rgb(theme::BG_ELEVATED))
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+            })
+            .on_press_win(cx, |this, window, cx| {
+                this.start_new_conversation(window, cx)
+            });
+
+        hstack(10.0)
             .w_full()
             .border_b_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
             .bg(rgb(theme::BG_CANVAS))
             .px(px(14.0))
             .py(px(8.0))
-            .flex()
-            .flex_row()
-            .items_center()
             .justify_between()
-            .gap(px(10.0))
             .flex_shrink_0()
-            .child(
-                div()
-                    .id("narrow-conv-title")
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .rounded(px(7.0))
-                    .bg(rgb(theme::BG_SURFACE))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
-                    .flex()
-                    .items_center()
-                    .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::BG_ELEVATED)))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.toggle_sidebar(true, cx)),
-                    )
-                    .child(title),
-            )
-            .child(
-                div()
-                    .id("narrow-new-chat")
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .rounded(px(7.0))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .cursor_pointer()
-                    .hover(|s| {
-                        s.bg(rgb(theme::BG_ELEVATED))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                    })
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.start_new_conversation(window, cx)),
-                    )
-                    .child("+ New"),
-            )
+            .child(title_btn)
+            .child(new_btn)
     }
 }

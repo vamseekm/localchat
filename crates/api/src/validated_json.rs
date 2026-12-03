@@ -11,6 +11,16 @@ use serde::de::DeserializeOwned;
 /// `400 Bad Request` with the validation report before the route handler runs.
 pub(crate) struct ValidatedJson<T>(pub(crate) T);
 
+impl<T: Validate<Context = ()>> ValidatedJson<T> {
+    /// Enforces all declarative `garde` rules on `value` or returns `400 Bad Request`.
+    fn from_value(value: T) -> Result<Self, Response> {
+        value
+            .validate()
+            .map_err(|report| (StatusCode::BAD_REQUEST, report.to_string()).into_response())?;
+        Ok(Self(value))
+    }
+}
+
 impl<S, T> FromRequest<S> for ValidatedJson<T>
 where
     S: Send + Sync,
@@ -24,15 +34,10 @@ where
     /// Returns Axum's JSON rejection response on malformed JSON, or `400 Bad Request` when `garde`
     /// validation fails.
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        // Parse the JSON body first so syntax errors return Axum's JSON rejection.
         let Json(value) = <Json<T> as FromRequest<S>>::from_request(req, state)
             .await
             .map_err(IntoResponse::into_response)?;
-        // Enforce all declarative garde constraints before handing the payload to the route.
-        value
-            .validate()
-            .map_err(|report| (StatusCode::BAD_REQUEST, report.to_string()).into_response())?;
-        Ok(Self(value))
+        Self::from_value(value)
     }
 }
 
@@ -50,17 +55,9 @@ where
     /// Returns Axum's JSON rejection response on malformed JSON, or `400 Bad Request` when `garde`
     /// validation fails.
     async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
-        // Allow absent request bodies to pass through as None.
-        let Some(Json(value)) = <Json<T> as OptionalFromRequest<S>>::from_request(req, state)
+        let maybe = <Json<T> as OptionalFromRequest<S>>::from_request(req, state)
             .await
-            .map_err(IntoResponse::into_response)?
-        else {
-            return Ok(None);
-        };
-        // Validate the payload with garde whenever a body was provided.
-        value
-            .validate()
-            .map_err(|report| (StatusCode::BAD_REQUEST, report.to_string()).into_response())?;
-        Ok(Some(Self(value)))
+            .map_err(IntoResponse::into_response)?;
+        maybe.map(|Json(value)| Self::from_value(value)).transpose()
     }
 }

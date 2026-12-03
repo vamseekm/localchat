@@ -6,13 +6,13 @@ use axum::{
     Router,
     routing::{delete, get, post},
 };
-use inference::{InferenceEngine, LlamaCppEngine, WeightsTarget};
+use inference::{InferenceEngine, LlamaCppEngine};
 use storage::Storage;
 use weights::WeightStore;
 
 use crate::{
     config::{ApiConfig, StorageSource},
-    handlers,
+    handlers::api,
     state::AppState,
 };
 
@@ -60,60 +60,58 @@ impl ApiServer {
 
         // Wire all `/api/*` routes against the shared application state.
         let router = Router::new()
-            .route("/api/health", get(handlers::api::health::get::handle))
-            .route("/api/chat", post(handlers::api::chat::post::handle))
-            .route("/api/weights", get(handlers::api::weights::get::handle))
+            .route("/api/health", get(api::health::get::handle))
+            .route("/api/chat", post(api::chat::post::handle))
+            .route("/api/weights", get(api::weights::get::handle))
             .route(
                 "/api/weights/status",
-                get(handlers::api::weights::status::get::handle),
+                get(api::weights::status::get::handle),
             )
             .route(
                 "/api/weights/search",
-                get(handlers::api::weights::search::get::handle),
+                get(api::weights::search::get::handle),
             )
             .route(
                 "/api/weights/search/files",
-                get(handlers::api::weights::search::files::get::handle),
+                get(api::weights::search::files::get::handle),
             )
             .route(
                 "/api/weights/download",
-                post(handlers::api::weights::download::post::handle),
+                post(api::weights::download::post::handle),
             )
             .route(
                 "/api/weights/{id}/download",
-                post(handlers::api::weights::_id::download::post::handle),
+                post(api::weights::_id::download::post::handle),
             )
             .route(
                 "/api/weights/{id}/cancel",
-                post(handlers::api::weights::_id::cancel::post::handle),
+                post(api::weights::_id::cancel::post::handle),
             )
             .route(
                 "/api/weights/{id}/load",
-                post(handlers::api::weights::_id::load::post::handle),
+                post(api::weights::_id::load::post::handle),
             )
             .route(
                 "/api/weights/{id}",
-                delete(handlers::api::weights::_id::delete::handle),
+                delete(api::weights::_id::delete::handle),
             )
             .route(
                 "/api/settings",
-                get(handlers::api::settings::get::handle)
-                    .patch(handlers::api::settings::patch::handle),
+                get(api::settings::get::handle).patch(api::settings::patch::handle),
             )
             .route(
                 "/api/conversations",
-                get(handlers::api::conversations::get::handle)
-                    .post(handlers::api::conversations::post::handle),
+                get(api::conversations::get::handle).post(api::conversations::post::handle),
             )
             .route(
                 "/api/conversations/{id}",
-                get(handlers::api::conversations::_id::get::handle)
-                    .patch(handlers::api::conversations::_id::patch::handle)
-                    .delete(handlers::api::conversations::_id::delete::handle),
+                get(api::conversations::_id::get::handle)
+                    .patch(api::conversations::_id::patch::handle)
+                    .delete(api::conversations::_id::delete::handle),
             )
             .route(
                 "/api/conversations/{id}/messages",
-                post(handlers::api::conversations::_id::messages::post::handle),
+                post(api::conversations::_id::messages::post::handle),
             )
             .with_state(state);
 
@@ -131,21 +129,13 @@ impl ApiServer {
 /// # Errors
 /// Returns an error string if opening or migrating SQLite fails.
 async fn resolve_storage(config: &ApiConfig) -> Result<Arc<Storage>, String> {
-    match &config.storage_source {
-        StorageSource::Custom(storage) => Ok(Arc::clone(storage)),
-        StorageSource::DataDir(dir) => Storage::open_in_dir(dir)
-            .await
-            .map(Arc::new)
-            .map_err(|err| err.to_string()),
-        StorageSource::DefaultDir => Storage::open_default()
-            .await
-            .map(Arc::new)
-            .map_err(|err| err.to_string()),
-        StorageSource::InMemory => Storage::in_memory()
-            .await
-            .map(Arc::new)
-            .map_err(|err| err.to_string()),
-    }
+    let storage = match &config.storage_source {
+        StorageSource::Custom(storage) => return Ok(Arc::clone(storage)),
+        StorageSource::DataDir(dir) => Storage::open_in_dir(dir).await,
+        StorageSource::DefaultDir => Storage::open_default().await,
+        StorageSource::InMemory => Storage::in_memory().await,
+    };
+    storage.map(Arc::new).map_err(|err| err.to_string())
 }
 
 /// Auto-loads the saved `active_weight_id` into the inference engine when enabled and still cached
@@ -163,13 +153,7 @@ async fn restore_saved_weights(state: Arc<AppState>) {
     };
 
     // Resolve cached files locally and load them; ignore missing cache so startup never fails.
-    let Ok(resolved) = state.weights.resolve_loadable(&weight_id) else {
-        return;
-    };
-    let target = WeightsTarget {
-        name: resolved.name,
-        format: resolved.format,
-        path: resolved.path,
-    };
-    let _ = state.engine.load_weights(target).await;
+    if let Ok(target) = state.resolve_weights_target(&weight_id) {
+        let _ = state.engine.load_weights(target).await;
+    }
 }

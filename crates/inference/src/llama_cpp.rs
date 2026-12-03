@@ -10,9 +10,7 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
-use protocol::{
-    ChatMessage, GenerationParams, StreamEvent, THINK_OPEN_TAG, WeightHealthResponse,
-};
+use protocol::{ChatMessage, GenerationParams, StreamEvent, THINK_OPEN_TAG, WeightHealthResponse};
 
 use crate::{
     BoxFuture, InferenceEngine, WeightsTarget,
@@ -33,10 +31,9 @@ fn global_llama_backend() -> Result<&'static LlamaBackend> {
         backend.void_logs();
         Ok(backend)
     });
-    match initialized {
-        Ok(backend) => Ok(backend),
-        Err(err) => Err(anyhow::anyhow!("failed to initialize llama backend: {err}")),
-    }
+    initialized
+        .as_ref()
+        .map_err(|err| anyhow::anyhow!("failed to initialize llama backend: {err}"))
 }
 
 struct LoadedWeights {
@@ -98,15 +95,12 @@ impl InferenceEngine for LlamaCppEngine {
             self.lifecycle.begin_loading(name.clone());
 
             // Load the GGUF checkpoint on a blocking thread with full GPU layer offload.
-            let path_for_load = path.clone();
             let name_for_load = name.clone();
             let loaded = tokio::task::spawn_blocking(move || {
                 let backend = global_llama_backend()?;
                 let params = LlamaModelParams::default().with_n_gpu_layers(999);
-                let weights = LlamaModel::load_from_file(backend, &path_for_load, &params)
-                    .with_context(|| {
-                        format!("failed to load GGUF weights `{}`", path_for_load.display())
-                    })?;
+                let weights = LlamaModel::load_from_file(backend, &path, &params)
+                    .with_context(|| format!("failed to load GGUF weights `{}`", path.display()))?;
                 Ok::<LoadedWeights, anyhow::Error>(LoadedWeights {
                     name: name_for_load,
                     weights,
@@ -179,9 +173,11 @@ fn run_generation(
 
     // Size the inference context window to fit the prompt plus headroom without exceeding n_ctx_train.
     let train_ctx = weights.n_ctx_train().max(512);
-    let target_ctx = train_ctx
-        .min(4096)
-        .max((prompt_tokens.len() as u32).saturating_add(512).min(train_ctx));
+    let target_ctx = train_ctx.min(4096).max(
+        (prompt_tokens.len() as u32)
+            .saturating_add(512)
+            .min(train_ctx),
+    );
     if prompt_tokens.len() >= target_ctx as usize {
         anyhow::bail!(
             "prompt ({} tokens) exceeds context window ({target_ctx} tokens)",
@@ -226,21 +222,24 @@ fn run_generation(
         .unwrap_or(42);
     let mut sampler = if params.temperature <= 0.0 {
         LlamaSampler::greedy()
-    } else if formatted.thinking_prefilled {
-        LlamaSampler::chain_simple([
-            LlamaSampler::penalties(vocab.n_tokens(), 256, 1.0, 0.0, 1.5),
-            LlamaSampler::top_k(20),
-            LlamaSampler::top_p(params.top_p, 1),
-            LlamaSampler::temp(params.temperature),
-            LlamaSampler::dist(seed),
-        ])
     } else {
-        LlamaSampler::chain_simple([
+        let mut chain = Vec::with_capacity(5);
+        if formatted.thinking_prefilled {
+            chain.push(LlamaSampler::penalties(
+                vocab.n_tokens(),
+                256,
+                1.0,
+                0.0,
+                1.5,
+            ));
+        }
+        chain.extend([
             LlamaSampler::top_k(20),
             LlamaSampler::top_p(params.top_p, 1),
             LlamaSampler::temp(params.temperature),
             LlamaSampler::dist(seed),
-        ])
+        ]);
+        LlamaSampler::chain_simple(chain)
     };
 
     // Sample and stream UTF-8-safe token pieces until end-of-generation, context limit, or cancel.

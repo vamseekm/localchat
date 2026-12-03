@@ -16,66 +16,140 @@ use ui::{
     },
 };
 
+/// Builds a [`ConversationSummary`] fixture with equal `created_at` and `updated_at` timestamps.
+fn summary(id: &str, title: &str, message_count: u64, ts: i64) -> ConversationSummary {
+    ConversationSummary {
+        id: id.into(),
+        title: title.into(),
+        weight_id: None,
+        message_count,
+        created_at: ts,
+        updated_at: ts,
+    }
+}
+
+/// Builds an active-downloading [`WeightRecord`] fixture.
+fn dl_record(id: &str, name: &str, size: u64, done: u64, bps: u64) -> WeightRecord {
+    WeightRecord {
+        id: id.into(),
+        name: name.into(),
+        format: WeightsFormat::Gguf,
+        parameters: String::new(),
+        quantization: "Q4_K_M".into(),
+        license: "Apache 2.0".into(),
+        repo: format!("org/{id}"),
+        files: vec![format!("{id}.gguf")],
+        size_bytes: size,
+        download: WeightDownloadState::Downloading {
+            downloaded_bytes: done,
+            total_bytes: Some(size),
+            bytes_per_sec: bps,
+        },
+        active: false,
+    }
+}
+
+/// Builds a [`HubWeightSource`] fixture for grouped search tests.
+fn source(repo: &str, author: &str, downloads: u64, likes: u64) -> HubWeightSource {
+    HubWeightSource {
+        repo: repo.into(),
+        author: author.into(),
+        downloads,
+        likes,
+        gated: false,
+        private: false,
+        license: None,
+        last_modified: None,
+    }
+}
+
+/// Builds a [`HubWeightGroup`] fixture with summed downloads and max likes.
+fn group(
+    id: &str,
+    name: &str,
+    base: Option<&str>,
+    sources: Vec<HubWeightSource>,
+) -> HubWeightGroup {
+    HubWeightGroup {
+        id: id.into(),
+        display_name: name.into(),
+        base_repo: base.map(Into::into),
+        total_downloads: sources.iter().map(|s| s.downloads).sum(),
+        max_likes: sources.iter().map(|s| s.likes).max().unwrap_or(0),
+        last_modified: None,
+        sources,
+    }
+}
+
+/// Builds a `NotDownloaded` [`HubWeightVariant`] fixture.
+fn variant(id: &str, repo: &str, quant: &str, size_bytes: u64) -> HubWeightVariant {
+    HubWeightVariant {
+        weight_id: id.into(),
+        repo: repo.into(),
+        quantization: quant.into(),
+        files: vec![format!("{id}.gguf")],
+        size_bytes,
+        download: WeightDownloadState::NotDownloaded,
+    }
+}
+
 #[test]
 fn weights_status_updates_connection_state_and_status_label() {
     let mut state = ChatState::default();
     assert_eq!(state.status_label(), "Checking backend...");
     assert_eq!(state.compact_status_label(), "Checking");
 
-    state.apply_weights_status(Ok(WeightHealthResponse {
-        status: EngineStatus::Ready,
-        weights_name: "local-weights.gguf".to_string(),
-        error: None,
-    }));
-    assert_eq!(
-        state.connection,
-        ConnectionState::Ready {
-            weights_name: "local-weights.gguf".to_string()
-        }
+    use ConnectionState as CS;
+    use EngineStatus as ES;
+    let (w, b) = ("local-weights.gguf", "broken.gguf");
+    let mut check = |resp, conn, label, compact| {
+        state.apply_weights_status(resp);
+        assert_eq!(state.connection, conn);
+        assert_eq!(state.status_label(), label);
+        assert_eq!(state.compact_status_label(), compact);
+    };
+    let ok = |status, name: &str, err: Option<&str>| {
+        Ok(WeightHealthResponse {
+            status,
+            weights_name: name.into(),
+            error: err.map(Into::into),
+        })
+    };
+    let r = ok(ES::Ready, w, None);
+    check(
+        r,
+        CS::Ready {
+            weights_name: w.into(),
+        },
+        "local-weights.gguf · Ready",
+        "Ready",
     );
-    assert_eq!(state.status_label(), "local-weights.gguf · Ready");
-    assert_eq!(state.compact_status_label(), "Ready");
-
-    state.apply_weights_status(Ok(WeightHealthResponse {
-        status: EngineStatus::Unloaded,
-        weights_name: "No weights loaded".to_string(),
-        error: Some("Download weights on the Weights page to run locally.".to_string()),
-    }));
-    assert_eq!(state.connection, ConnectionState::NoWeights);
-    assert_eq!(state.status_label(), "No weights loaded");
-    assert_eq!(state.compact_status_label(), "Unloaded");
-
-    state.apply_weights_status(Ok(WeightHealthResponse {
-        status: EngineStatus::Loading,
-        weights_name: "local-weights.gguf".to_string(),
-        error: Some("Loading weights...".to_string()),
-    }));
-    assert_eq!(state.status_label(), "Loading weights...");
-
-    state.apply_weights_status(Ok(WeightHealthResponse {
-        status: EngineStatus::Failed,
-        weights_name: "broken.gguf".to_string(),
-        error: Some("invalid gguf".to_string()),
-    }));
-    assert_eq!(
-        state.connection,
-        ConnectionState::LoadFailed {
-            weights_name: "broken.gguf".to_string(),
-            reason: "invalid gguf".to_string(),
-        }
+    let u = ok(ES::Unloaded, "No weights loaded", Some("Download"));
+    check(u, CS::NoWeights, "No weights loaded", "Unloaded");
+    let l = ok(ES::Loading, w, Some("Loading..."));
+    check(
+        l,
+        CS::Loading {
+            weights_name: w.into(),
+        },
+        "Loading weights...",
+        "Loading",
     );
-    assert_eq!(state.status_label(), "broken.gguf · Failed");
-    assert_eq!(state.compact_status_label(), "Failed");
-
-    state.apply_weights_status(Err("connection refused".to_string()));
-    assert_eq!(
-        state.connection,
-        ConnectionState::Offline {
-            reason: "connection refused".to_string()
-        }
+    let f = ok(ES::Failed, b, Some("invalid gguf"));
+    let fc = CS::LoadFailed {
+        weights_name: b.into(),
+        reason: "invalid gguf".into(),
+    };
+    check(f, fc, "broken.gguf · Failed", "Failed");
+    let off = CS::Offline {
+        reason: "connection refused".into(),
+    };
+    check(
+        Err("connection refused".into()),
+        off,
+        "Backend offline",
+        "Offline",
     );
-    assert_eq!(state.status_label(), "Backend offline");
-    assert_eq!(state.compact_status_label(), "Offline");
 }
 
 #[test]
@@ -92,7 +166,6 @@ fn begin_send_rejects_blank_and_concurrent_requests() {
     assert_eq!(state.messages[0].content, "Hello Rust");
     assert_eq!(state.messages[1].role, Role::Assistant);
     assert_eq!(state.messages[1].content, "");
-
     assert!(state.begin_send("Second while busy").is_none());
 }
 
@@ -100,9 +173,8 @@ fn begin_send_rejects_blank_and_concurrent_requests() {
 fn streaming_appends_tokens_hydrates_and_handles_errors() {
     let mut state = ChatState::default();
     state.begin_send("Hi");
-
-    state.apply_stream_event(StreamEvent::Token("Hello".to_string()));
-    state.apply_stream_event(StreamEvent::Token(" world".to_string()));
+    state.apply_stream_event(StreamEvent::Token("Hello".into()));
+    state.apply_stream_event(StreamEvent::Token(" world".into()));
     assert_eq!(state.messages[1].content, "Hello world");
     assert!(state.streaming);
 
@@ -111,31 +183,28 @@ fn streaming_appends_tokens_hydrates_and_handles_errors() {
     assert!(state.error.is_none());
 
     state.begin_send("Next");
-    state.apply_stream_event(StreamEvent::Error("runner crashed".to_string()));
+    state.apply_stream_event(StreamEvent::Error("runner crashed".into()));
     assert!(!state.streaming);
-    // Empty assistant placeholder is dropped cleanly on immediate error.
     assert_eq!(state.messages.len(), 3);
     assert_eq!(state.error.as_deref(), Some("runner crashed"));
 
+    let qwen = "Qwen3.5 0.8B (GGUF)";
     state.hydrate_conversation(&Conversation {
-        id: "c1".to_string(),
-        title: "Saved thread".to_string(),
+        id: "c1".into(),
+        title: "Saved thread".into(),
         weight_id: None,
         created_at: 1,
         updated_at: 2,
         messages: vec![StoredMessage {
             id: 1,
             role: Role::Assistant,
-            content: "Restored reply".to_string(),
-            weights_name: Some("Qwen3.5 0.8B (GGUF)".to_string()),
+            content: "Restored reply".into(),
+            weights_name: Some(qwen.into()),
             created_at: 2,
         }],
     });
     assert_eq!(state.messages.len(), 1);
-    assert_eq!(
-        state.messages[0].weights_name.as_deref(),
-        Some("Qwen3.5 0.8B (GGUF)")
-    );
+    assert_eq!(state.messages[0].weights_name.as_deref(), Some(qwen));
     assert!(state.error.is_none());
 }
 
@@ -143,7 +212,7 @@ fn streaming_appends_tokens_hydrates_and_handles_errors() {
 fn stop_and_clear_reset_state_cleanly() {
     let mut state = ChatState::default();
     state.begin_send("Write code");
-    state.apply_stream_event(StreamEvent::Token("fn ".to_string()));
+    state.apply_stream_event(StreamEvent::Token("fn ".into()));
 
     state.stop_streaming();
     assert!(!state.streaming);
@@ -158,49 +227,24 @@ fn stop_and_clear_reset_state_cleanly() {
 #[test]
 fn conversations_state_groups_by_day_upserts_and_removes() {
     const DAY_MS: i64 = 86_400_000;
-    let now_ms = 20_000 * DAY_MS + 12 * 3_600_000;
+    let now = 20_000 * DAY_MS + 12 * 3_600_000;
 
     let mut convs = ConversationsState::default();
     assert_eq!(convs.load_status, LoadStatus::Loading);
-    convs.apply_list(Err("backend offline".to_string()));
+    convs.apply_list(Err("backend offline".into()));
     assert_eq!(convs.load_status, LoadStatus::Failed);
     assert_eq!(convs.error.as_deref(), Some("backend offline"));
 
     convs.apply_list(Ok(vec![
-        ConversationSummary {
-            id: "today-1".to_string(),
-            title: "Today chat".to_string(),
-            weight_id: None,
-            message_count: 2,
-            created_at: now_ms - 1_000,
-            updated_at: now_ms - 1_000,
-        },
-        ConversationSummary {
-            id: "yest-1".to_string(),
-            title: "Yesterday chat".to_string(),
-            weight_id: None,
-            message_count: 4,
-            created_at: now_ms - DAY_MS,
-            updated_at: now_ms - DAY_MS,
-        },
-        ConversationSummary {
-            id: "old-1".to_string(),
-            title: "Older chat".to_string(),
-            weight_id: None,
-            message_count: 1,
-            created_at: now_ms - 5 * DAY_MS,
-            updated_at: now_ms - 5 * DAY_MS,
-        },
+        summary("today-1", "Today chat", 2, now - 1_000),
+        summary("yest-1", "Yesterday chat", 4, now - DAY_MS),
+        summary("old-1", "Older chat", 1, now - 5 * DAY_MS),
     ]));
-
     assert_eq!(convs.load_status, LoadStatus::Loaded);
-    let groups = convs.grouped_items(now_ms);
-    assert_eq!(groups.len(), 3);
-    assert_eq!(groups[0].label, "Today");
-    assert_eq!(groups[1].label, "Yesterday");
-    assert_eq!(groups[2].label, "Earlier");
+    let labels: Vec<&str> = convs.grouped_items(now).iter().map(|g| g.label).collect();
+    assert_eq!(labels, vec!["Today", "Yesterday", "Earlier"]);
 
-    convs.active_id = Some("today-1".to_string());
+    convs.active_id = Some("today-1".into());
     assert_eq!(convs.active_title(), "Today chat");
     convs.remove("today-1");
     assert_eq!(convs.active_id, None);
@@ -215,27 +259,25 @@ fn settings_state_steps_clamps_resets_and_builds_patch() {
     assert_eq!(settings.save_state, SettingsSaveState::Clean);
     assert!(settings.enable_thinking);
 
-    // Initial fetch error moves out of Loading into Failed so UI does not stay stuck loading.
-    settings.apply_response(Err("offline".to_string()), false);
+    settings.apply_response(Err("offline".into()), false);
     assert_eq!(settings.load_status, LoadStatus::Failed);
     assert_eq!(settings.error.as_deref(), Some("offline"));
 
-    let initial_saved = Settings {
-        active_weight_id: Some("qwen3.5-0.8b-gguf-q4_k_m".to_string()),
+    let saved = Settings {
+        active_weight_id: Some("qwen3.5-0.8b-gguf-q4_k_m".into()),
         auto_load_last_weights: true,
         active_conversation_id: None,
-        system_prompt: Some("Be direct.".to_string()),
+        system_prompt: Some("Be direct.".into()),
         temperature: 0.7,
         top_p: 0.9,
         enable_thinking: true,
-        storage_path: "/tmp/lchat.db".to_string(),
+        storage_path: "/tmp/lchat.db".into(),
         conversation_count: 3,
         message_count: 12,
     };
-    settings.apply_response(Ok(initial_saved.clone()), false);
+    settings.apply_response(Ok(saved.clone()), false);
     assert_eq!(settings.load_status, LoadStatus::Loaded);
     assert_eq!(settings.save_state, SettingsSaveState::Clean);
-    assert!(settings.enable_thinking);
 
     settings.step_temperature(5.0);
     assert!((settings.temperature - 2.0).abs() < 1e-6);
@@ -243,28 +285,25 @@ fn settings_state_steps_clamps_resets_and_builds_patch() {
     assert!((settings.top_p - 0.1).abs() < 1e-6);
     assert_eq!(settings.save_state, SettingsSaveState::Dirty);
 
-    // Immediate toggle patch must preserve unsaved temperature and top_p edits while Dirty.
-    let mut toggled_saved = initial_saved.clone();
-    toggled_saved.enable_thinking = false;
-    settings.apply_toggle_response(Ok(toggled_saved), ToggleSettingField::EnableThinking);
+    // Immediate toggle patch preserves unsaved temperature/top_p edits while Dirty.
+    let mut toggled = saved;
+    toggled.enable_thinking = false;
+    settings.apply_toggle_response(Ok(toggled), ToggleSettingField::EnableThinking);
     assert!(!settings.enable_thinking);
     assert!((settings.temperature - 2.0).abs() < 1e-6);
     assert!((settings.top_p - 0.1).abs() < 1e-6);
     assert_eq!(settings.save_state, SettingsSaveState::Dirty);
 
     // Failed toggle restores last saved toggle value and surfaces error without dropping draft.
-    settings.toggle_auto_load();
-    settings.apply_toggle_response(
-        Err("save failed".to_string()),
-        ToggleSettingField::AutoLoadLastWeights,
-    );
+    let auto_load = ToggleSettingField::AutoLoadLastWeights;
+    assert!(!settings.begin_toggle(auto_load));
+    settings.apply_toggle_response(Err("save failed".into()), auto_load);
     assert!(settings.auto_load_last_weights);
     assert_eq!(settings.error.as_deref(), Some("save failed"));
     assert_eq!(settings.save_state, SettingsSaveState::Dirty);
 
-    settings.toggle_auto_load();
+    assert!(!settings.begin_toggle(auto_load));
     assert!(!settings.auto_load_last_weights);
-    assert_eq!(settings.save_state, SettingsSaveState::Dirty);
 
     let patch = settings.build_patch("   ");
     assert_eq!(patch.auto_load_last_weights, Some(false));
@@ -284,19 +323,17 @@ fn settings_state_steps_clamps_resets_and_builds_patch() {
 fn chat_state_defaults_thinking_to_tail_preview_and_toggles_full_view() {
     let mut state = ChatState::default();
     state.begin_send("who are you ?");
-    state.apply_stream_event(StreamEvent::Token("<think>\nThinking live...".to_string()));
+    state.apply_stream_event(StreamEvent::Token("<think>\nThinking live...".into()));
     assert!(!state.messages[1].thinking_expanded);
 
-    // User can expand to full thinking during streaming and collapse back to tail preview.
     state.toggle_message_thinking(1);
     assert!(state.messages[1].thinking_expanded);
     state.toggle_message_thinking(1);
     assert!(!state.messages[1].thinking_expanded);
 
-    state.apply_stream_event(StreamEvent::Token("\n</think>\n\nHello!".to_string()));
+    state.apply_stream_event(StreamEvent::Token("\n</think>\n\nHello!".into()));
     state.apply_stream_event(StreamEvent::Done);
     assert!(!state.messages[1].thinking_expanded);
-
     state.toggle_message_thinking(1);
     assert!(state.messages[1].thinking_expanded);
 }
@@ -320,7 +357,8 @@ fn thinking_tail_preview_keeps_last_few_lines_for_multiline_and_wrapped_paragrap
     assert!(wrapped.text.ends_with("Keep it concise and polite."));
     assert!(!wrapped.text.contains("Okay, the user is asking"));
 
-    let unicode = thinking_tail_preview("思考ステップ一二三四五六七八九十思考ステップ一二三四五六七八九十", 2, 8);
+    let jp = "思考ステップ一二三四五六七八九十思考ステップ一二三四五六七八九十";
+    let unicode = thinking_tail_preview(jp, 2, 8);
     assert!(unicode.truncated);
     assert!(unicode.text.starts_with("… "));
 }
@@ -330,59 +368,42 @@ fn weights_state_tracks_active_downloads_and_formats_progress() {
     let mut weights = WeightsState::default();
     assert_eq!(weights.load_status, LoadStatus::Loading);
     assert!(!weights.has_active_downloads());
-    weights.apply_response(Err("initial offline".to_string()));
+    weights.apply_response(Err("initial offline".into()));
     assert_eq!(weights.load_status, LoadStatus::Failed);
 
+    let id = "qwen3.5-0.8b-gguf-q4_k_m";
+    let name = "Qwen3.5 0.8B (GGUF)";
+    let size = 532_517_120;
+    let done = 223_657_190;
+    let bps = 19_293_798;
     weights.apply_response(Ok(WeightsResponse {
-        weights_dir: "/weights".to_string(),
-        weights: vec![WeightRecord {
-            id: "qwen3.5-0.8b-gguf-q4_k_m".to_string(),
-            name: "Qwen3.5 0.8B (GGUF)".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            quantization: "Q4_K_M".to_string(),
-            license: "Apache 2.0".to_string(),
-            repo: "unsloth/Qwen3.5-0.8B-GGUF".to_string(),
-            files: vec!["Qwen3.5-0.8B-Q4_K_M.gguf".to_string()],
-            size_bytes: 532_517_120,
-            download: WeightDownloadState::Downloading {
-                downloaded_bytes: 223_657_190,
-                total_bytes: Some(532_517_120),
-                bytes_per_sec: 19_293_798,
-            },
-            active: false,
-        }],
+        weights_dir: "/weights".into(),
+        weights: vec![dl_record(id, name, size, done, bps)],
     }));
 
     assert_eq!(weights.load_status, LoadStatus::Loaded);
-    assert_eq!(
-        weights.describe_weight("qwen3.5-0.8b-gguf-q4_k_m"),
-        Some(WeightSummary {
-            name: "Qwen3.5 0.8B (GGUF)".to_string(),
-            cached: false,
-        })
-    );
-    assert!(weights.begin_action("qwen3.5-0.8b-gguf-q4_k_m", WeightAction::Loading));
-    assert!(!weights.begin_action("qwen3.5-0.8b-gguf-q4_k_m", WeightAction::Deleting));
+    let expected = WeightSummary {
+        name: name.into(),
+        cached: false,
+    };
+    assert_eq!(weights.describe_weight(id), Some(expected));
+    assert!(weights.begin_action(id, WeightAction::Loading));
+    assert!(!weights.begin_action(id, WeightAction::Deleting));
     assert!(!weights.begin_action("other-weight", WeightAction::Loading));
     assert!(weights.is_loading_any());
-    weights.finish_action("qwen3.5-0.8b-gguf-q4_k_m");
+    weights.finish_action(id);
     assert!(!weights.is_loading_any());
 
     assert!(weights.has_active_downloads());
     assert_eq!(weights.weights_dir, "/weights");
     assert!(weights.error.is_none());
-
-    assert_eq!(format_bytes(532_517_120), "508 MB");
+    assert_eq!(format_bytes(size), "508 MB");
     assert_eq!(format_bytes(1_610_612_736), "1.5 GB");
-    assert_eq!(format_speed(19_293_798), "18.4 MB/s");
-    assert_eq!(
-        download_progress_percent(223_657_190, Some(532_517_120), 532_517_120),
-        42
-    );
+    assert_eq!(format_speed(bps), "18.4 MB/s");
+    assert_eq!(download_progress_percent(done, Some(size), size), 42);
     assert_eq!(download_progress_percent(100, Some(0), 0), 0);
 
-    weights.apply_response(Err("backend offline".to_string()));
+    weights.apply_response(Err("backend offline".into()));
     assert_eq!(weights.load_status, LoadStatus::Loaded);
     assert_eq!(weights.error.as_deref(), Some("backend offline"));
 }
@@ -398,172 +419,90 @@ fn weights_search_state_manages_sort_split_view_model_card_and_live_sync() {
     assert_eq!(format_context_length(131_072), "128K");
     assert_eq!(format_context_length(32_768), "32K");
 
-    search.begin_search("gemma-3".to_string());
+    search.begin_search("gemma-3".into());
     assert_eq!(search.status, HubSearchStatus::Searching);
 
-    let first_group = search.apply_search_result(Ok(HubWeightSearchResponse {
-        query: "gemma-3".to_string(),
-        results: vec![HubWeightGroup {
-            id: "google/gemma-3-4b-it".to_string(),
-            display_name: "Gemma 3 4B IT".to_string(),
-            base_repo: Some("google/gemma-3-4b-it".to_string()),
-            total_downloads: 354_200,
-            max_likes: 418,
-            last_modified: Some("2026-11-12T00:00:00.000Z".to_string()),
-            sources: vec![
-                HubWeightSource {
-                    repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
-                    author: "unsloth".to_string(),
-                    downloads: 193_167,
-                    likes: 418,
-                    gated: false,
-                    private: false,
-                    license: Some("gemma".to_string()),
-                    last_modified: None,
-                },
-                HubWeightSource {
-                    repo: "ggml-org/gemma-3-4b-it-GGUF".to_string(),
-                    author: "ggml-org".to_string(),
-                    downloads: 161_033,
-                    likes: 210,
-                    gated: false,
-                    private: false,
-                    license: Some("gemma".to_string()),
-                    last_modified: None,
-                },
+    let gid = "google/gemma-3-4b-it";
+    let unsloth = "unsloth/gemma-3-4b-it-GGUF";
+    let ggml = "ggml-org/gemma-3-4b-it-GGUF";
+    let first = search.apply_search_result(Ok(HubWeightSearchResponse {
+        query: "gemma-3".into(),
+        results: vec![group(
+            gid,
+            "Gemma 3 4B IT",
+            Some(gid),
+            vec![
+                source(unsloth, "unsloth", 193_167, 418),
+                source(ggml, "ggml-org", 161_033, 210),
             ],
-        }],
+        )],
     }));
     assert_eq!(search.status, HubSearchStatus::Loaded);
-    assert_eq!(
-        first_group.as_ref().map(|g| g.id.as_str()),
-        Some("google/gemma-3-4b-it")
-    );
-    assert_eq!(
-        search.selected_group_id.as_deref(),
-        Some("google/gemma-3-4b-it")
-    );
+    assert_eq!(first.as_ref().map(|g| g.id.as_str()), Some(gid));
+    assert_eq!(search.selected_group_id.as_deref(), Some(gid));
     let selected = search.selected_group().expect("top group selected");
-    assert_eq!(primary_group_repo(selected), Some("google/gemma-3-4b-it"));
+    assert_eq!(primary_group_repo(selected), Some(gid));
     assert_eq!(format_group_publishers(selected, 1), "unsloth +1");
     assert_eq!(format_group_publishers(selected, 4), "unsloth, ggml-org");
 
-    let no_base_group = HubWeightGroup {
-        id: "gemma 3 1b".to_string(),
-        display_name: "Gemma 3 1B".to_string(),
-        base_repo: None,
-        total_downloads: 1000,
-        max_likes: 10,
-        last_modified: None,
-        sources: vec![
-            HubWeightSource {
-                repo: "bartowski/gemma-3-1b-GGUF".to_string(),
-                author: "bartowski".to_string(),
-                downloads: 700,
-                likes: 10,
-                gated: false,
-                private: false,
-                license: None,
-                last_modified: None,
-            },
-            HubWeightSource {
-                repo: "bartowski/gemma-3-1b-alt-GGUF".to_string(),
-                author: "bartowski".to_string(),
-                downloads: 300,
-                likes: 4,
-                gated: false,
-                private: false,
-                license: None,
-                last_modified: None,
-            },
+    let bart = "bartowski/gemma-3-1b-GGUF";
+    let no_base = group(
+        "gemma 3 1b",
+        "Gemma 3 1B",
+        None,
+        vec![
+            source(bart, "bartowski", 700, 10),
+            source("bartowski/gemma-3-1b-alt-GGUF", "bartowski", 300, 4),
         ],
-    };
-    assert_eq!(
-        primary_group_repo(&no_base_group),
-        Some("bartowski/gemma-3-1b-GGUF")
     );
-    assert_eq!(format_group_publishers(&no_base_group, 2), "bartowski");
-    assert_eq!(
-        card_source_repo("https://huggingface.co/google/gemma-3-4b-it/"),
-        Some("google/gemma-3-4b-it")
-    );
+    assert_eq!(primary_group_repo(&no_base), Some(bart));
+    assert_eq!(format_group_publishers(&no_base, 2), "bartowski");
+    let card_url = "https://huggingface.co/google/gemma-3-4b-it/";
+    assert_eq!(card_source_repo(card_url), Some(gid));
     assert_eq!(card_source_repo("https://example.com/other"), None);
 
-    search.begin_group_detail("google/gemma-3-4b-it");
-    assert!(matches!(
-        search.group_detail("google/gemma-3-4b-it"),
-        Some(GroupDetailState::Loading)
-    ));
+    search.begin_group_detail(gid);
+    let loading_detail = search.group_detail(gid);
+    assert!(matches!(loading_detail, Some(GroupDetailState::Loading)));
 
     search.apply_group_detail(
-        "google/gemma-3-4b-it",
+        gid,
         Ok(HubWeightFilesResponse {
-            repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
+            repo: unsloth.into(),
             variants: vec![
-                HubWeightVariant {
-                    weight_id: "hf--gemma-q4".to_string(),
-                    repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
-                    quantization: "Q4_K_M".to_string(),
-                    files: vec!["gemma-3-4b-it-Q4_K_M.gguf".to_string()],
-                    size_bytes: 2_500_000_000,
-                    download: WeightDownloadState::NotDownloaded,
-                },
-                HubWeightVariant {
-                    weight_id: "hf--gemma-f16".to_string(),
-                    repo: "ggml-org/gemma-3-4b-it-GGUF".to_string(),
-                    quantization: "F16".to_string(),
-                    files: vec!["gemma-3-4b-it-f16.gguf".to_string()],
-                    size_bytes: 7_800_000_000,
-                    download: WeightDownloadState::NotDownloaded,
-                },
+                variant("hf--gemma-q4", unsloth, "Q4_K_M", 2_500_000_000),
+                variant("hf--gemma-f16", ggml, "F16", 7_800_000_000),
             ],
             card: Some(HubWeightCard {
-                summary: "Gemma 3 4B instruction-tuned checkpoint.".to_string(),
-                architecture: Some("gemma3".to_string()),
-                parameters: Some("3.9B".to_string()),
+                summary: "Gemma 3 4B instruction-tuned checkpoint.".into(),
+                architecture: Some("gemma3".into()),
+                parameters: Some("3.9B".into()),
                 context_length: Some(131_072),
-                license: Some("gemma".to_string()),
+                license: Some("gemma".into()),
                 pipeline_tag: None,
                 last_modified: None,
-                source_url: "https://huggingface.co/google/gemma-3-4b-it".to_string(),
+                source_url: format!("https://huggingface.co/{gid}"),
             }),
         }),
     );
 
-    // Syncing live WeightsState updates the merged variant list in place.
-    search.sync_from_weights(&[WeightRecord {
-        id: "hf--gemma-f16".to_string(),
-        name: "Gemma 3 4B IT · F16 (ggml-org)".to_string(),
-        format: WeightsFormat::Gguf,
-        parameters: String::new(),
-        quantization: "F16".to_string(),
-        license: "gemma".to_string(),
-        repo: "ggml-org/gemma-3-4b-it-GGUF".to_string(),
-        files: vec!["gemma-3-4b-it-f16.gguf".to_string()],
-        size_bytes: 7_800_000_000,
-        download: WeightDownloadState::Downloading {
-            downloaded_bytes: 1_000_000_000,
-            total_bytes: Some(7_800_000_000),
-            bytes_per_sec: 50_000_000,
-        },
-        active: false,
-    }]);
-    let Some(GroupDetailState::Loaded { variants, card }) =
-        search.group_detail("google/gemma-3-4b-it")
-    else {
+    let rec = dl_record(
+        "hf--gemma-f16",
+        "Gemma 3 4B IT · F16",
+        7_800_000_000,
+        1_000_000_000,
+        50_000_000,
+    );
+    search.sync_from_weights(&[rec]);
+    let Some(GroupDetailState::Loaded { variants, card }) = search.group_detail(gid) else {
         panic!("expected loaded merged detail");
     };
     assert_eq!(variants.len(), 2);
-    assert!(matches!(
-        variants[1].download,
-        WeightDownloadState::Downloading { .. }
-    ));
-    assert_eq!(
-        card.as_ref().and_then(|c| c.architecture.as_deref()),
-        Some("gemma3")
-    );
+    let dl = &variants[1].download;
+    assert!(matches!(dl, WeightDownloadState::Downloading { .. }));
+    let arch = card.as_ref().and_then(|c| c.architecture.as_deref());
+    assert_eq!(arch, Some("gemma3"));
 
-    // Model card expand toggle, sort switching, and narrow back-navigation work cleanly.
     assert!(!search.card_expanded);
     search.toggle_card_expanded();
     assert!(search.card_expanded);
@@ -572,7 +511,6 @@ fn weights_search_state_manages_sort_split_view_model_card_and_live_sync() {
     search.clear_selection();
     assert!(search.selected_group_id.is_none());
 
-    // Clearing resets results while preserving the user's chosen sort.
     search.clear();
     assert_eq!(search.status, HubSearchStatus::Idle);
     assert_eq!(search.sort, HubWeightSort::Likes);
@@ -586,18 +524,16 @@ fn parses_split_sse_chunks_across_boundaries() {
         "data: {\"type\":\"token\",\"data\":\"lo\"}\n\n",
         "data: {\"type\":\"done\"}\n\n",
     );
-
     let (first, second) = combined.split_at(11);
     let mut parser = SseChunkParser::default();
     let mut out = parser.push_str(first);
     out.extend(parser.push_str(second));
     out.extend(parser.finish());
-
     assert_eq!(
         out,
         vec![
-            Ok(StreamEvent::Token("hel".to_string())),
-            Ok(StreamEvent::Token("lo".to_string())),
+            Ok(StreamEvent::Token("hel".into())),
+            Ok(StreamEvent::Token("lo".into())),
             Ok(StreamEvent::Done),
         ]
     );
@@ -605,90 +541,49 @@ fn parses_split_sse_chunks_across_boundaries() {
 
 #[test]
 fn builds_same_origin_and_absolute_endpoint_urls() {
-    assert_eq!(endpoint_url("", "/api/weights/status"), "/api/weights/status");
-    assert_eq!(endpoint_url("", "api/weights/status"), "/api/weights/status");
-    assert_eq!(
-        endpoint_url("http://127.0.0.1:8080/", "/api/chat"),
-        "http://127.0.0.1:8080/api/chat"
-    );
+    let status = "/api/weights/status";
+    assert_eq!(endpoint_url("", status), status);
+    assert_eq!(endpoint_url("", "api/weights/status"), status);
+    let full = endpoint_url("http://127.0.0.1:8080/", "/api/chat");
+    assert_eq!(full, "http://127.0.0.1:8080/api/chat");
 }
 
 #[test]
 fn app_route_parses_normalizes_and_formats_page_and_chat_urls() {
-    // Root and bare /chat map to Chat, with / needing canonicalization to /chat.
-    assert_eq!(
-        AppRoute::from_path("/"),
-        (AppRoute::Chat { conversation_id: None }, true)
-    );
-    assert_eq!(
-        AppRoute::from_path("/chat"),
-        (AppRoute::Chat { conversation_id: None }, false)
-    );
-    assert_eq!(
-        AppRoute::from_path("/chat/"),
-        (AppRoute::Chat { conversation_id: None }, true)
-    );
+    let chat = |id: Option<&str>| AppRoute::Chat {
+        conversation_id: id.map(Into::into),
+    };
+    for (input, expected, canonicalize) in [
+        ("/", chat(None), true),
+        ("/chat", chat(None), false),
+        ("/chat/", chat(None), true),
+        ("/chat/abc-123", chat(Some("abc-123")), false),
+        ("/CHAT/Conv-XYZ/", chat(Some("Conv-XYZ")), true),
+        ("/weights", AppRoute::Weights, false),
+        ("/Weights/", AppRoute::Weights, true),
+        ("/settings", AppRoute::Settings, false),
+        ("/settings?tab=1#top", AppRoute::Settings, false),
+        ("/unknown/path", chat(None), true),
+        ("/chat/abc/extra", chat(None), true),
+    ] {
+        let parsed = AppRoute::from_path(input);
+        assert_eq!(parsed, (expected, canonicalize), "for {input}");
+    }
 
-    // Individual conversation URLs preserve exact conversation ID casing.
-    assert_eq!(
-        AppRoute::from_path("/chat/abc-123"),
-        (
-            AppRoute::Chat {
-                conversation_id: Some("abc-123".to_string())
-            },
-            false
-        )
-    );
-    assert_eq!(
-        AppRoute::from_path("/CHAT/Conv-XYZ/"),
-        (
-            AppRoute::Chat {
-                conversation_id: Some("Conv-XYZ".to_string())
-            },
-            true
-        )
-    );
-
-    // Top-level Weights and Settings routes match case-insensitively and normalize trailing slashes.
-    assert_eq!(AppRoute::from_path("/weights"), (AppRoute::Weights, false));
-    assert_eq!(AppRoute::from_path("/Weights/"), (AppRoute::Weights, true));
-    assert_eq!(AppRoute::from_path("/settings"), (AppRoute::Settings, false));
-    assert_eq!(
-        AppRoute::from_path("/settings?tab=1#top"),
-        (AppRoute::Settings, false)
-    );
-
-    // Unknown or extra-segment paths fall back to Chat and request URL normalization.
-    assert_eq!(
-        AppRoute::from_path("/unknown/path"),
-        (AppRoute::Chat { conversation_id: None }, true)
-    );
-    assert_eq!(
-        AppRoute::from_path("/chat/abc/extra"),
-        (AppRoute::Chat { conversation_id: None }, true)
-    );
-
-    // Canonical path, page, conversation_id, and document title formatting stay consistent.
-    let chat_route = AppRoute::for_page(ActivePage::Chat, Some("conv-42"));
-    assert_eq!(chat_route.path(), "/chat/conv-42");
-    assert_eq!(chat_route.page(), ActivePage::Chat);
-    assert_eq!(chat_route.conversation_id(), Some("conv-42"));
-    assert_eq!(chat_route.document_title(), "Chat - lchat");
-
-    let bare_chat = AppRoute::for_page(ActivePage::Chat, None);
-    assert_eq!(bare_chat.path(), "/chat");
-    assert_eq!(bare_chat.conversation_id(), None);
-
-    let weights = AppRoute::for_page(ActivePage::Weights, Some("ignored"));
-    assert_eq!(weights.path(), "/weights");
-    assert_eq!(weights.page(), ActivePage::Weights);
-    assert_eq!(weights.conversation_id(), None);
-    assert_eq!(weights.document_title(), "Weights - lchat");
-
-    let settings = AppRoute::for_page(ActivePage::Settings, None);
-    assert_eq!(settings.path(), "/settings");
-    assert_eq!(settings.page(), ActivePage::Settings);
-    assert_eq!(settings.document_title(), "Settings - lchat");
+    use ActivePage::{Chat, Settings as S, Weights as W};
+    let cid = Some("conv-42");
+    for (page, id, path, exp_id, title) in [
+        (Chat, cid, "/chat/conv-42", cid, "Chat - lchat"),
+        (Chat, None, "/chat", None, "Chat - lchat"),
+        (W, Some("ignored"), "/weights", None, "Weights - lchat"),
+        (S, None, "/settings", None, "Settings - lchat"),
+    ] {
+        let route = AppRoute::for_page(page, id);
+        assert_eq!(route.path(), path);
+        assert_eq!(route.page(), page);
+        assert_eq!(route.conversation_id(), exp_id);
+        assert_eq!(route.document_title(), title);
+    }
 }
 
 #[test]

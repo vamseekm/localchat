@@ -7,7 +7,9 @@ use futures::{
 use protocol::StreamEvent;
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::sse::{SseChunkParser, endpoint_url, flush_sse_tail, forward_sse_bytes};
+use super::sse::{
+    SseChunkParser, endpoint_url, flush_sse_tail, format_http_error, forward_sse_bytes,
+};
 
 /// Cancellation handle that aborts the background Tokio SSE task when dropped.
 pub struct AbortGuard {
@@ -44,37 +46,35 @@ fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new)
 }
 
-/// Maps a non-2xx `reqwest::Response` into a human-readable error message preserving body detail.
-async fn read_error_response(resp: reqwest::Response) -> String {
+/// Maps a non-2xx `reqwest::Response` into a readable error string preserving body detail.
+async fn read_error_response(resp: reqwest::Response, prefix_status: bool) -> String {
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
-    let detail = body.trim();
-    if detail.is_empty() {
-        format!("backend returned HTTP {status}")
-    } else {
-        detail.to_string()
-    }
+    format_http_error(status, &body, prefix_status)
 }
 
-/// Sends an HTTP request with an optional JSON body on the background Tokio runtime and
-/// deserializes a JSON response into `T`.
+/// Dispatches an HTTP request with an optional JSON body on the background Tokio pool and runs
+/// `decode` on any 2xx response.
 ///
 /// # Errors
-/// Returns a human-readable error string if `method` is invalid, the backend is unreachable, the
-/// HTTP status is non-2xx, JSON decoding fails, or the request task is cancelled.
-pub(super) async fn request_json<B, T>(
+/// Returns an error string if `method` is invalid, the backend is unreachable, the status is
+/// non-2xx, `decode` fails, or the task is cancelled.
+async fn send_request<B, T, F, Fut>(
     method: &'static str,
     base_url: &str,
     path: &str,
     body: Option<B>,
+    decode: F,
 ) -> Result<T, String>
 where
     B: Serialize + Send + 'static,
-    T: DeserializeOwned + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(reqwest::Response) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, String>> + Send,
 {
     let url = endpoint_url(base_url, path);
     let (tx, rx) = futures::channel::oneshot::channel();
-    // Run reqwest on the dedicated Tokio pool so GPUI's async executor stays independent of Tokio.
+    // Run reqwest on the dedicated Tokio pool so GPUI's executor stays independent of Tokio.
     runtime().spawn(async move {
         let result = async {
             let parsed_method = reqwest::Method::from_bytes(method.as_bytes())
@@ -87,13 +87,10 @@ where
                 .send()
                 .await
                 .map_err(|err| format!("failed to reach backend: {err}"))?;
-
             if !resp.status().is_success() {
-                return Err(read_error_response(resp).await);
+                return Err(read_error_response(resp, false).await);
             }
-            resp.json::<T>()
-                .await
-                .map_err(|err| format!("invalid response payload: {err}"))
+            decode(resp).await
         }
         .await;
         let _ = tx.send(result);
@@ -102,37 +99,38 @@ where
         .unwrap_or_else(|_| Err("request cancelled".to_string()))
 }
 
+/// Sends an HTTP request with an optional JSON body and deserializes a JSON response into `T`.
+///
+/// # Errors
+/// Returns an error string on network failure, non-2xx status, invalid JSON, or cancellation.
+pub(super) async fn request_json<B, T>(
+    method: &'static str,
+    base_url: &str,
+    path: &str,
+    body: Option<B>,
+) -> Result<T, String>
+where
+    B: Serialize + Send + 'static,
+    T: DeserializeOwned + Send + 'static,
+{
+    send_request(method, base_url, path, body, |resp| async move {
+        resp.json::<T>()
+            .await
+            .map_err(|err| format!("invalid response payload: {err}"))
+    })
+    .await
+}
+
 /// Sends an HTTP request expecting an empty 2xx response (such as `204 No Content`).
 ///
 /// # Errors
-/// Returns a human-readable error string if the backend is unreachable or returns non-2xx.
+/// Returns an error string if the backend is unreachable or returns non-2xx.
 pub(super) async fn request_empty(
     method: &'static str,
     base_url: &str,
     path: &str,
 ) -> Result<(), String> {
-    let url = endpoint_url(base_url, path);
-    let (tx, rx) = futures::channel::oneshot::channel();
-    // Dispatch the request on the background Tokio pool and check for a 2xx status.
-    runtime().spawn(async move {
-        let result = async {
-            let parsed_method = reqwest::Method::from_bytes(method.as_bytes())
-                .map_err(|err| format!("invalid HTTP method: {err}"))?;
-            let resp = http_client()
-                .request(parsed_method, &url)
-                .send()
-                .await
-                .map_err(|err| format!("failed to reach backend: {err}"))?;
-            if !resp.status().is_success() {
-                return Err(read_error_response(resp).await);
-            }
-            Ok(())
-        }
-        .await;
-        let _ = tx.send(result);
-    });
-    rx.await
-        .unwrap_or_else(|_| Err("request cancelled".to_string()))
+    send_request::<(), _, _, _>(method, base_url, path, None, |_| async { Ok(()) }).await
 }
 
 /// Starts a JSON `POST` SSE stream on the background Tokio runtime and returns the event receiver
@@ -145,47 +143,33 @@ pub(super) fn stream_json_sse<B: Serialize + Send + 'static>(
     let (tx, rx) = mpsc::unbounded();
     let url = endpoint_url(&base_url, &path);
     let join = runtime().spawn(async move {
-        // Send the POST request and map transport or non-2xx HTTP errors into StreamEvent::Error.
-        let resp = match http_client().post(&url).json(&body).send().await {
-            Ok(resp) => resp,
-            Err(err) => {
-                let _ = tx.unbounded_send(StreamEvent::Error(format!(
-                    "failed to reach backend: {err}"
-                )));
-                return;
+        let req = http_client().post(&url).json(&body);
+        let result: Result<(), String> = async {
+            // Send the POST request and fail fast on transport or non-2xx HTTP errors.
+            let resp = req
+                .send()
+                .await
+                .map_err(|err| format!("failed to reach backend: {err}"))?;
+            if !resp.status().is_success() {
+                return Err(read_error_response(resp, true).await);
             }
-        };
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_default();
-            let message = if text.trim().is_empty() {
-                format!("backend returned HTTP {status}")
-            } else {
-                format!("backend returned HTTP {status}: {}", text.trim())
-            };
-            let _ = tx.unbounded_send(StreamEvent::Error(message));
-            return;
-        }
 
-        // Incrementally decode SSE frames from raw byte chunks until Done, Error, or EOF.
-        let mut parser = SseChunkParser::default();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    if !forward_sse_bytes(&mut parser, &bytes, &tx) {
-                        return;
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.unbounded_send(StreamEvent::Error(format!(
-                        "stream interrupted: {err}"
-                    )));
-                    return;
+            // Incrementally decode SSE frames from raw byte chunks until Done, Error, or EOF.
+            let mut parser = SseChunkParser::default();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(|err| format!("stream interrupted: {err}"))?;
+                if !forward_sse_bytes(&mut parser, &bytes, &tx) {
+                    return Ok(());
                 }
             }
+            flush_sse_tail(&mut parser, &tx);
+            Ok(())
         }
-        flush_sse_tail(&mut parser, &tx);
+        .await;
+        if let Err(err) = result {
+            let _ = tx.unbounded_send(StreamEvent::Error(err));
+        }
     });
 
     (

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -16,16 +16,15 @@ use xet::xet_session::XetSession;
 
 use crate::{
     catalog::CatalogWeight,
-    download_job::{DownloadJob, DownloadJobState},
+    download_job::{ActiveDownload, DownloadJob, DownloadJobState},
     downloader::run_download_task,
     error::WeightError,
     hub::{
-        custom_entry_display_name, deterministic_weight_id, extract_quantization,
-        fetch_hub_model_card, fetch_merged_repo_gguf_variants, group_gguf_entries,
-        search_hub_models,
+        USER_AGENT, deterministic_weight_id, extract_quantization, fetch_hub_model_card,
+        fetch_merged_repo_gguf_variants, group_gguf_entries, non_empty_trimmed, search_hub_models,
     },
     resolved::ResolvedWeights,
-    xet::abort_xet_session_async,
+    xet::shutdown_xet_session_async,
 };
 
 /// Domain manager owning the built-in GGUF catalog, custom Hugging Face GGUF downloads, and
@@ -53,7 +52,9 @@ impl WeightStore {
     /// removing any leftover `.incomplete` blob files from interrupted downloads and discovering
     /// any custom GGUF checkpoints already cached locally.
     pub fn new(cache_dir: PathBuf, catalog: Vec<CatalogWeight>) -> Self {
-        cleanup_all_incomplete_files(&cache_dir, &catalog);
+        for (_, repo_dir) in cached_repo_dirs(&cache_dir) {
+            cleanup_blobs_incomplete(&repo_dir);
+        }
         let store = Self {
             cache_dir,
             endpoint: None,
@@ -85,8 +86,7 @@ impl WeightStore {
         sort: HubWeightSort,
         limit: usize,
     ) -> Result<HubWeightSearchResponse, WeightError> {
-        let endpoint = self.endpoint_base();
-        search_hub_models(&endpoint, query, sort, limit).await
+        search_hub_models(&self.endpoint_base(), query, sort, limit).await
     }
 
     /// Merges all loadable GGUF precision variants across `repos` (in priority order, deduplicating
@@ -103,10 +103,8 @@ impl WeightStore {
         base_repo: Option<&str>,
     ) -> Result<HubWeightFilesResponse, WeightError> {
         let endpoint = self.endpoint_base();
-        let primary_repo = repos
-            .first()
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty())
+        let primary_repo = non_empty_trimmed(repos.first().map(String::as_str))
+            .map(str::to_string)
             .ok_or_else(|| {
                 WeightError::InvalidInput("At least one repository must be specified.".to_string())
             })?;
@@ -118,43 +116,39 @@ impl WeightStore {
         .await;
         let per_repo = merged_res?;
 
-        // Merge variants across all uploaders into one deduplicated precision list, preferring
+        // Merge variants across uploaders into one deduplicated precision list, preferring
         // already-downloaded or actively downloading local entries on precision collisions.
-        let jobs = self.jobs.lock().expect("download jobs lock poisoned");
         let mut by_precision: HashMap<String, HubWeightVariant> = HashMap::new();
-        for (repo, grouped) in per_repo {
-            for variant in grouped {
-                let weight_id = self
-                    .find_catalog_by_repo_files(&repo, &variant.files)
-                    .map(|entry| entry.id.clone())
-                    .unwrap_or_else(|| {
-                        deterministic_weight_id(&repo, &variant.files, &variant.quantization)
-                    });
-                let download = self.download_state_for(&jobs, &weight_id, &repo, &variant.files);
-                let candidate = HubWeightVariant {
-                    weight_id,
-                    repo: repo.clone(),
-                    quantization: variant.quantization.clone(),
-                    files: variant.files,
-                    size_bytes: variant.size_bytes,
-                    download,
-                };
-                let key = candidate.quantization.to_ascii_uppercase();
-                match by_precision.get(&key) {
-                    None => {
+        {
+            let jobs = self.lock_jobs();
+            for (repo, grouped) in per_repo {
+                for variant in grouped {
+                    let weight_id = self
+                        .find_catalog_by_repo_files(&repo, &variant.files)
+                        .map(|entry| entry.id.clone())
+                        .unwrap_or_else(|| {
+                            deterministic_weight_id(&repo, &variant.files, &variant.quantization)
+                        });
+                    let download =
+                        self.download_state_for(&jobs, &weight_id, &repo, &variant.files);
+                    let candidate = HubWeightVariant {
+                        weight_id,
+                        repo: repo.clone(),
+                        quantization: variant.quantization,
+                        files: variant.files,
+                        size_bytes: variant.size_bytes,
+                        download,
+                    };
+                    let key = candidate.quantization.to_ascii_uppercase();
+                    if by_precision.get(&key).is_none_or(|existing| {
+                        download_priority(&candidate.download)
+                            > download_priority(&existing.download)
+                    }) {
                         by_precision.insert(key, candidate);
                     }
-                    Some(existing)
-                        if download_priority(&candidate.download)
-                            > download_priority(&existing.download) =>
-                    {
-                        by_precision.insert(key, candidate);
-                    }
-                    Some(_) => {}
                 }
             }
         }
-        drop(jobs);
 
         let mut variants: Vec<HubWeightVariant> = by_precision.into_values().collect();
         variants.sort_by(|a, b| {
@@ -194,45 +188,26 @@ impl WeightStore {
             return Ok(id);
         }
 
-        let quantization = request
-            .quantization
-            .as_deref()
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
+        let quantization = non_empty_trimmed(request.quantization.as_deref())
             .map(str::to_string)
             .unwrap_or_else(|| {
                 request
                     .files
                     .first()
-                    .map(|f| extract_quantization(f))
-                    .unwrap_or_else(|| "GGUF".to_string())
+                    .map_or_else(|| "GGUF".to_string(), |f| extract_quantization(f))
             });
-        let id = deterministic_weight_id(&request.repo, &request.files, &quantization);
-        let name =
-            custom_entry_display_name(&request.repo, request.display_name.as_deref(), &quantization);
-        let license = request
-            .license
-            .as_deref()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .unwrap_or("")
-            .to_string();
-
-        let entry = CatalogWeight {
-            id: id.clone(),
-            name,
-            format: WeightsFormat::Gguf,
-            parameters: String::new(),
+        let entry = CatalogWeight::custom_gguf(
+            request.repo.clone(),
+            request.display_name.as_deref(),
             quantization,
-            license,
-            repo: request.repo.clone(),
-            files: request.files.clone(),
-            size_bytes: request.size_bytes,
-        };
-        {
-            let mut dynamic = self.dynamic.lock().expect("dynamic weights lock poisoned");
-            dynamic.insert(id.clone(), entry);
-        }
+            non_empty_trimmed(request.license.as_deref())
+                .unwrap_or("")
+                .to_string(),
+            request.files.clone(),
+            request.size_bytes,
+        );
+        let id = entry.id.clone();
+        self.lock_dynamic().insert(id.clone(), entry);
 
         if let Err(err) = self.start_download(&id) {
             // Roll back freshly registered non-cached entry if starting the job failed immediately.
@@ -254,16 +229,15 @@ impl WeightStore {
         let entries = self.all_entries();
 
         // Combine in-flight download job state with offline local HF cache checks for every entry.
-        let jobs = self.jobs.lock().expect("download jobs lock poisoned");
+        let jobs = self.lock_jobs();
         let weights = entries
             .into_iter()
             .map(|entry| {
-                let download =
-                    self.download_state_for(&jobs, &entry.id, &entry.repo, &entry.files);
-
+                let download = self.download_state_for(&jobs, &entry.id, &entry.repo, &entry.files);
+                let active = active_weights_name == entry.name;
                 WeightRecord {
                     id: entry.id,
-                    name: entry.name.clone(),
+                    name: entry.name,
                     format: entry.format,
                     parameters: entry.parameters,
                     quantization: entry.quantization,
@@ -272,7 +246,7 @@ impl WeightStore {
                     files: entry.files,
                     size_bytes: entry.size_bytes,
                     download,
-                    active: active_weights_name == entry.name,
+                    active,
                 }
             })
             .collect();
@@ -306,7 +280,7 @@ impl WeightStore {
         let client = match self.build_hf_client() {
             Ok(client) => client,
             Err(err) => {
-                self.remove_job(&entry.id);
+                self.lock_jobs().remove(&entry.id);
                 return Err(err);
             }
         };
@@ -333,30 +307,30 @@ impl WeightStore {
         let entry = self.find_catalog(weight_id)?;
         let repo_ids = self.entry_ids_for_repo(&entry.repo);
         let (abort, xet_session, should_cleanup) = {
-            let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
+            let mut jobs = self.lock_jobs();
             let (abort, xet_session) = match jobs.remove(weight_id).map(|job| job.state) {
-                Some(DownloadJobState::Downloading {
-                    abort, xet_session, ..
-                }) => (abort, xet_session),
+                Some(DownloadJobState::Downloading(active)) => (active.abort, active.xet_session),
                 _ => (None, None),
             };
-            let should_cleanup = !has_active_download_for_ids(&jobs, &repo_ids);
-            (abort, xet_session, should_cleanup)
+            (
+                abort,
+                xet_session,
+                !has_active_download_for_ids(&jobs, &repo_ids),
+            )
         };
+
         // Shut down the download's owned Xet runtime on a non-Tokio thread so every in-flight
         // Xet HTTP range socket terminates immediately without affecting sibling downloads.
         if let Some(session) = xet_session {
-            abort_xet_session_async(session);
+            shutdown_xet_session_async(session, true);
         }
         if let Some(abort) = abort {
             abort.abort();
         }
-        // Only remove repo-level `.incomplete` blobs when no sibling entry from the same repo is
-        // still actively downloading.
+        // Only remove repo-level `.incomplete` blobs when no sibling entry from the same repo is active.
         if should_cleanup {
-            cleanup_repo_incomplete_files(&self.cache_dir, &entry.repo);
+            cleanup_blobs_incomplete(&repo_cache_dir(&self.cache_dir, &entry.repo));
         }
-        // Drop cancelled custom entries that are not cached so no stale NotDownloaded card lingers.
         self.remove_dynamic_if_uncached(weight_id);
         Ok(())
     }
@@ -373,7 +347,7 @@ impl WeightStore {
     pub fn resolve_loadable(&self, weight_id: &str) -> Result<ResolvedWeights, WeightError> {
         // Guard against unknown entries, in-flight downloads, and uncached checkpoints.
         let entry = self.find_catalog(weight_id)?;
-        if self.is_downloading(weight_id) {
+        if is_job_downloading(&self.lock_jobs(), weight_id) {
             return Err(WeightError::Conflict(
                 "Wait for the download to finish before loading these weights.".to_string(),
             ));
@@ -419,7 +393,15 @@ impl WeightStore {
                 "Cannot delete the weights currently loaded in chat.".to_string(),
             ));
         }
-        self.remove_job_if_not_downloading(weight_id)?;
+        {
+            let mut jobs = self.lock_jobs();
+            if is_job_downloading(&jobs, weight_id) {
+                return Err(WeightError::Conflict(
+                    "Cancel the active download before deleting these weights.".to_string(),
+                ));
+            }
+            jobs.remove(weight_id);
+        }
 
         // Remove cached snapshot pointers, unreferenced blobs, and leftover `.incomplete` files
         // when no sibling download in the same repo is active.
@@ -427,9 +409,18 @@ impl WeightStore {
             delete_cached_file(&self.cache_dir, &entry.repo, filename)?;
         }
         self.cleanup_repo_incomplete_if_idle(&entry.repo);
-        // Remove deleted custom entries from the dynamic registry so they vanish from snapshots.
-        self.remove_dynamic_entry(weight_id);
+        self.lock_dynamic().remove(weight_id);
         Ok(())
+    }
+
+    /// Locks the tracked download jobs map (panics if poisoned).
+    fn lock_jobs(&self) -> MutexGuard<'_, HashMap<String, DownloadJob>> {
+        self.jobs.lock().expect("download jobs lock poisoned")
+    }
+
+    /// Locks the dynamically registered custom weights map (panics if poisoned).
+    fn lock_dynamic(&self) -> MutexGuard<'_, HashMap<String, CatalogWeight>> {
+        self.dynamic.lock().expect("dynamic weights lock poisoned")
     }
 
     /// Builds an [`HFClient`] pinned to `self.cache_dir` and any configured custom Hub endpoint.
@@ -439,7 +430,7 @@ impl WeightStore {
     fn build_hf_client(&self) -> Result<HFClient, WeightError> {
         let mut builder = HFClient::builder()
             .cache_dir(&self.cache_dir)
-            .user_agent("lchat/0.1");
+            .user_agent(USER_AGENT);
         if let Some(endpoint) = &self.endpoint {
             builder = builder.endpoint(endpoint).retry_max_attempts(0);
         }
@@ -457,19 +448,11 @@ impl WeightStore {
         if let Some(entry) = self.catalog.iter().find(|entry| entry.id == weight_id) {
             return Ok(entry.clone());
         }
-        if let Some(entry) = self
-            .dynamic
-            .lock()
-            .expect("dynamic weights lock poisoned")
-            .get(weight_id)
-            .cloned()
-        {
+        if let Some(entry) = self.lock_dynamic().get(weight_id).cloned() {
             return Ok(entry);
         }
         self.sync_cached_dynamic_entries();
-        self.dynamic
-            .lock()
-            .expect("dynamic weights lock poisoned")
+        self.lock_dynamic()
             .get(weight_id)
             .cloned()
             .ok_or_else(|| WeightError::NotFound(format!("Unknown weights `{weight_id}`")))
@@ -504,13 +487,7 @@ impl WeightStore {
     /// Returns all built-in catalog entries followed by sorted dynamic custom entries.
     fn all_entries(&self) -> Vec<CatalogWeight> {
         let mut entries = self.catalog.clone();
-        let mut custom: Vec<CatalogWeight> = self
-            .dynamic
-            .lock()
-            .expect("dynamic weights lock poisoned")
-            .values()
-            .cloned()
-            .collect();
+        let mut custom: Vec<CatalogWeight> = self.lock_dynamic().values().cloned().collect();
         custom.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
         entries.extend(custom);
         entries
@@ -524,9 +501,8 @@ impl WeightStore {
             .filter(|entry| entry.repo == repo)
             .map(|entry| entry.id.clone())
             .collect();
-        let dynamic = self.dynamic.lock().expect("dynamic weights lock poisoned");
         ids.extend(
-            dynamic
+            self.lock_dynamic()
                 .values()
                 .filter(|entry| entry.repo == repo)
                 .map(|entry| entry.id.clone()),
@@ -534,29 +510,15 @@ impl WeightStore {
         ids
     }
 
-    /// Removes `weight_id` from the dynamic registry when it is not a built-in catalog entry.
-    fn remove_dynamic_entry(&self, weight_id: &str) {
-        self.dynamic
-            .lock()
-            .expect("dynamic weights lock poisoned")
-            .remove(weight_id);
-    }
-
     /// Removes a dynamic entry when its files are not fully cached locally on disk.
     fn remove_dynamic_if_uncached(&self, weight_id: &str) {
-        let entry = {
-            self.dynamic
-                .lock()
-                .expect("dynamic weights lock poisoned")
-                .get(weight_id)
-                .cloned()
-        };
+        let entry = self.lock_dynamic().get(weight_id).cloned();
         if let Some(entry) = entry
             && self
                 .cached_snapshot_dir(&entry.repo, &entry.files)
                 .is_none()
         {
-            self.remove_dynamic_entry(weight_id);
+            self.lock_dynamic().remove(weight_id);
         }
     }
 
@@ -564,16 +526,10 @@ impl WeightStore {
     /// downloaded Hugging Face weights persist across server restarts and startup auto-restore.
     fn sync_cached_dynamic_entries(&self) {
         let discovered = discover_cached_dynamic_entries(&self.cache_dir, &self.catalog);
-        let active_job_ids: HashSet<String> = self
-            .jobs
-            .lock()
-            .expect("download jobs lock poisoned")
-            .keys()
-            .cloned()
-            .collect();
+        let active_job_ids: HashSet<String> = self.lock_jobs().keys().cloned().collect();
 
-        let mut dynamic = self.dynamic.lock().expect("dynamic weights lock poisoned");
-        // Prune stale custom entries that were deleted externally and have no tracked download job.
+        let mut dynamic = self.lock_dynamic();
+        // Prune stale custom entries deleted externally that have no tracked download job.
         dynamic.retain(|id, entry| {
             active_job_ids.contains(id)
                 || discovered.contains_key(id)
@@ -593,28 +549,13 @@ impl WeightStore {
         if files.is_empty() {
             return None;
         }
-        let repo_dir = repo_cache_dir(&self.cache_dir, repo);
-        snapshot_revision_dirs(&repo_dir)
+        snapshot_revision_dirs(&repo_cache_dir(&self.cache_dir, repo))
             .into_iter()
             .find(|rev_dir| files.iter().all(|file| rev_dir.join(file).is_file()))
     }
 
-    /// Returns `true` if `weight_id` currently has an active in-progress download job.
-    ///
-    /// # Panics
-    /// Panics if the internal download jobs mutex is poisoned.
-    fn is_downloading(&self, weight_id: &str) -> bool {
-        self.jobs
-            .lock()
-            .expect("download jobs lock poisoned")
-            .get(weight_id)
-            .is_some_and(|job| job.state.is_downloading())
-    }
-
-    /// Registers a new download job generation for `entry` and ensures `cache_dir` exists.
-    ///
-    /// Returns `Ok(None)` without starting a duplicate job if all files are already cached or a
-    /// download for `entry` is already running.
+    /// Registers a new download job generation for `entry` and ensures `cache_dir` exists,
+    /// returning `Ok(None)` if already cached or downloading.
     ///
     /// # Errors
     /// Returns [`WeightError::Internal`] if creating `cache_dir` fails.
@@ -631,11 +572,8 @@ impl WeightStore {
         }
 
         // Deduplicate concurrent download requests for the same catalog ID.
-        let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
-        if jobs
-            .get(&entry.id)
-            .is_some_and(|existing| existing.state.is_downloading())
-        {
+        let mut jobs = self.lock_jobs();
+        if is_job_downloading(&jobs, &entry.id) {
             return Ok(None);
         }
 
@@ -649,18 +587,17 @@ impl WeightStore {
 
         // Allocate a unique generation atomically so stale tasks cannot overwrite newer state.
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-
         jobs.insert(
             entry.id.clone(),
             DownloadJob {
                 generation,
-                state: DownloadJobState::Downloading {
+                state: DownloadJobState::Downloading(ActiveDownload {
                     downloaded_bytes: 0,
                     total_bytes: Some(entry.size_bytes),
                     bytes_per_sec: 0,
                     abort: None,
                     xet_session: None,
-                },
+                }),
             },
         );
         Ok(Some(generation))
@@ -678,9 +615,10 @@ impl WeightStore {
         }
         std::env::var("HF_ENDPOINT")
             .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "https://huggingface.co".to_string())
+            .as_deref()
+            .and_then(|v| non_empty_trimmed(Some(v)))
+            .unwrap_or("https://huggingface.co")
+            .to_string()
     }
 
     /// Attaches an isolated per-job owned [`XetSession`] to `(weight_id, generation)` so
@@ -692,42 +630,27 @@ impl WeightStore {
         generation: u64,
         session: XetSession,
     ) -> bool {
-        let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
-        if let Some(job) = jobs.get_mut(weight_id)
-            && job.generation == generation
-            && let DownloadJobState::Downloading { xet_session, .. } = &mut job.state
-        {
-            *xet_session = Some(session);
+        let mut jobs = self.lock_jobs();
+        if let Some(active) = active_job_mut(&mut jobs, weight_id, generation) {
+            active.xet_session = Some(session);
             true
         } else {
             drop(jobs);
-            abort_xet_session_async(session);
+            shutdown_xet_session_async(session, true);
             false
         }
     }
 
-    /// Stores `abort` on the active download job matching `(weight_id, generation)`, or immediately
-    /// aborts the task if the job was already cancelled or superseded.
-    ///
-    /// # Panics
-    /// Panics if the internal download jobs mutex is poisoned.
+    /// Stores `abort_handle` on `(weight_id, generation)`, or immediately aborts if superseded.
     fn attach_abort_handle(&self, weight_id: &str, generation: u64, abort_handle: AbortHandle) {
-        let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
-        if let Some(job) = jobs.get_mut(weight_id)
-            && job.generation == generation
-            && let DownloadJobState::Downloading { abort, .. } = &mut job.state
-        {
-            *abort = Some(abort_handle);
+        if let Some(active) = active_job_mut(&mut self.lock_jobs(), weight_id, generation) {
+            active.abort = Some(abort_handle);
         } else {
             abort_handle.abort();
         }
     }
 
-    /// Updates byte progress and transfer speed for the download job matching `(weight_id, generation)`,
-    /// ignoring stale updates from cancelled or superseded tasks.
-    ///
-    /// # Panics
-    /// Panics if the internal download jobs mutex is poisoned.
+    /// Updates byte progress and transfer speed for `(weight_id, generation)`, ignoring stale jobs.
     pub(crate) fn update_progress(
         &self,
         weight_id: &str,
@@ -736,28 +659,15 @@ impl WeightStore {
         total: Option<u64>,
         speed: u64,
     ) {
-        let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
-        if let Some(job) = jobs.get_mut(weight_id)
-            && job.generation == generation
-            && let DownloadJobState::Downloading {
-                downloaded_bytes,
-                total_bytes,
-                bytes_per_sec,
-                ..
-            } = &mut job.state
-        {
-            *downloaded_bytes = downloaded;
-            *total_bytes = total;
-            *bytes_per_sec = speed;
+        if let Some(active) = active_job_mut(&mut self.lock_jobs(), weight_id, generation) {
+            active.downloaded_bytes = downloaded;
+            active.total_bytes = total;
+            active.bytes_per_sec = speed;
         }
     }
 
-    /// Finalizes a download task for `(weight_id, generation)`: removes the job on success, records
-    /// a [`DownloadJobState::Failed`] state and cleans incomplete blobs on failure, or cleans
-    /// incomplete blobs if the job was superseded.
-    ///
-    /// # Panics
-    /// Panics if the internal download jobs mutex is poisoned.
+    /// Finalizes `(weight_id, generation)`: removes the job on success, marks `Failed` on error,
+    /// and cleans repo `.incomplete` blobs when no sibling download remains active.
     pub(crate) fn finish_download_job(
         &self,
         weight_id: &str,
@@ -765,105 +675,78 @@ impl WeightStore {
         generation: u64,
         result: Result<(), String>,
     ) {
-        // Update tracked job state under the lock, then clean `.incomplete` files only when no
-        // sibling download in the same repo remains active.
+        // Update tracked job state under the lock, then clean `.incomplete` files only when idle.
         let repo_ids = self.entry_ids_for_repo(repo);
         let should_cleanup = {
-            let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
+            let mut jobs = self.lock_jobs();
             let is_current = jobs
                 .get(weight_id)
                 .is_some_and(|job| job.generation == generation);
-            if !is_current {
-                !has_active_download_for_ids(&jobs, &repo_ids)
-            } else {
-                match result {
-                    Ok(()) => {
-                        jobs.remove(weight_id);
-                        false
-                    }
-                    Err(message) => {
-                        if let Some(job) = jobs.get_mut(weight_id) {
-                            job.state = DownloadJobState::Failed { message };
-                        }
-                        !has_active_download_for_ids(&jobs, &repo_ids)
-                    }
+            match (is_current, result) {
+                (true, Ok(())) => {
+                    jobs.remove(weight_id);
+                    false
                 }
+                (true, Err(message)) => {
+                    if let Some(job) = jobs.get_mut(weight_id) {
+                        job.state = DownloadJobState::Failed { message };
+                    }
+                    !has_active_download_for_ids(&jobs, &repo_ids)
+                }
+                (false, _) => !has_active_download_for_ids(&jobs, &repo_ids),
             }
         };
 
         if should_cleanup {
-            cleanup_repo_incomplete_files(&self.cache_dir, repo);
+            cleanup_blobs_incomplete(&repo_cache_dir(&self.cache_dir, repo));
         }
     }
 
-    /// Removes leftover `*.incomplete` blob files for `repo` only when no entry sharing `repo`
-    /// currently has an active download job.
+    /// Removes leftover `*.incomplete` blob files for `repo` when no entry sharing `repo` is active.
     fn cleanup_repo_incomplete_if_idle(&self, repo: &str) {
         let repo_ids = self.entry_ids_for_repo(repo);
-        let should_cleanup = {
-            let jobs = self.jobs.lock().expect("download jobs lock poisoned");
-            !has_active_download_for_ids(&jobs, &repo_ids)
-        };
-        if should_cleanup {
-            cleanup_repo_incomplete_files(&self.cache_dir, repo);
+        if !has_active_download_for_ids(&self.lock_jobs(), &repo_ids) {
+            cleanup_blobs_incomplete(&repo_cache_dir(&self.cache_dir, repo));
         }
     }
+}
 
-    /// Removes and returns any tracked download job for `weight_id`.
-    ///
-    /// # Panics
-    /// Panics if the internal download jobs mutex is poisoned.
-    fn remove_job(&self, weight_id: &str) -> Option<DownloadJob> {
-        self.jobs
-            .lock()
-            .expect("download jobs lock poisoned")
-            .remove(weight_id)
-    }
+/// Returns mutable access to the active download state matching `(weight_id, generation)`.
+fn active_job_mut<'a>(
+    jobs: &'a mut HashMap<String, DownloadJob>,
+    weight_id: &str,
+    generation: u64,
+) -> Option<&'a mut ActiveDownload> {
+    let job = jobs.get_mut(weight_id)?;
+    (job.generation == generation)
+        .then(|| job.state.as_downloading_mut())
+        .flatten()
+}
 
-    /// Clears any non-active (for example, failed) job entry for `weight_id` prior to file deletion.
-    ///
-    /// # Errors
-    /// Returns [`WeightError::Conflict`] if `weight_id` currently has a download in progress.
-    ///
-    /// # Panics
-    /// Panics if the internal download jobs mutex is poisoned.
-    fn remove_job_if_not_downloading(&self, weight_id: &str) -> Result<(), WeightError> {
-        let mut jobs = self.jobs.lock().expect("download jobs lock poisoned");
-        if jobs
-            .get(weight_id)
-            .is_some_and(|job| job.state.is_downloading())
-        {
-            return Err(WeightError::Conflict(
-                "Cancel the active download before deleting these weights.".to_string(),
-            ));
-        }
-        jobs.remove(weight_id);
-        Ok(())
-    }
+/// Returns `true` when `weight_id` has an active downloading job in `jobs`.
+fn is_job_downloading(jobs: &HashMap<String, DownloadJob>, weight_id: &str) -> bool {
+    jobs.get(weight_id)
+        .is_some_and(|job| job.state.is_downloading())
+}
+
+/// Returns `true` when any entry ID in `ids` currently has an active download job in `jobs`.
+fn has_active_download_for_ids(jobs: &HashMap<String, DownloadJob>, ids: &[String]) -> bool {
+    ids.iter().any(|id| is_job_downloading(jobs, id))
 }
 
 /// Computes the total on-disk size in bytes across all `files` inside `rev_dir`, returning `None`
 /// if any file is missing or unreadable.
 fn cached_files_total_size(rev_dir: &Path, files: &[String]) -> Option<u64> {
-    let mut total = 0u64;
-    for file in files {
+    files.iter().try_fold(0u64, |total, file| {
         let meta = std::fs::metadata(rev_dir.join(file)).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        total = total.saturating_add(meta.len());
-    }
-    Some(total)
+        meta.is_file().then(|| total.saturating_add(meta.len()))
+    })
 }
 
 /// Computes the Hugging Face cache directory path (`<cache_dir>/models--<owner>--<name>`) for a
 /// repository identifier.
 pub(crate) fn repo_cache_dir(cache_dir: &Path, repo: &str) -> PathBuf {
-    let folder = std::iter::once("models")
-        .chain(repo.split('/'))
-        .collect::<Vec<_>>()
-        .join("--");
-    cache_dir.join(folder)
+    cache_dir.join(format!("models--{}", repo.replace('/', "--")))
 }
 
 /// Removes snapshot pointer files matching `filename` across cached revisions of `repo`, then
@@ -881,7 +764,6 @@ fn delete_cached_file(cache_dir: &Path, repo: &str, filename: &str) -> Result<()
     // Remove snapshot pointers across all cached revisions and collect any referenced blob paths.
     let blobs_dir = std::fs::canonicalize(repo_dir.join("blobs")).ok();
     let mut candidate_blobs = Vec::new();
-
     for rev_entry in revisions.flatten() {
         let pointer = rev_entry.path().join(filename);
         if pointer.symlink_metadata().is_err() {
@@ -894,8 +776,9 @@ fn delete_cached_file(cache_dir: &Path, repo: &str, filename: &str) -> Result<()
         {
             candidate_blobs.push(resolved);
         }
-        std::fs::remove_file(&pointer)
-            .map_err(|err| WeightError::Internal(format!("Failed to delete cached weights: {err}")))?;
+        std::fs::remove_file(&pointer).map_err(|err| {
+            WeightError::Internal(format!("Failed to delete cached weights: {err}"))
+        })?;
     }
 
     // Delete underlying blobs only when no remaining snapshot revision still points to them.
@@ -906,13 +789,11 @@ fn delete_cached_file(cache_dir: &Path, repo: &str, filename: &str) -> Result<()
             })?;
         }
     }
-
     Ok(())
 }
 
 /// Returns `true` if any file remaining under `snapshots_dir` canonicalizes to `target_blob`.
 fn blob_is_referenced(snapshots_dir: &Path, target_blob: &Path) -> bool {
-    // Walk remaining snapshot revisions iteratively to check whether any symlink still targets blob.
     let mut stack = vec![snapshots_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -922,9 +803,7 @@ fn blob_is_referenced(snapshots_dir: &Path, target_blob: &Path) -> bool {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if let Ok(resolved) = std::fs::canonicalize(&path)
-                && resolved == target_blob
-            {
+            } else if std::fs::canonicalize(&path).is_ok_and(|resolved| resolved == target_blob) {
                 return true;
             }
         }
@@ -943,10 +822,22 @@ fn download_priority(state: &WeightDownloadState) -> u8 {
     }
 }
 
-/// Returns `true` when any entry ID in `ids` currently has an active download job in `jobs`.
-fn has_active_download_for_ids(jobs: &HashMap<String, DownloadJob>, ids: &[String]) -> bool {
-    ids.iter()
-        .any(|id| jobs.get(id).is_some_and(|job| job.state.is_downloading()))
+/// Returns `(repo, repo_dir)` pairs for all valid `models--<owner>--<name>` folders in `cache_dir`.
+fn cached_repo_dirs(cache_dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let folder = path.is_dir().then(|| path.file_name()?.to_str())??;
+            let (owner, name) = folder.strip_prefix("models--")?.split_once("--")?;
+            let repo = (!owner.is_empty() && !name.is_empty() && !name.contains('/'))
+                .then(|| format!("{owner}/{name}"))?;
+            Some((repo, path))
+        })
+        .collect()
 }
 
 /// Scans `cache_dir/models--<owner>--<name>` directories for cached GGUF weights outside `catalog`
@@ -956,64 +847,33 @@ fn discover_cached_dynamic_entries(
     catalog: &[CatalogWeight],
 ) -> HashMap<String, CatalogWeight> {
     let mut found = HashMap::new();
-    let Ok(repos) = std::fs::read_dir(cache_dir) else {
-        return found;
-    };
-
-    for repo_entry in repos.flatten() {
-        let repo_path = repo_entry.path();
-        if !repo_path.is_dir() {
+    for (repo, repo_path) in cached_repo_dirs(cache_dir) {
+        let mut seen = HashMap::new();
+        for rev_dir in snapshot_revision_dirs(&repo_path) {
+            collect_ggufs_in_snapshot(&rev_dir, &rev_dir, &mut seen);
+        }
+        if seen.is_empty() {
             continue;
         }
-        let Some(folder_name) = repo_path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(repo) = parse_cache_folder_repo(folder_name) else {
-            continue;
-        };
-
-        let raw_files = collect_cached_repo_ggufs(&repo_path);
-        if raw_files.is_empty() {
-            continue;
-        }
-
-        for grouped in group_gguf_entries(raw_files) {
+        for grouped in group_gguf_entries(seen.into_iter().collect()) {
             if catalog
                 .iter()
                 .any(|entry| entry.repo == repo && entry.files == grouped.files)
             {
                 continue;
             }
-            let id = deterministic_weight_id(&repo, &grouped.files, &grouped.quantization);
-            let name = custom_entry_display_name(&repo, None, &grouped.quantization);
-            found.insert(
-                id.clone(),
-                CatalogWeight {
-                    id,
-                    name,
-                    format: WeightsFormat::Gguf,
-                    parameters: String::new(),
-                    quantization: grouped.quantization,
-                    license: String::new(),
-                    repo: repo.clone(),
-                    files: grouped.files,
-                    size_bytes: grouped.size_bytes,
-                },
+            let entry = CatalogWeight::custom_gguf(
+                repo.clone(),
+                None,
+                grouped.quantization,
+                String::new(),
+                grouped.files,
+                grouped.size_bytes,
             );
+            found.insert(entry.id.clone(), entry);
         }
     }
-
     found
-}
-
-/// Decodes a Hugging Face cache directory name (`models--<owner>--<name>`) back into `owner/name`.
-fn parse_cache_folder_repo(folder: &str) -> Option<String> {
-    let rest = folder.strip_prefix("models--")?;
-    let (owner, name) = rest.split_once("--")?;
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
-        return None;
-    }
-    Some(format!("{owner}/{name}"))
 }
 
 /// Returns cached snapshot revision directories for `repo_dir` with `refs/main` first.
@@ -1023,34 +883,19 @@ fn snapshot_revision_dirs(repo_dir: &Path) -> Vec<PathBuf> {
 
     if let Ok(commit) = std::fs::read_to_string(repo_dir.join("refs").join("main")) {
         let commit = commit.trim();
-        if !commit.is_empty() {
-            let main_dir = snapshots_dir.join(commit);
-            if main_dir.is_dir() {
-                rev_dirs.push(main_dir);
-            }
+        let main_dir = snapshots_dir.join(commit);
+        if !commit.is_empty() && main_dir.is_dir() {
+            rev_dirs.push(main_dir);
         }
     }
-
     if let Ok(entries) = std::fs::read_dir(&snapshots_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for path in entries.flatten().map(|e| e.path()) {
             if path.is_dir() && !rev_dirs.contains(&path) {
                 rev_dirs.push(path);
             }
         }
     }
-
     rev_dirs
-}
-
-/// Collects cached `.gguf` relative paths and sizes from `repo_dir` (`refs/main` first, then any
-/// cached snapshot revision) without following directories outside the snapshot root.
-fn collect_cached_repo_ggufs(repo_dir: &Path) -> Vec<(String, u64)> {
-    let mut seen: HashMap<String, u64> = HashMap::new();
-    for rev_dir in snapshot_revision_dirs(repo_dir) {
-        collect_ggufs_in_snapshot(&rev_dir, &rev_dir, &mut seen);
-    }
-    seen.into_iter().collect()
 }
 
 /// Recursively collects `.gguf` files inside `dir`, storing normalized forward-slash paths relative
@@ -1059,68 +904,35 @@ fn collect_ggufs_in_snapshot(snapshot_root: &Path, dir: &Path, seen: &mut HashMa
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(sym_meta) = path.symlink_metadata() else {
-            continue;
-        };
-        if sym_meta.is_dir() {
+    for path in entries.flatten().map(|e| e.path()) {
+        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             collect_ggufs_in_snapshot(snapshot_root, &path, seen);
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(snapshot_root) else {
-            continue;
-        };
-        let rel_str = rel
-            .components()
-            .filter_map(|c| c.as_os_str().to_str())
-            .collect::<Vec<_>>()
-            .join("/");
-        if rel_str.to_ascii_lowercase().ends_with(".gguf") {
-            seen.entry(rel_str).or_insert(meta.len());
-        }
-    }
-}
-
-/// Removes leftover `*.incomplete` temporary files for every repository in `catalog` and any
-/// cached `models--*` repository under `cache_dir`.
-fn cleanup_all_incomplete_files(cache_dir: &Path, catalog: &[CatalogWeight]) {
-    for entry in catalog {
-        cleanup_repo_incomplete_files(cache_dir, &entry.repo);
-    }
-    let Ok(entries) = std::fs::read_dir(cache_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir()
-            && let Some(folder) = path.file_name().and_then(|n| n.to_str())
-            && let Some(repo) = parse_cache_folder_repo(folder)
+        } else if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+            && let Ok(rel) = path.strip_prefix(snapshot_root)
         {
-            cleanup_repo_incomplete_files(cache_dir, &repo);
+            let rel_str = rel
+                .components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_str.to_ascii_lowercase().ends_with(".gguf") {
+                seen.entry(rel_str).or_insert(meta.len());
+            }
         }
     }
 }
 
-/// Removes leftover `*.incomplete` blob files inside `repo`'s `blobs/` cache folder, silently
-/// ignoring missing directories or per-file removal errors.
-fn cleanup_repo_incomplete_files(cache_dir: &Path, repo: &str) {
-    let blobs_dir = repo_cache_dir(cache_dir, repo).join("blobs");
-    let Ok(entries) = std::fs::read_dir(blobs_dir) else {
+/// Removes leftover `*.incomplete` files inside `repo_dir/blobs`, ignoring missing folders/errors.
+fn cleanup_blobs_incomplete(repo_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(repo_dir.join("blobs")) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in entries.flatten().map(|e| e.path()) {
         if path.is_file()
             && path
                 .file_name()
-                .and_then(|name| name.to_str())
+                .and_then(|n| n.to_str())
                 .is_some_and(|name| name.ends_with(".incomplete"))
         {
             let _ = std::fs::remove_file(path);

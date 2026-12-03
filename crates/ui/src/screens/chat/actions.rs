@@ -1,10 +1,31 @@
 use futures::StreamExt;
-use gpui::{Context, Focusable, Window};
-use protocol::{SendConversationMessageRequest, SettingsPatch, StreamEvent};
+use gpui::{Context, Window};
+use protocol::{Conversation, SendConversationMessageRequest, SettingsPatch, StreamEvent};
 
-use crate::{client, state::ActivePage};
+use crate::client;
 
-use super::super::shell::{ActiveStream, AppShell};
+use super::super::shell::{ActiveStream, AppShell, focus_input};
+
+/// Persists `conversation_id` as `active_conversation_id` via `PATCH /api/settings`.
+async fn persist_active_conversation(base_url: &str, conversation_id: String) {
+    let _ = client::patch_settings(
+        base_url,
+        SettingsPatch {
+            active_conversation_id: Some(Some(conversation_id)),
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
+/// Creates a new saved conversation and persists it as `active_conversation_id` on success.
+async fn create_and_persist_conversation(base_url: String) -> Result<Conversation, String> {
+    let result = client::create_conversation(&base_url, None).await;
+    if let Ok(conv) = &result {
+        persist_active_conversation(&base_url, conv.id.clone()).await;
+    }
+    result
+}
 
 impl AppShell {
     /// Returns whether the sidebar rail (desktop) or overlay drawer (narrow) is currently visible.
@@ -28,20 +49,16 @@ impl AppShell {
 
     /// Fetches `GET /api/conversations` and triggers initial active conversation restore on startup.
     pub(in crate::screens) fn refresh_conversations(&mut self, cx: &mut Context<Self>) {
-        self.conversations_refresh_gen = self.conversations_refresh_gen.wrapping_add(1);
-        let request_gen = self.conversations_refresh_gen;
         let base_url = self.api_base_url.clone();
-        self._conversations_refresh_task = Some(cx.spawn(async move |this, cx| {
-            let result = client::fetch_conversations(&base_url).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.conversations_refresh_gen != request_gen {
-                    return;
-                }
+        self.spawn_in_slot(
+            |s| &mut s.conversations_refresh,
+            async move { client::fetch_conversations(&base_url).await },
+            |view, result, cx| {
                 view.conversations.apply_list(result);
                 view.try_restore_initial_conversation(cx);
-                cx.notify();
-            });
-        }));
+            },
+            cx,
+        );
     }
 
     /// Loads full conversation history for `id`, optionally persisting `active_conversation_id`.
@@ -52,49 +69,30 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         // Abort any active stream and advance generations so stale responses cannot overwrite state.
-        self.initial_conversation_hydrated = true;
-        self.pending_url_conversation_id = None;
-        self.stream_gen = self.stream_gen.wrapping_add(1);
-        self.active_stream = None;
-        self.creating_conversation = false;
-        self.conversation_detail_gen = self.conversation_detail_gen.wrapping_add(1);
-        let detail_gen = self.conversation_detail_gen;
+        self.reset_chat_session();
         self.conversations.active_id = Some(id.clone());
-        self.conversations.renaming_id = None;
         cx.notify();
 
         let base_url = self.api_base_url.clone();
-        self._conversation_detail_task = Some(cx.spawn(async move |this, cx| {
-            // Fetch the conversation messages and optionally persist it as active in SQLite.
-            let result = client::fetch_conversation(&base_url, &id).await;
-            if persist_active && result.is_ok() {
-                let _ = client::patch_settings(
-                    &base_url,
-                    SettingsPatch {
-                        active_conversation_id: Some(Some(id.clone())),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            }
-            // Hydrate ChatState with the loaded messages if this request is still current.
-            let _ = this.update(cx, |view, cx| {
-                if view.conversation_detail_gen != detail_gen {
-                    return;
+        self.spawn_in_slot(
+            |s| &mut s.conversation_detail,
+            async move {
+                let result = client::fetch_conversation(&base_url, &id).await;
+                if persist_active && result.is_ok() {
+                    persist_active_conversation(&base_url, id).await;
                 }
-                match result {
-                    Ok(conversation) => {
-                        view.conversations.upsert_conversation(&conversation);
-                        view.conversations.active_id = Some(conversation.id.clone());
-                        view.state.hydrate_conversation(&conversation);
-                    }
-                    Err(err) => {
-                        view.state.error = Some(err);
-                    }
+                result
+            },
+            |view, result, _| match result {
+                Ok(conversation) => {
+                    view.conversations.upsert_conversation(&conversation);
+                    view.conversations.active_id = Some(conversation.id.clone());
+                    view.state.hydrate_conversation(&conversation);
                 }
-                cx.notify();
-            });
-        }));
+                Err(err) => view.state.error = Some(err),
+            },
+            cx,
+        );
     }
 
     /// Selects an existing conversation from the sidebar, closes any narrow drawer, and focuses
@@ -106,19 +104,23 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.narrow_drawer_open = false;
-        let focus = self.input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        focus_input(&self.input, window, cx);
         if self.conversations.active_id.as_deref() == Some(id.as_str()) && !self.state.streaming {
-            if self.page == ActivePage::Chat {
-                self.sync_browser_route(true);
-            }
+            self.sync_chat_route(true);
             cx.notify();
             return;
         }
         self.load_conversation_by_id(id, true, cx);
-        if self.page == ActivePage::Chat {
-            self.sync_browser_route(false);
-        }
+        self.sync_chat_route(false);
+    }
+
+    /// Inserts a newly created conversation into sidebar state, makes it active, and updates URL.
+    fn activate_created_conversation(&mut self, conv: &Conversation) -> String {
+        let id = conv.id.clone();
+        self.conversations.upsert_conversation(conv);
+        self.conversations.active_id = Some(id.clone());
+        self.sync_chat_route(false);
+        id
     }
 
     /// Creates a new saved conversation via `POST /api/conversations`, switches to it, persists it
@@ -128,58 +130,32 @@ impl AppShell {
         if self.creating_conversation {
             return;
         }
+        self.reset_chat_session();
         self.creating_conversation = true;
-        self.initial_conversation_hydrated = true;
-        self.pending_url_conversation_id = None;
-        self.stream_gen = self.stream_gen.wrapping_add(1);
-        self.active_stream = None;
         self.narrow_drawer_open = false;
-        self.conversations.renaming_id = None;
         self.state.clear();
-        self.conversation_detail_gen = self.conversation_detail_gen.wrapping_add(1);
-        let detail_gen = self.conversation_detail_gen;
 
-        let focus = self.input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        focus_input(&self.input, window, cx);
         cx.notify();
 
         // Create the new conversation in SQLite and persist it as the active conversation ID.
         let base_url = self.api_base_url.clone();
-        self._conversation_detail_task = Some(cx.spawn(async move |this, cx| {
-            let result = client::create_conversation(&base_url, None).await;
-            if let Ok(conv) = &result {
-                let _ = client::patch_settings(
-                    &base_url,
-                    SettingsPatch {
-                        active_conversation_id: Some(Some(conv.id.clone())),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            }
-            // Insert the created conversation into the sidebar and refresh Settings counts.
-            let _ = this.update(cx, |view, cx| {
+        self.spawn_in_slot(
+            |s| &mut s.conversation_detail,
+            create_and_persist_conversation(base_url),
+            |view, result, cx| {
                 view.creating_conversation = false;
-                if view.conversation_detail_gen != detail_gen {
-                    return;
-                }
                 match result {
                     Ok(conv) => {
-                        view.conversations.upsert_conversation(&conv);
-                        view.conversations.active_id = Some(conv.id.clone());
+                        view.activate_created_conversation(&conv);
                         view.state.hydrate_conversation(&conv);
-                        if view.page == ActivePage::Chat {
-                            view.sync_browser_route(false);
-                        }
                         view.refresh_settings_counts(cx);
                     }
-                    Err(err) => {
-                        view.conversations.error = Some(err);
-                    }
+                    Err(err) => view.conversations.error = Some(err),
                 }
-                cx.notify();
-            });
-        }));
+            },
+            cx,
+        );
     }
 
     /// Enters inline rename mode for conversation `id` and focuses `rename_input` prefilled with
@@ -195,8 +171,7 @@ impl AppShell {
         self.rename_input.update(cx, |input, cx| {
             input.set_text(current_title, window, cx);
         });
-        let focus = self.rename_input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        focus_input(&self.rename_input, window, cx);
         cx.notify();
     }
 
@@ -207,8 +182,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.conversations.renaming_id = None;
-        let focus = self.input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        focus_input(&self.input, window, cx);
         cx.notify();
     }
 
@@ -223,8 +197,7 @@ impl AppShell {
             return;
         };
         let title = self.rename_input.read(cx).text().trim().to_string();
-        let focus = self.input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        focus_input(&self.input, window, cx);
         if title.is_empty() {
             cx.notify();
             return;
@@ -236,7 +209,7 @@ impl AppShell {
         self._conversation_mutation_task = Some(cx.spawn(async move |this, cx| {
             let result = client::rename_conversation(&base_url, &id, title).await;
             let _ = this.update(cx, |view, cx| {
-                view.conversations_refresh_gen = view.conversations_refresh_gen.wrapping_add(1);
+                view.conversations_refresh.invalidate();
                 match result {
                     Ok(conv) => view.conversations.upsert_conversation(&conv),
                     Err(err) => view.conversations.error = Some(err),
@@ -263,8 +236,7 @@ impl AppShell {
         // Stop streaming and clear the visible thread right away if deleting the active chat.
         let was_active = self.conversations.active_id.as_deref() == Some(id.as_str());
         if was_active {
-            self.stream_gen = self.stream_gen.wrapping_add(1);
-            self.active_stream = None;
+            self.cancel_active_stream();
             self.state.clear();
         }
         let base_url = self.api_base_url.clone();
@@ -273,7 +245,7 @@ impl AppShell {
             let result = client::delete_conversation(&base_url, &id).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.deleting_conversation_id = None;
-                view.conversations_refresh_gen = view.conversations_refresh_gen.wrapping_add(1);
+                view.conversations_refresh.invalidate();
                 match result {
                     Ok(()) => {
                         view.conversations.remove(&id);
@@ -284,12 +256,9 @@ impl AppShell {
                             {
                                 view.load_conversation_by_id(next_id, true, cx);
                             } else {
-                                let focus = view.input.read(cx).focus_handle(cx);
-                                window.focus(&focus, cx);
+                                focus_input(&view.input, window, cx);
                             }
-                            if view.page == ActivePage::Chat {
-                                view.sync_browser_route(true);
-                            }
+                            view.sync_chat_route(true);
                         }
                     }
                     Err(err) => view.conversations.error = Some(err),
@@ -329,47 +298,23 @@ impl AppShell {
         }
 
         // First prompt with no active conversation: create a saved conversation first, then stream.
-        self.conversation_detail_gen = self.conversation_detail_gen.wrapping_add(1);
-        let detail_gen = self.conversation_detail_gen;
+        self.creating_conversation = false;
         let base_url = self.api_base_url.clone();
-        let create_task = cx.spawn(async move |this, cx| {
-            match client::create_conversation(&base_url, None).await {
+        self.spawn_in_slot(
+            |s| &mut s.conversation_detail,
+            create_and_persist_conversation(base_url),
+            move |view, result, cx| match result {
                 Ok(conv) => {
-                    let _ = client::patch_settings(
-                        &base_url,
-                        SettingsPatch {
-                            active_conversation_id: Some(Some(conv.id.clone())),
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                    let conv_id = conv.id.clone();
-                    let _ = this.update(cx, |view, cx| {
-                        if view.conversation_detail_gen != detail_gen {
-                            return;
-                        }
-                        view.conversations.upsert_conversation(&conv);
-                        view.conversations.active_id = Some(conv_id.clone());
-                        if view.page == ActivePage::Chat {
-                            view.sync_browser_route(false);
-                        }
-                        view.begin_conversation_stream(conv_id, request, cx);
-                        cx.notify();
-                    });
+                    let conv_id = view.activate_created_conversation(&conv);
+                    view.begin_conversation_stream(conv_id, request, cx);
                 }
                 Err(err) => {
-                    let _ = this.update(cx, |view, cx| {
-                        if view.conversation_detail_gen != detail_gen {
-                            return;
-                        }
-                        view.state.apply_stream_event(StreamEvent::Error(err));
-                        view.active_stream = None;
-                        cx.notify();
-                    });
+                    view.state.apply_stream_event(StreamEvent::Error(err));
+                    view.active_stream = None;
                 }
-            }
-        });
-        self._conversation_detail_task = Some(create_task);
+            },
+            cx,
+        );
     }
 
     /// Opens the SSE stream for `POST /api/conversations/{conversation_id}/messages`, forwarding
@@ -401,9 +346,7 @@ impl AppShell {
                         }
                         view.state.apply_stream_event(event);
                         if !view.state.streaming {
-                            view.active_stream = None;
-                            view.refresh_conversations(cx);
-                            view.refresh_settings_counts(cx);
+                            view.finish_stream_refresh(cx);
                         }
                         cx.notify();
                         true
@@ -422,9 +365,7 @@ impl AppShell {
                     if view.state.streaming {
                         view.state.apply_stream_event(StreamEvent::Done);
                     }
-                    view.active_stream = None;
-                    view.refresh_conversations(cx);
-                    view.refresh_settings_counts(cx);
+                    view.finish_stream_refresh(cx);
                     cx.notify();
                 });
             }
@@ -436,14 +377,19 @@ impl AppShell {
         });
     }
 
+    /// Clears the active stream handle and refreshes sidebar summaries and storage counts.
+    fn finish_stream_refresh(&mut self, cx: &mut Context<Self>) {
+        self.active_stream = None;
+        self.refresh_conversations(cx);
+        self.refresh_settings_counts(cx);
+    }
+
     /// Cancels any active chat stream by dropping its [`AbortGuard`](crate::client::AbortGuard),
     /// preserves received tokens, and refreshes saved conversation summaries.
     pub(super) fn stop_streaming(&mut self, cx: &mut Context<Self>) {
-        self.stream_gen = self.stream_gen.wrapping_add(1);
-        self.active_stream = None;
+        self.cancel_active_stream();
         self.state.stop_streaming();
-        self.refresh_conversations(cx);
-        self.refresh_settings_counts(cx);
+        self.finish_stream_refresh(cx);
         cx.notify();
     }
 }

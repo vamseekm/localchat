@@ -3,6 +3,14 @@ use std::path::PathBuf;
 use inference::{InferenceEngine, LlamaCppEngine, WeightsTarget};
 use protocol::{ChatMessage, EngineStatus, GenerationParams, Role, WeightsFormat};
 
+fn gguf_target(name: &str, path: impl Into<PathBuf>) -> WeightsTarget {
+    WeightsTarget {
+        name: name.to_string(),
+        format: WeightsFormat::Gguf,
+        path: path.into(),
+    }
+}
+
 #[tokio::test]
 async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
     let engine = LlamaCppEngine::new();
@@ -20,11 +28,7 @@ async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
     assert!(chat_err.is_err());
 
     let missing = engine
-        .load_weights(WeightsTarget {
-            name: "Missing".to_string(),
-            format: WeightsFormat::Gguf,
-            path: PathBuf::from("/nonexistent/weights.gguf"),
-        })
+        .load_weights(gguf_target("Missing", "/nonexistent/weights.gguf"))
         .await;
     assert!(missing.is_err());
     assert_eq!(engine.status().status, EngineStatus::Unloaded);
@@ -33,11 +37,7 @@ async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
     let fake_gguf = dir.path().join("broken.gguf");
     std::fs::write(&fake_gguf, b"not-a-real-gguf-file").unwrap();
     let invalid = engine
-        .load_weights(WeightsTarget {
-            name: "Broken (GGUF)".to_string(),
-            format: WeightsFormat::Gguf,
-            path: fake_gguf,
-        })
+        .load_weights(gguf_target("Broken (GGUF)", fake_gguf))
         .await;
     assert!(invalid.is_err());
 
@@ -48,11 +48,7 @@ async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
 
     // Invalid target path must not overwrite the previously recorded engine status.
     let missing_after_fail = engine
-        .load_weights(WeightsTarget {
-            name: "Missing After Fail".to_string(),
-            format: WeightsFormat::Gguf,
-            path: PathBuf::from("/nonexistent/other.gguf"),
-        })
+        .load_weights(gguf_target("Missing After Fail", "/nonexistent/other.gguf"))
         .await;
     assert!(missing_after_fail.is_err());
     assert_eq!(engine.status().weights_name, "Broken (GGUF)");
