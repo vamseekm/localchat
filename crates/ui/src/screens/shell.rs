@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use futures::StreamExt;
 use gpui::{
     Context, Entity, FocusHandle, Focusable, Subscription, Task, Window, div, prelude::*, rgb,
 };
 use protocol::EngineStatus;
 
 use crate::{
+    browser,
     client::{self, AbortGuard},
     input::{PromptInput, PromptInputEvent},
     state::{
-        ActivePage, ChatState, ConnectionState, ConversationsState, LoadStatus, SettingsState,
-        WeightsSearchState, WeightsState,
+        ActivePage, AppRoute, ChatState, ConnectionState, ConversationsState, LoadStatus,
+        SettingsState, WeightsSearchState, WeightsState,
     },
     theme,
 };
@@ -37,7 +39,10 @@ pub struct AppShell {
     pub(super) rename_input: Entity<PromptInput>,
     pub(super) system_prompt_input: Entity<PromptInput>,
     pub(super) weights_search_input: Entity<PromptInput>,
-    initial_conversation_hydrated: bool,
+    pub(super) initial_conversation_hydrated: bool,
+    pub(super) pending_url_conversation_id: Option<String>,
+    _popstate_guard: Option<browser::PopStateGuard>,
+    _route_listener_task: Option<Task<()>>,
     pub(super) active_stream: Option<ActiveStream>,
     pub(super) stream_gen: u64,
     weights_status_gen: u64,
@@ -81,9 +86,55 @@ impl AppShell {
             )
         });
 
-        // Focus the chat composer on startup so users can type right away.
-        let input_focus = input.read(cx).focus_handle(cx);
-        window.focus(&input_focus, cx);
+        // Resolve the starting page and optional conversation ID from the browser URL (wasm32).
+        let (initial_route, needs_replace) = match browser::current_path() {
+            Some(raw_path) => AppRoute::from_path(&raw_path),
+            None => (
+                AppRoute::Chat {
+                    conversation_id: None,
+                },
+                false,
+            ),
+        };
+        let initial_page = initial_route.page();
+        let pending_url_conversation_id = initial_route.conversation_id().map(str::to_string);
+        if needs_replace {
+            browser::replace_path(&initial_route.path());
+        }
+        browser::set_document_title(initial_route.document_title());
+
+        // Focus the active screen's primary input on startup when landing on Chat or Weights.
+        match initial_page {
+            ActivePage::Chat => {
+                let focus = input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            ActivePage::Weights => {
+                let focus = weights_search_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            ActivePage::Settings => {}
+        }
+
+        // Listen for browser Back/Forward history navigation on wasm32.
+        let (popstate_guard, route_listener_task) = match browser::listen_popstate() {
+            Some((mut rx, guard)) => {
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    while let Some(raw_path) = rx.next().await {
+                        let alive = this
+                            .update_in(cx, |view, window, cx| {
+                                view.apply_browser_path(&raw_path, window, cx);
+                            })
+                            .is_ok();
+                        if !alive {
+                            return;
+                        }
+                    }
+                });
+                (Some(guard), Some(task))
+            }
+            None => (None, None),
+        };
 
         // Subscribe to Enter/Escape events across all text inputs.
         let prompt_sub = cx.subscribe_in(
@@ -120,7 +171,7 @@ impl AppShell {
         );
 
         let mut shell = Self {
-            page: ActivePage::Chat,
+            page: initial_page,
             state: ChatState::default(),
             weights: WeightsState::default(),
             weights_search: WeightsSearchState::default(),
@@ -133,6 +184,9 @@ impl AppShell {
             system_prompt_input,
             weights_search_input,
             initial_conversation_hydrated: false,
+            pending_url_conversation_id,
+            _popstate_guard: popstate_guard,
+            _route_listener_task: route_listener_task,
             active_stream: None,
             stream_gen: 0,
             weights_status_gen: 0,
@@ -173,7 +227,7 @@ impl AppShell {
     }
 
     /// Switches between [`ActivePage::Chat`], [`ActivePage::Weights`], and [`ActivePage::Settings`],
-    /// restoring focus and refreshing backend state for the selected page.
+    /// pushing the new canonical browser URL and refreshing backend state for the selected page.
     pub(super) fn set_page(
         &mut self,
         page: ActivePage,
@@ -183,6 +237,13 @@ impl AppShell {
         if self.page == page {
             return;
         }
+        self.activate_page(page, window, cx);
+        self.sync_browser_route(false);
+    }
+
+    /// Updates the active page, dismisses any narrow drawer, restores composer focus on Chat, and
+    /// refreshes data for `page` without mutating browser history.
+    fn activate_page(&mut self, page: ActivePage, window: &mut Window, cx: &mut Context<Self>) {
         // Switch active tab and dismiss any open narrow drawer before refreshing target page data.
         self.page = page;
         self.narrow_drawer_open = false;
@@ -202,6 +263,82 @@ impl AppShell {
                 self.refresh_weights(cx);
                 self.refresh_settings(window, cx);
             }
+        }
+        cx.notify();
+    }
+
+    /// Synchronizes the browser URL and document title with the current active page and active
+    /// conversation, using `replaceState` when `replace` is `true` or `pushState` otherwise.
+    pub(super) fn sync_browser_route(&self, replace: bool) {
+        let route = AppRoute::for_page(self.page, self.conversations.active_id.as_deref());
+        let path = route.path();
+        if replace {
+            browser::replace_path(&path);
+        } else {
+            browser::push_path(&path);
+        }
+        browser::set_document_title(route.document_title());
+    }
+
+    /// Applies a browser `popstate` pathname without pushing a duplicate history entry.
+    fn apply_browser_path(
+        &mut self,
+        raw_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (route, needs_replace) = AppRoute::from_path(raw_path);
+        if needs_replace {
+            browser::replace_path(&route.path());
+        }
+        browser::set_document_title(route.document_title());
+
+        let target_page = route.page();
+        if self.page != target_page {
+            self.activate_page(target_page, window, cx);
+        }
+
+        // Sync conversation selection when Back/Forward targets /chat or /chat/{id}.
+        if let AppRoute::Chat { conversation_id } = route {
+            match conversation_id {
+                Some(id) if self.conversations.active_id.as_deref() != Some(id.as_str()) => {
+                    if self.conversations.load_status != LoadStatus::Loaded {
+                        self.pending_url_conversation_id = Some(id);
+                    } else if self.conversations.items.iter().any(|item| item.id == id) {
+                        self.load_conversation_by_id(id, false, cx);
+                    } else {
+                        self.handle_missing_url_conversation(cx);
+                    }
+                }
+                None if self.conversations.active_id.is_some() => {
+                    self.clear_active_conversation(None);
+                }
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cancels any active stream or conversation fetch and clears the active chat thread,
+    /// optionally showing `error` in the chat error banner.
+    fn clear_active_conversation(&mut self, error: Option<String>) {
+        self.initial_conversation_hydrated = true;
+        self.pending_url_conversation_id = None;
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        self.active_stream = None;
+        self.conversation_detail_gen = self.conversation_detail_gen.wrapping_add(1);
+        self.conversations.active_id = None;
+        self.conversations.renaming_id = None;
+        self.state.clear();
+        self.state.error = error;
+    }
+
+    /// Clears chat selection, shows a clear error banner, and normalizes the URL to `/chat` when a
+    /// requested `/chat/{id}` conversation does not exist.
+    fn handle_missing_url_conversation(&mut self, cx: &mut Context<Self>) {
+        self.clear_active_conversation(Some("Conversation not found.".to_string()));
+        if self.page == ActivePage::Chat {
+            self.sync_browser_route(true);
         }
         cx.notify();
     }
@@ -241,8 +378,8 @@ impl AppShell {
         }));
     }
 
-    /// Loads the saved `active_conversation_id` (or the most recent conversation) once on startup
-    /// after both settings and conversation summaries have loaded.
+    /// Loads the URL-requested conversation (if present), or the saved `active_conversation_id` /
+    /// most recent conversation once on startup after both settings and conversations have loaded.
     pub(super) fn try_restore_initial_conversation(&mut self, cx: &mut Context<Self>) {
         // Wait until both settings and the conversation list have loaded once on startup.
         if self.initial_conversation_hydrated
@@ -252,6 +389,16 @@ impl AppShell {
             return;
         }
         self.initial_conversation_hydrated = true;
+
+        // Honor a direct /chat/{id} startup URL before falling back to saved settings.
+        if let Some(requested_id) = self.pending_url_conversation_id.take() {
+            if self.conversations.items.iter().any(|item| item.id == requested_id) {
+                self.load_conversation_by_id(requested_id, false, cx);
+            } else {
+                self.handle_missing_url_conversation(cx);
+            }
+            return;
+        }
 
         // Prefer the saved active_conversation_id if it still exists, otherwise open the latest chat.
         let target_id = self
@@ -265,6 +412,10 @@ impl AppShell {
 
         if let Some(id) = target_id {
             self.load_conversation_by_id(id, false, cx);
+            // Update the Chat URL in place without overwriting /weights or /settings on direct load.
+            if self.page == ActivePage::Chat {
+                self.sync_browser_route(true);
+            }
         }
     }
 

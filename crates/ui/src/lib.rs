@@ -5,6 +5,7 @@
 //! and [`state`] modules.
 
 mod app;
+mod browser;
 pub mod client;
 mod components;
 pub mod input;

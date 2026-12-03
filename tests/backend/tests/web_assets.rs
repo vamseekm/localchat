@@ -54,12 +54,27 @@ async fn serves_embedded_web_assets_with_gzip_mime_types_and_spa_fallback() {
         Some("application/wasm")
     );
 
-    let fallback = client
-        .get(format!("{backend_url}/weights"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(fallback.status(), StatusCode::OK);
-    assert!(fallback.headers().get("cross-origin-embedder-policy").is_none());
-    assert!(fallback.text().await.unwrap().contains("embedded-lchat"));
+    for route in ["/chat", "/chat/conv-123", "/weights", "/weights/", "/settings"] {
+        let fallback = client
+            .get(format!("{backend_url}{route}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK, "route {route} should serve index.html");
+        assert!(fallback.headers().get("cross-origin-embedder-policy").is_none());
+        assert!(fallback.text().await.unwrap().contains("embedded-lchat"));
+    }
+
+    for missing in ["/api/nonexistent", "/api", "/missing.js", "/chat/missing.wasm"] {
+        let resp = client
+            .get(format!("{backend_url}{missing}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "missing path {missing} should return 404 instead of index.html"
+        );
+    }
 }

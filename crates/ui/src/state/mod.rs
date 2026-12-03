@@ -13,7 +13,7 @@ mod weights;
 
 pub use chat::{ChatState, ConnectionState, DisplayMessage};
 pub use conversations::{ConversationGroup, ConversationsState, current_unix_ms};
-pub use navigation::{ActivePage, LoadStatus};
+pub use navigation::{ActivePage, AppRoute, LoadStatus};
 pub use settings::{SettingsSaveState, SettingsState, ToggleSettingField};
 pub use thinking::{ThinkingPreview, thinking_tail_preview};
 pub use weights::{

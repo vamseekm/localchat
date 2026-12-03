@@ -40,7 +40,8 @@ impl WebAssets {
 
 /// Resolves `raw_path` against `assets`, falling back to `index.html` for SPA client routes.
 ///
-/// Returns `404 Not Found` if neither the requested asset nor `index.html` exists in `assets`.
+/// Returns `404 Not Found` for unknown `/api/*` paths, missing static filenames with extensions,
+/// or when neither the requested asset nor `index.html` exists in `assets`.
 fn serve_embedded_asset(
     assets: &'static [(&'static str, &'static [u8])],
     raw_path: &str,
@@ -53,11 +54,12 @@ fn serve_embedded_asset(
         trimmed
     };
 
-    // Match the exact embedded file or fall back to index.html for client-side SPA routes.
-    let selected = assets
-        .iter()
-        .find(|(path, _)| *path == lookup)
-        .or_else(|| assets.iter().find(|(path, _)| *path == "index.html"));
+    // Match the exact embedded file first, or fall back to index.html only for SPA page routes.
+    let selected = assets.iter().find(|(path, _)| *path == lookup).or_else(|| {
+        should_fallback_to_index(lookup)
+            .then(|| assets.iter().find(|(path, _)| *path == "index.html"))
+            .flatten()
+    });
 
     let Some((path, bytes)) = selected else {
         return StatusCode::NOT_FOUND.into_response();
@@ -73,4 +75,15 @@ fn serve_embedded_asset(
         *bytes,
     )
         .into_response()
+}
+
+/// Returns `true` when an unmatched `lookup` path is an SPA page route eligible for `index.html`
+/// fallback, excluding `/api/*` endpoints and missing static asset filenames.
+fn should_fallback_to_index(lookup: &str) -> bool {
+    let normalized = lookup.trim_end_matches('/');
+    if normalized == "api" || normalized.starts_with("api/") {
+        return false;
+    }
+    let last_segment = normalized.rsplit('/').next().unwrap_or("");
+    !last_segment.contains('.')
 }

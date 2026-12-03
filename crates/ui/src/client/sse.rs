@@ -41,14 +41,16 @@ impl SseChunkParser {
     }
 }
 
-/// Builds a request URL from `base_url` and `path`, returning a relative path without a leading
-/// slash for same-origin browser requests when `base_url` is empty.
+/// Builds a request URL from `base_url` and `path`, returning a root-relative path with a leading
+/// slash for same-origin browser requests when `base_url` is empty so nested page routes resolve
+/// API calls against `/api/*`.
 pub fn endpoint_url(base_url: &str, path: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
+    let normalized = path.trim_start_matches('/');
     if trimmed.is_empty() {
-        path.trim_start_matches('/').to_string()
+        format!("/{normalized}")
     } else {
-        format!("{trimmed}{path}")
+        format!("{trimmed}/{normalized}")
     }
 }
 

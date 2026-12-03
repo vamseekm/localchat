@@ -25,11 +25,11 @@ verify: test check licenses
 
 # Build the GPUI WebAssembly bundle into crates/ui/dist/.
 web-build:
-    cd crates/ui && trunk build --no-sri --public-url ./
+    cd crates/ui && trunk build --no-sri --public-url /
 
 # Build an optimized release GPUI WebAssembly bundle into crates/ui/dist/.
 web-build-release:
-    cd crates/ui && trunk build --release --no-sri --public-url ./
+    cd crates/ui && trunk build --release --no-sri --public-url /
 
 # Build the self-contained release server binary (embeds the GPUI WASM bundle and GGUF inference).
 build-release: web-build-release

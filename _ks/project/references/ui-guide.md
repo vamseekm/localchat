@@ -36,7 +36,8 @@ Used by `crates/ui/src/screens/chat/view.rs` and `crates/ui/src/state/thinking.r
 - **Keyboard, async state, and interaction**:
   - Initial fetches track explicit `LoadStatus` (`Loading`, `Loaded`, `Failed`) so first-load failures show clear unavailable/error text instead of infinite `"Loading..."` indicators.
   - Read refreshes and user mutations use separate task slots with request generation checks and double-submit guards so switching tabs never cancels in-flight weight loads or settings saves.
-  - `PromptInput` receives focus on startup, on click, after creating or selecting a conversation, and when switching back to `Chat`.
+  - `PromptInput` receives focus on startup (Chat composer on `/chat` or `/chat/{id}`, Weights search input on `/weights`), on click, after creating or selecting a conversation, and when switching back to `Chat` or `Weights`.
+  - Browser URLs map 1:1 to pages and conversations (`/chat`, `/chat/{id}`, `/weights`, `/settings`), normalizing `/` and trailing slashes via `replaceState`, pushing in-app navigation via `pushState`, and restoring page/chat state on reload and browser Back/Forward (`popstate`).
   - `Enter` submits non-blank prompts (auto-creating a saved conversation when none exists), saves inline conversation renames, or saves Settings when focused in the system prompt field; `Escape` cancels inline rename.
   - `Stop` aborts the active SSE stream immediately (`AbortGuard`) while preserving partial tokens both in UI and in SQLite.
   - Switching conversations aborts any active stream cleanly before hydrating the target thread so tokens never bleed across conversations.

@@ -8,9 +8,9 @@ use ui::{
     client::{SseChunkParser, endpoint_url},
     input::prompt_key_bindings,
     state::{
-        ChatState, ConnectionState, ConversationsState, GroupDetailState, HubSearchStatus,
-        LoadStatus, SettingsSaveState, SettingsState, ToggleSettingField, WeightAction,
-        WeightSummary, WeightsSearchState, WeightsState, card_source_repo,
+        ActivePage, AppRoute, ChatState, ConnectionState, ConversationsState, GroupDetailState,
+        HubSearchStatus, LoadStatus, SettingsSaveState, SettingsState, ToggleSettingField,
+        WeightAction, WeightSummary, WeightsSearchState, WeightsState, card_source_repo,
         download_progress_percent, format_bytes, format_compact_count, format_context_length,
         format_group_publishers, format_speed, primary_group_repo, thinking_tail_preview,
     },
@@ -605,11 +605,90 @@ fn parses_split_sse_chunks_across_boundaries() {
 
 #[test]
 fn builds_same_origin_and_absolute_endpoint_urls() {
-    assert_eq!(endpoint_url("", "/api/weights/status"), "api/weights/status");
+    assert_eq!(endpoint_url("", "/api/weights/status"), "/api/weights/status");
+    assert_eq!(endpoint_url("", "api/weights/status"), "/api/weights/status");
     assert_eq!(
         endpoint_url("http://127.0.0.1:8080/", "/api/chat"),
         "http://127.0.0.1:8080/api/chat"
     );
+}
+
+#[test]
+fn app_route_parses_normalizes_and_formats_page_and_chat_urls() {
+    // Root and bare /chat map to Chat, with / needing canonicalization to /chat.
+    assert_eq!(
+        AppRoute::from_path("/"),
+        (AppRoute::Chat { conversation_id: None }, true)
+    );
+    assert_eq!(
+        AppRoute::from_path("/chat"),
+        (AppRoute::Chat { conversation_id: None }, false)
+    );
+    assert_eq!(
+        AppRoute::from_path("/chat/"),
+        (AppRoute::Chat { conversation_id: None }, true)
+    );
+
+    // Individual conversation URLs preserve exact conversation ID casing.
+    assert_eq!(
+        AppRoute::from_path("/chat/abc-123"),
+        (
+            AppRoute::Chat {
+                conversation_id: Some("abc-123".to_string())
+            },
+            false
+        )
+    );
+    assert_eq!(
+        AppRoute::from_path("/CHAT/Conv-XYZ/"),
+        (
+            AppRoute::Chat {
+                conversation_id: Some("Conv-XYZ".to_string())
+            },
+            true
+        )
+    );
+
+    // Top-level Weights and Settings routes match case-insensitively and normalize trailing slashes.
+    assert_eq!(AppRoute::from_path("/weights"), (AppRoute::Weights, false));
+    assert_eq!(AppRoute::from_path("/Weights/"), (AppRoute::Weights, true));
+    assert_eq!(AppRoute::from_path("/settings"), (AppRoute::Settings, false));
+    assert_eq!(
+        AppRoute::from_path("/settings?tab=1#top"),
+        (AppRoute::Settings, false)
+    );
+
+    // Unknown or extra-segment paths fall back to Chat and request URL normalization.
+    assert_eq!(
+        AppRoute::from_path("/unknown/path"),
+        (AppRoute::Chat { conversation_id: None }, true)
+    );
+    assert_eq!(
+        AppRoute::from_path("/chat/abc/extra"),
+        (AppRoute::Chat { conversation_id: None }, true)
+    );
+
+    // Canonical path, page, conversation_id, and document title formatting stay consistent.
+    let chat_route = AppRoute::for_page(ActivePage::Chat, Some("conv-42"));
+    assert_eq!(chat_route.path(), "/chat/conv-42");
+    assert_eq!(chat_route.page(), ActivePage::Chat);
+    assert_eq!(chat_route.conversation_id(), Some("conv-42"));
+    assert_eq!(chat_route.document_title(), "Chat - lchat");
+
+    let bare_chat = AppRoute::for_page(ActivePage::Chat, None);
+    assert_eq!(bare_chat.path(), "/chat");
+    assert_eq!(bare_chat.conversation_id(), None);
+
+    let weights = AppRoute::for_page(ActivePage::Weights, Some("ignored"));
+    assert_eq!(weights.path(), "/weights");
+    assert_eq!(weights.page(), ActivePage::Weights);
+    assert_eq!(weights.conversation_id(), None);
+    assert_eq!(weights.document_title(), "Weights - lchat");
+
+    let settings = AppRoute::for_page(ActivePage::Settings, None);
+    assert_eq!(settings.path(), "/settings");
+    assert_eq!(settings.page(), ActivePage::Settings);
+    assert_eq!(settings.document_title(), "Settings - lchat");
 }
 
 #[test]

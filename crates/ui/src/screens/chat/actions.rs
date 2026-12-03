@@ -2,7 +2,7 @@ use futures::StreamExt;
 use gpui::{Context, Focusable, Window};
 use protocol::{SendConversationMessageRequest, SettingsPatch, StreamEvent};
 
-use crate::client;
+use crate::{client, state::ActivePage};
 
 use super::super::shell::{ActiveStream, AppShell};
 
@@ -52,6 +52,8 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         // Abort any active stream and advance generations so stale responses cannot overwrite state.
+        self.initial_conversation_hydrated = true;
+        self.pending_url_conversation_id = None;
         self.stream_gen = self.stream_gen.wrapping_add(1);
         self.active_stream = None;
         self.creating_conversation = false;
@@ -107,10 +109,16 @@ impl AppShell {
         let focus = self.input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         if self.conversations.active_id.as_deref() == Some(id.as_str()) && !self.state.streaming {
+            if self.page == ActivePage::Chat {
+                self.sync_browser_route(true);
+            }
             cx.notify();
             return;
         }
         self.load_conversation_by_id(id, true, cx);
+        if self.page == ActivePage::Chat {
+            self.sync_browser_route(false);
+        }
     }
 
     /// Creates a new saved conversation via `POST /api/conversations`, switches to it, persists it
@@ -121,6 +129,8 @@ impl AppShell {
             return;
         }
         self.creating_conversation = true;
+        self.initial_conversation_hydrated = true;
+        self.pending_url_conversation_id = None;
         self.stream_gen = self.stream_gen.wrapping_add(1);
         self.active_stream = None;
         self.narrow_drawer_open = false;
@@ -158,6 +168,9 @@ impl AppShell {
                         view.conversations.upsert_conversation(&conv);
                         view.conversations.active_id = Some(conv.id.clone());
                         view.state.hydrate_conversation(&conv);
+                        if view.page == ActivePage::Chat {
+                            view.sync_browser_route(false);
+                        }
                         view.refresh_settings_counts(cx);
                     }
                     Err(err) => {
@@ -274,6 +287,9 @@ impl AppShell {
                                 let focus = view.input.read(cx).focus_handle(cx);
                                 window.focus(&focus, cx);
                             }
+                            if view.page == ActivePage::Chat {
+                                view.sync_browser_route(true);
+                            }
                         }
                     }
                     Err(err) => view.conversations.error = Some(err),
@@ -334,6 +350,9 @@ impl AppShell {
                         }
                         view.conversations.upsert_conversation(&conv);
                         view.conversations.active_id = Some(conv_id.clone());
+                        if view.page == ActivePage::Chat {
+                            view.sync_browser_route(false);
+                        }
                         view.begin_conversation_stream(conv_id, request, cx);
                         cx.notify();
                     });
