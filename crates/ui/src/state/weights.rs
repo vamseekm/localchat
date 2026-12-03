@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use protocol::{WeightDownloadState, WeightRecord, WeightsResponse};
+use protocol::{
+    HubWeightCard, HubWeightFilesResponse, HubWeightGroup, HubWeightSearchResponse, HubWeightSort,
+    HubWeightVariant, WeightDownloadState, WeightRecord, WeightsResponse,
+};
 
 use super::navigation::LoadStatus;
 
@@ -155,4 +158,257 @@ pub fn download_progress_percent(
     fallback_total: u64,
 ) -> u8 {
     (download_progress_ratio(downloaded_bytes, total_bytes, fallback_total) * 100.0).round() as u8
+}
+
+/// Formats a download or like counter into a compact display label (`418`, `354.2K`, `2.3M`).
+pub fn format_compact_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}K", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+/// Formats a token context window length into a compact label (`128K`, `32K`, `4K`).
+pub fn format_context_length(tokens: u64) -> String {
+    if tokens >= 1_048_576 {
+        format!("{}M", tokens / 1_048_576)
+    } else if tokens >= 1_024 {
+        format!("{}K", tokens / 1_024)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Returns the primary Hugging Face repository (`owner/name`) to display for a grouped search
+/// result, preferring the canonical `base_repo` and falling back to the top-downloaded GGUF repo.
+pub fn primary_group_repo(group: &HubWeightGroup) -> Option<&str> {
+    group
+        .base_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty())
+        .or_else(|| {
+            group
+                .sources
+                .first()
+                .map(|source| source.repo.trim())
+                .filter(|repo| !repo.is_empty())
+        })
+}
+
+/// Formats unique GGUF publisher names for `group` in download order, showing up to `max_visible`
+/// names plus a `+N` suffix when additional publishers are merged.
+pub fn format_group_publishers(group: &HubWeightGroup, max_visible: usize) -> String {
+    if max_visible == 0 {
+        return String::new();
+    }
+    let mut authors: Vec<&str> = Vec::new();
+    for source in &group.sources {
+        let author = source.author.trim();
+        if !author.is_empty() && !authors.contains(&author) {
+            authors.push(author);
+        }
+    }
+    if authors.len() <= max_visible {
+        authors.join(", ")
+    } else {
+        format!(
+            "{} +{}",
+            authors[..max_visible].join(", "),
+            authors.len() - max_visible
+        )
+    }
+}
+
+/// Extracts the `owner/name` repository path from a Hugging Face model card URL.
+pub fn card_source_repo(source_url: &str) -> Option<&str> {
+    let trimmed = source_url.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("https://huggingface.co/")
+        .or_else(|| trimmed.strip_prefix("http://huggingface.co/"))?;
+    if rest.is_empty() { None } else { Some(rest) }
+}
+
+/// Lifecycle state for the Hugging Face GGUF search panel on the Weights screen.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum HubSearchStatus {
+    #[default]
+    Idle,
+    Searching,
+    Loaded,
+    Failed(String),
+}
+
+/// Lifecycle state for fetching the merged GGUF precision list and model card for one model group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupDetailState {
+    Loading,
+    Loaded {
+        variants: Vec<HubWeightVariant>,
+        card: Option<HubWeightCard>,
+    },
+    Failed(String),
+}
+
+/// Target-independent state for Hugging Face GGUF model search, sort order, Split View selection,
+/// merged precision details, model card display, and live sync against [`WeightsState`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WeightsSearchState {
+    pub query: String,
+    pub sort: HubWeightSort,
+    pub status: HubSearchStatus,
+    pub results: Vec<HubWeightGroup>,
+    pub selected_group_id: Option<String>,
+    pub card_expanded: bool,
+    details_by_group: HashMap<String, GroupDetailState>,
+}
+
+impl WeightsSearchState {
+    /// Updates the active sort order, returning `true` when the sort changed and an active query
+    /// should be re-fetched immediately.
+    pub fn set_sort(&mut self, sort: HubWeightSort) -> bool {
+        if self.sort == sort {
+            return false;
+        }
+        self.sort = sort;
+        !self.query.trim().is_empty()
+    }
+
+    /// Transitions to [`HubSearchStatus::Searching`] for `query` and clears prior selection.
+    pub fn begin_search(&mut self, query: String) {
+        self.query = query;
+        self.status = HubSearchStatus::Searching;
+        self.selected_group_id = None;
+        self.card_expanded = false;
+    }
+
+    /// Applies a `GET /api/weights/search` response, automatically selecting the top model and
+    /// returning it when its merged precisions and model card should be fetched immediately.
+    pub fn apply_search_result(
+        &mut self,
+        result: Result<HubWeightSearchResponse, String>,
+    ) -> Option<HubWeightGroup> {
+        match result {
+            Ok(resp) => {
+                self.query = resp.query;
+                self.results = resp.results;
+                self.status = HubSearchStatus::Loaded;
+                self.selected_group_id = None;
+                self.card_expanded = false;
+                let first_id = self.results.first().map(|group| group.id.clone())?;
+                self.select_group(&first_id)
+            }
+            Err(err) => {
+                self.results.clear();
+                self.selected_group_id = None;
+                self.card_expanded = false;
+                self.status = HubSearchStatus::Failed(err);
+                None
+            }
+        }
+    }
+
+    /// Selects a model group in Split View, returning `Some(group)` when its merged precision list
+    /// and model card still need to be fetched.
+    pub fn select_group(&mut self, group_id: &str) -> Option<HubWeightGroup> {
+        let group = self
+            .results
+            .iter()
+            .find(|group| group.id == group_id)
+            .cloned()?;
+        self.selected_group_id = Some(group.id.clone());
+        self.card_expanded = false;
+        if matches!(
+            self.details_by_group.get(&group.id),
+            Some(GroupDetailState::Loaded { .. })
+        ) {
+            None
+        } else {
+            Some(group)
+        }
+    }
+
+    /// Clears the active Split View detail selection (used by the narrow-screen Back button).
+    pub fn clear_selection(&mut self) {
+        self.selected_group_id = None;
+        self.card_expanded = false;
+    }
+
+    /// Toggles between the compact and expanded model card summary view.
+    pub fn toggle_card_expanded(&mut self) {
+        self.card_expanded = !self.card_expanded;
+    }
+
+    /// Marks `group_id` as actively loading its merged GGUF precisions and model card.
+    pub fn begin_group_detail(&mut self, group_id: &str) {
+        self.details_by_group
+            .insert(group_id.to_string(), GroupDetailState::Loading);
+    }
+
+    /// Stores the fetched merged precision list and model card (or failure message) for `group_id`.
+    pub fn apply_group_detail(
+        &mut self,
+        group_id: &str,
+        result: Result<HubWeightFilesResponse, String>,
+    ) {
+        match result {
+            Ok(resp) => {
+                self.details_by_group.insert(
+                    group_id.to_string(),
+                    GroupDetailState::Loaded {
+                        variants: resp.variants,
+                        card: resp.card,
+                    },
+                );
+            }
+            Err(err) => {
+                self.details_by_group
+                    .insert(group_id.to_string(), GroupDetailState::Failed(err));
+            }
+        }
+    }
+
+    /// Returns the cached loading/loaded/failed merged detail state for `group_id`, if any.
+    pub fn group_detail(&self, group_id: &str) -> Option<&GroupDetailState> {
+        self.details_by_group.get(group_id)
+    }
+
+    /// Returns the currently selected [`HubWeightGroup`], if any.
+    pub fn selected_group(&self) -> Option<&HubWeightGroup> {
+        let id = self.selected_group_id.as_deref()?;
+        self.results.iter().find(|group| group.id == id)
+    }
+
+    /// Synchronizes live download statuses from `weights` into every loaded model group's merged
+    /// precision list so action buttons update live during background polling.
+    pub fn sync_from_weights(&mut self, weights: &[WeightRecord]) {
+        let live_by_id: HashMap<&str, &WeightDownloadState> = weights
+            .iter()
+            .map(|weight| (weight.id.as_str(), &weight.download))
+            .collect();
+        for state in self.details_by_group.values_mut() {
+            let GroupDetailState::Loaded { variants, .. } = state else {
+                continue;
+            };
+            for variant in variants.iter_mut() {
+                if let Some(live) = live_by_id.get(variant.weight_id.as_str()) {
+                    variant.download = (*live).clone();
+                } else if !matches!(variant.download, WeightDownloadState::NotDownloaded) {
+                    variant.download = WeightDownloadState::NotDownloaded;
+                }
+            }
+        }
+    }
+
+    /// Clears the active search query, results, and selection while keeping the user's chosen sort.
+    pub fn clear(&mut self) {
+        self.query.clear();
+        self.status = HubSearchStatus::Idle;
+        self.results.clear();
+        self.selected_group_id = None;
+        self.card_expanded = false;
+    }
 }

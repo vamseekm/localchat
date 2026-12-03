@@ -21,4 +21,8 @@ pub use storage::{
     TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest,
 };
 pub use thinking::{ParsedMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG};
-pub use weights::{WeightDownloadState, WeightRecord, WeightsFormat, WeightsResponse};
+pub use weights::{
+    DownloadHubWeightRequest, HubWeightCard, HubWeightFilesResponse, HubWeightGroup,
+    HubWeightSearchResponse, HubWeightSort, HubWeightSource, HubWeightVariant, WeightDownloadState,
+    WeightRecord, WeightsFormat, WeightsResponse,
+};

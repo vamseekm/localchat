@@ -1,8 +1,9 @@
 use futures::channel::mpsc::UnboundedReceiver;
 use protocol::{
-    Conversation, ConversationSummary, CreateConversationRequest, WeightHealthResponse,
-    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
-    UpdateConversationRequest, WeightsResponse,
+    Conversation, ConversationSummary, CreateConversationRequest, DownloadHubWeightRequest,
+    HubWeightFilesResponse, HubWeightSearchResponse, HubWeightSort, SendConversationMessageRequest,
+    Settings, SettingsPatch, StreamEvent, UpdateConversationRequest, WeightHealthResponse,
+    WeightsResponse,
 };
 
 #[cfg(not(target_family = "wasm"))]
@@ -24,6 +25,70 @@ pub async fn fetch_weights_status(base_url: &str) -> Result<WeightHealthResponse
 /// Returns an error string on network failure, non-2xx HTTP status, or invalid JSON.
 pub async fn fetch_weights(base_url: &str) -> Result<WeightsResponse, String> {
     transport::request_json::<(), _>("GET", base_url, "/api/weights", None).await
+}
+
+/// Fetches `GET /api/weights/search?q=<query>&sort=<sort>` from `base_url`.
+///
+/// # Errors
+/// Returns an error string on network failure, non-2xx HTTP status, or invalid JSON.
+pub async fn search_hub_weights(
+    base_url: &str,
+    query: &str,
+    sort: HubWeightSort,
+) -> Result<HubWeightSearchResponse, String> {
+    let encoded = encode_query_component(query);
+    transport::request_json::<(), _>(
+        "GET",
+        base_url,
+        &format!("/api/weights/search?q={encoded}&sort={}", sort.as_str()),
+        None,
+    )
+    .await
+}
+
+/// Fetches `GET /api/weights/search/files?repos=<r1,r2>&base_repo=<base>` from `base_url`,
+/// returning merged GGUF precision variants across all sources plus the cleaned model card.
+///
+/// # Errors
+/// Returns an error string on network failure, non-2xx HTTP status, or invalid JSON.
+pub async fn fetch_hub_weight_files(
+    base_url: &str,
+    repos: &[String],
+    base_repo: Option<&str>,
+) -> Result<HubWeightFilesResponse, String> {
+    let joined = repos.join(",");
+    let encoded_repos = encode_query_component(&joined);
+    let mut path = format!("/api/weights/search/files?repos={encoded_repos}");
+    if let Some(base) = base_repo.map(str::trim).filter(|b| !b.is_empty()) {
+        path.push_str("&base_repo=");
+        path.push_str(&encode_query_component(base));
+    }
+    transport::request_json::<(), _>("GET", base_url, &path, None).await
+}
+
+/// Sends `POST /api/weights/download` to start downloading a custom Hugging Face GGUF variant.
+///
+/// # Errors
+/// Returns an error string on network failure, `400 Bad Request`, `500`, or invalid JSON.
+pub async fn start_hub_weight_download(
+    base_url: &str,
+    request: DownloadHubWeightRequest,
+) -> Result<WeightsResponse, String> {
+    transport::request_json("POST", base_url, "/api/weights/download", Some(request)).await
+}
+
+/// Percent-encodes one UTF-8 query parameter value without adding platform-specific dependencies.
+fn encode_query_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 /// Sends `POST /api/weights/{id}/download` to start downloading weights entry `id`.

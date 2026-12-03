@@ -11,7 +11,7 @@ use crate::{
     input::{PromptInput, PromptInputEvent},
     state::{
         ActivePage, ChatState, ConnectionState, ConversationsState, LoadStatus, SettingsState,
-        WeightsState,
+        WeightsSearchState, WeightsState,
     },
     theme,
 };
@@ -28,6 +28,7 @@ pub struct AppShell {
     pub(super) page: ActivePage,
     pub(super) state: ChatState,
     pub(super) weights: WeightsState,
+    pub(super) weights_search: WeightsSearchState,
     pub(super) conversations: ConversationsState,
     pub(super) settings: SettingsState,
     pub(super) narrow_drawer_open: bool,
@@ -35,6 +36,7 @@ pub struct AppShell {
     pub(super) input: Entity<PromptInput>,
     pub(super) rename_input: Entity<PromptInput>,
     pub(super) system_prompt_input: Entity<PromptInput>,
+    pub(super) weights_search_input: Entity<PromptInput>,
     initial_conversation_hydrated: bool,
     pub(super) active_stream: Option<ActiveStream>,
     pub(super) stream_gen: u64,
@@ -42,6 +44,10 @@ pub struct AppShell {
     _weights_status_task: Option<Task<()>>,
     pub(super) weights_refresh_gen: u64,
     pub(super) _weights_refresh_task: Option<Task<()>>,
+    pub(super) weights_search_gen: u64,
+    pub(super) _weights_search_task: Option<Task<()>>,
+    pub(super) weights_files_gen: u64,
+    pub(super) _weights_files_task: Option<Task<()>>,
     pub(super) _weights_poll_task: Option<Task<()>>,
     pub(super) weight_mutation_tasks: HashMap<String, Task<()>>,
     pub(super) conversations_refresh_gen: u64,
@@ -63,17 +69,23 @@ impl AppShell {
     /// Creates the root [`AppShell`], focuses the prompt input, subscribes to keyboard actions,
     /// and starts initial health, weights, settings, and conversation list fetches.
     pub fn new(api_base_url: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // Initialize focusable text inputs for chat prompt, inline rename, and system prompt.
+        // Initialize focusable text inputs for chat prompt, inline rename, system prompt, and weights search.
         let input = cx.new(|cx| PromptInput::new("Type a prompt...", cx));
         let rename_input = cx.new(|cx| PromptInput::new("Conversation title...", cx));
         let system_prompt_input =
             cx.new(|cx| PromptInput::new("Optional default instructions for replies...", cx));
+        let weights_search_input = cx.new(|cx| {
+            PromptInput::new(
+                "Search Hugging Face GGUF models (e.g. gemma-3, qwen3.5, llama)...",
+                cx,
+            )
+        });
 
         // Focus the chat composer on startup so users can type right away.
         let input_focus = input.read(cx).focus_handle(cx);
         window.focus(&input_focus, cx);
 
-        // Subscribe to Enter/Escape events across all three inputs.
+        // Subscribe to Enter/Escape events across all text inputs.
         let prompt_sub = cx.subscribe_in(
             &input,
             window,
@@ -98,11 +110,20 @@ impl AppShell {
                 PromptInputEvent::Cancel => {}
             },
         );
+        let weights_search_sub = cx.subscribe_in(
+            &weights_search_input,
+            window,
+            |this, _input, event: &PromptInputEvent, window, cx| match event {
+                PromptInputEvent::Submit => this.submit_weights_search(window, cx),
+                PromptInputEvent::Cancel => this.clear_weights_search(window, cx),
+            },
+        );
 
         let mut shell = Self {
             page: ActivePage::Chat,
             state: ChatState::default(),
             weights: WeightsState::default(),
+            weights_search: WeightsSearchState::default(),
             conversations: ConversationsState::default(),
             settings: SettingsState::default(),
             narrow_drawer_open: false,
@@ -110,6 +131,7 @@ impl AppShell {
             input,
             rename_input,
             system_prompt_input,
+            weights_search_input,
             initial_conversation_hydrated: false,
             active_stream: None,
             stream_gen: 0,
@@ -117,6 +139,10 @@ impl AppShell {
             _weights_status_task: None,
             weights_refresh_gen: 0,
             _weights_refresh_task: None,
+            weights_search_gen: 0,
+            _weights_search_task: None,
+            weights_files_gen: 0,
+            _weights_files_task: None,
             _weights_poll_task: None,
             weight_mutation_tasks: HashMap::new(),
             conversations_refresh_gen: 0,
@@ -131,7 +157,12 @@ impl AppShell {
             _settings_save_task: None,
             settings_toggle_gen: 0,
             _settings_toggle_task: None,
-            _subscriptions: vec![prompt_sub, rename_sub, system_prompt_sub],
+            _subscriptions: vec![
+                prompt_sub,
+                rename_sub,
+                system_prompt_sub,
+                weights_search_sub,
+            ],
         };
         // Kick off initial backend fetches to hydrate weights status, catalog, settings, and chats.
         shell.refresh_weights_status(cx);
@@ -163,6 +194,8 @@ impl AppShell {
                 self.refresh_conversations(cx);
             }
             ActivePage::Weights => {
+                let focus = self.weights_search_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
                 self.refresh_weights(cx);
             }
             ActivePage::Settings => {
@@ -293,7 +326,9 @@ impl Render for AppShell {
         let topbar = self.render_topbar(narrow, compact_status, cx);
         let body = match self.page {
             ActivePage::Chat => self.render_chat_body(narrow, cx).into_any_element(),
-            ActivePage::Weights => self.render_weights_body(cx).into_any_element(),
+            ActivePage::Weights => self
+                .render_weights_body(narrow, compact_status, cx)
+                .into_any_element(),
             ActivePage::Settings => self.render_settings_body(cx).into_any_element(),
         };
 

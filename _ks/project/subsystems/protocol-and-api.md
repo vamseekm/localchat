@@ -6,9 +6,9 @@ Mirror tests: `tests/protocol/tests/protocol.rs`, `tests/api/tests/api.rs`, `tes
 ## `crates/protocol`
 Pure target-agnostic wire DTO and parser crate compiled for both native and `wasm32-unknown-unknown`.
 - `src/lib.rs` (facade): exports types and `pub mod sse`.
-- `src/chat.rs`, `src/storage.rs`, `src/weights.rs`: `Role` (with canonical `as_str` and `FromStr`), `ChatMessage`, `ChatRequest`, `HealthResponse`, `EngineStatus`, `WeightHealthResponse`, `StreamEvent`, `GenerationParams`, `DEFAULT_CONVERSATION_TITLE`, sampling default and range constants (`DEFAULT_TEMPERATURE`, `DEFAULT_TOP_P`, `DEFAULT_ENABLE_THINKING`, `TEMPERATURE_MIN`/`MAX`, `TOP_P_MIN`/`MAX`), `Settings`, `SettingsPatch`, `ConversationSummary`, `StoredMessage`, `Conversation`, `CreateConversationRequest`, `UpdateConversationRequest`, `SendConversationMessageRequest`, `WeightsFormat`, `WeightDownloadState`, `WeightRecord`, `WeightsResponse`.
+- `src/chat.rs`, `src/storage.rs`, `src/weights.rs`: `Role` (with canonical `as_str` and `FromStr`), `ChatMessage`, `ChatRequest`, `HealthResponse`, `EngineStatus`, `WeightHealthResponse`, `StreamEvent`, `GenerationParams`, `DEFAULT_CONVERSATION_TITLE`, sampling default and range constants (`DEFAULT_TEMPERATURE`, `DEFAULT_TOP_P`, `DEFAULT_ENABLE_THINKING`, `TEMPERATURE_MIN`/`MAX`, `TOP_P_MIN`/`MAX`), `Settings`, `SettingsPatch`, `ConversationSummary`, `StoredMessage`, `Conversation`, `CreateConversationRequest`, `UpdateConversationRequest`, `SendConversationMessageRequest`, `WeightsFormat`, `WeightDownloadState`, `WeightRecord`, `WeightsResponse`, `HubWeightSort`, `HubWeightSource`, `HubWeightGroup`, `HubWeightSearchResponse`, `HubWeightCard`, `HubWeightVariant`, `HubWeightFilesResponse`, `DownloadHubWeightRequest`.
 - `src/thinking.rs`: `THINK_OPEN_TAG`, `THINK_CLOSE_TAG`, and `ParsedMessage` separating `<think>...</think>` reasoning from final answers and hiding empty `<think></think>` blocks.
-- `src/validate.rs`: declarative `garde` IO validation helpers (non-blank trimmed text, finite numeric bounds) applied to inbound request DTOs per [`_ks/code/rust/rules/io-validation.md`](../../code/rust/rules/io-validation.md).
+- `src/validate.rs`: declarative `garde` IO validation helpers (non-blank trimmed text, optional non-blank text, strict `owner/name` Hugging Face repo IDs, safe deduplicated relative `.gguf` file paths, finite numeric bounds) applied to inbound request DTOs per [`_ks/code/rust/rules/io-validation.md`](../../code/rust/rules/io-validation.md).
 - `src/sse.rs`: SSE line/chunk parser (`protocol::sse`).
 
 ## `crates/api`
@@ -29,6 +29,9 @@ Pure HTTP/SSE adapter crate exporting `ApiConfig`, `ApiServer`, and `StartupTask
   - `api/conversations/_id/messages/post.rs`: `POST /api/conversations/{id}/messages` (uses a `PersistState` enum for at-most-once reply persistence)
   - `api/weights/get.rs`: `GET /api/weights`
   - `api/weights/status/get.rs`: `GET /api/weights/status` (loaded-weights `WeightHealthResponse`)
+  - `api/weights/search/get.rs`: `GET /api/weights/search?q=<query>&sort=<downloads|trending|likes|recent>&limit=<n>` (merged Hugging Face GGUF search with sort)
+  - `api/weights/search/files/get.rs`: `GET /api/weights/search/files?repos=<r1,r2>&base_repo=<owner/name>` (merged loadable GGUF precisions across uploaders + cleaned model card)
+  - `api/weights/download/post.rs`: `POST /api/weights/download` (validated `DownloadHubWeightRequest` starting custom Hugging Face GGUF downloads)
   - `api/weights/_id/delete.rs`: `DELETE /api/weights/{id}` (blocks only `Ready`/`Loading` or downloading weights, allowing `Failed` weights to be deleted, and clears stale saved `active_weight_id`)
   - `api/weights/_id/download/post.rs`: `POST /api/weights/{id}/download`
   - `api/weights/_id/cancel/post.rs`: `POST /api/weights/{id}/cancel`

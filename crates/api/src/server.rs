@@ -68,6 +68,18 @@ impl ApiServer {
                 get(handlers::api::weights::status::get::handle),
             )
             .route(
+                "/api/weights/search",
+                get(handlers::api::weights::search::get::handle),
+            )
+            .route(
+                "/api/weights/search/files",
+                get(handlers::api::weights::search::files::get::handle),
+            )
+            .route(
+                "/api/weights/download",
+                post(handlers::api::weights::download::post::handle),
+            )
+            .route(
                 "/api/weights/{id}/download",
                 post(handlers::api::weights::_id::download::post::handle),
             )

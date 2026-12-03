@@ -1,15 +1,18 @@
 use protocol::{
     Conversation, ConversationSummary, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, EngineStatus,
-    WeightHealthResponse, Role, Settings, StoredMessage, StreamEvent, WeightDownloadState, WeightRecord,
-    WeightsFormat, WeightsResponse,
+    HubWeightCard, HubWeightFilesResponse, HubWeightGroup, HubWeightSearchResponse, HubWeightSort,
+    HubWeightSource, HubWeightVariant, Role, Settings, StoredMessage, StreamEvent,
+    WeightDownloadState, WeightHealthResponse, WeightRecord, WeightsFormat, WeightsResponse,
 };
 use ui::{
     client::{SseChunkParser, endpoint_url},
     input::prompt_key_bindings,
     state::{
-        ChatState, ConnectionState, ConversationsState, LoadStatus, SettingsSaveState,
-        SettingsState, ToggleSettingField, WeightAction, WeightSummary, WeightsState,
-        download_progress_percent, format_bytes, format_speed, thinking_tail_preview,
+        ChatState, ConnectionState, ConversationsState, GroupDetailState, HubSearchStatus,
+        LoadStatus, SettingsSaveState, SettingsState, ToggleSettingField, WeightAction,
+        WeightSummary, WeightsSearchState, WeightsState, card_source_repo,
+        download_progress_percent, format_bytes, format_compact_count, format_context_length,
+        format_group_publishers, format_speed, primary_group_repo, thinking_tail_preview,
     },
 };
 
@@ -382,6 +385,198 @@ fn weights_state_tracks_active_downloads_and_formats_progress() {
     weights.apply_response(Err("backend offline".to_string()));
     assert_eq!(weights.load_status, LoadStatus::Loaded);
     assert_eq!(weights.error.as_deref(), Some("backend offline"));
+}
+
+#[test]
+fn weights_search_state_manages_sort_split_view_model_card_and_live_sync() {
+    let mut search = WeightsSearchState::default();
+    assert_eq!(search.status, HubSearchStatus::Idle);
+    assert_eq!(search.sort, HubWeightSort::Downloads);
+    assert_eq!(format_compact_count(418), "418");
+    assert_eq!(format_compact_count(354_200), "354.2K");
+    assert_eq!(format_compact_count(2_340_000), "2.3M");
+    assert_eq!(format_context_length(131_072), "128K");
+    assert_eq!(format_context_length(32_768), "32K");
+
+    search.begin_search("gemma-3".to_string());
+    assert_eq!(search.status, HubSearchStatus::Searching);
+
+    let first_group = search.apply_search_result(Ok(HubWeightSearchResponse {
+        query: "gemma-3".to_string(),
+        results: vec![HubWeightGroup {
+            id: "google/gemma-3-4b-it".to_string(),
+            display_name: "Gemma 3 4B IT".to_string(),
+            base_repo: Some("google/gemma-3-4b-it".to_string()),
+            total_downloads: 354_200,
+            max_likes: 418,
+            last_modified: Some("2026-11-12T00:00:00.000Z".to_string()),
+            sources: vec![
+                HubWeightSource {
+                    repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
+                    author: "unsloth".to_string(),
+                    downloads: 193_167,
+                    likes: 418,
+                    gated: false,
+                    private: false,
+                    license: Some("gemma".to_string()),
+                    last_modified: None,
+                },
+                HubWeightSource {
+                    repo: "ggml-org/gemma-3-4b-it-GGUF".to_string(),
+                    author: "ggml-org".to_string(),
+                    downloads: 161_033,
+                    likes: 210,
+                    gated: false,
+                    private: false,
+                    license: Some("gemma".to_string()),
+                    last_modified: None,
+                },
+            ],
+        }],
+    }));
+    assert_eq!(search.status, HubSearchStatus::Loaded);
+    assert_eq!(
+        first_group.as_ref().map(|g| g.id.as_str()),
+        Some("google/gemma-3-4b-it")
+    );
+    assert_eq!(
+        search.selected_group_id.as_deref(),
+        Some("google/gemma-3-4b-it")
+    );
+    let selected = search.selected_group().expect("top group selected");
+    assert_eq!(primary_group_repo(selected), Some("google/gemma-3-4b-it"));
+    assert_eq!(format_group_publishers(selected, 1), "unsloth +1");
+    assert_eq!(format_group_publishers(selected, 4), "unsloth, ggml-org");
+
+    let no_base_group = HubWeightGroup {
+        id: "gemma 3 1b".to_string(),
+        display_name: "Gemma 3 1B".to_string(),
+        base_repo: None,
+        total_downloads: 1000,
+        max_likes: 10,
+        last_modified: None,
+        sources: vec![
+            HubWeightSource {
+                repo: "bartowski/gemma-3-1b-GGUF".to_string(),
+                author: "bartowski".to_string(),
+                downloads: 700,
+                likes: 10,
+                gated: false,
+                private: false,
+                license: None,
+                last_modified: None,
+            },
+            HubWeightSource {
+                repo: "bartowski/gemma-3-1b-alt-GGUF".to_string(),
+                author: "bartowski".to_string(),
+                downloads: 300,
+                likes: 4,
+                gated: false,
+                private: false,
+                license: None,
+                last_modified: None,
+            },
+        ],
+    };
+    assert_eq!(
+        primary_group_repo(&no_base_group),
+        Some("bartowski/gemma-3-1b-GGUF")
+    );
+    assert_eq!(format_group_publishers(&no_base_group, 2), "bartowski");
+    assert_eq!(
+        card_source_repo("https://huggingface.co/google/gemma-3-4b-it/"),
+        Some("google/gemma-3-4b-it")
+    );
+    assert_eq!(card_source_repo("https://example.com/other"), None);
+
+    search.begin_group_detail("google/gemma-3-4b-it");
+    assert!(matches!(
+        search.group_detail("google/gemma-3-4b-it"),
+        Some(GroupDetailState::Loading)
+    ));
+
+    search.apply_group_detail(
+        "google/gemma-3-4b-it",
+        Ok(HubWeightFilesResponse {
+            repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
+            variants: vec![
+                HubWeightVariant {
+                    weight_id: "hf--gemma-q4".to_string(),
+                    repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    files: vec!["gemma-3-4b-it-Q4_K_M.gguf".to_string()],
+                    size_bytes: 2_500_000_000,
+                    download: WeightDownloadState::NotDownloaded,
+                },
+                HubWeightVariant {
+                    weight_id: "hf--gemma-f16".to_string(),
+                    repo: "ggml-org/gemma-3-4b-it-GGUF".to_string(),
+                    quantization: "F16".to_string(),
+                    files: vec!["gemma-3-4b-it-f16.gguf".to_string()],
+                    size_bytes: 7_800_000_000,
+                    download: WeightDownloadState::NotDownloaded,
+                },
+            ],
+            card: Some(HubWeightCard {
+                summary: "Gemma 3 4B instruction-tuned checkpoint.".to_string(),
+                architecture: Some("gemma3".to_string()),
+                parameters: Some("3.9B".to_string()),
+                context_length: Some(131_072),
+                license: Some("gemma".to_string()),
+                pipeline_tag: None,
+                last_modified: None,
+                source_url: "https://huggingface.co/google/gemma-3-4b-it".to_string(),
+            }),
+        }),
+    );
+
+    // Syncing live WeightsState updates the merged variant list in place.
+    search.sync_from_weights(&[WeightRecord {
+        id: "hf--gemma-f16".to_string(),
+        name: "Gemma 3 4B IT · F16 (ggml-org)".to_string(),
+        format: WeightsFormat::Gguf,
+        parameters: String::new(),
+        quantization: "F16".to_string(),
+        license: "gemma".to_string(),
+        repo: "ggml-org/gemma-3-4b-it-GGUF".to_string(),
+        files: vec!["gemma-3-4b-it-f16.gguf".to_string()],
+        size_bytes: 7_800_000_000,
+        download: WeightDownloadState::Downloading {
+            downloaded_bytes: 1_000_000_000,
+            total_bytes: Some(7_800_000_000),
+            bytes_per_sec: 50_000_000,
+        },
+        active: false,
+    }]);
+    let Some(GroupDetailState::Loaded { variants, card }) =
+        search.group_detail("google/gemma-3-4b-it")
+    else {
+        panic!("expected loaded merged detail");
+    };
+    assert_eq!(variants.len(), 2);
+    assert!(matches!(
+        variants[1].download,
+        WeightDownloadState::Downloading { .. }
+    ));
+    assert_eq!(
+        card.as_ref().and_then(|c| c.architecture.as_deref()),
+        Some("gemma3")
+    );
+
+    // Model card expand toggle, sort switching, and narrow back-navigation work cleanly.
+    assert!(!search.card_expanded);
+    search.toggle_card_expanded();
+    assert!(search.card_expanded);
+    assert!(search.set_sort(HubWeightSort::Likes));
+    assert!(!search.set_sort(HubWeightSort::Likes));
+    search.clear_selection();
+    assert!(search.selected_group_id.is_none());
+
+    // Clearing resets results while preserving the user's chosen sort.
+    search.clear();
+    assert_eq!(search.status, HubSearchStatus::Idle);
+    assert_eq!(search.sort, HubWeightSort::Likes);
+    assert!(search.results.is_empty());
 }
 
 #[test]

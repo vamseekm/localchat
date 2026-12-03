@@ -3,11 +3,13 @@ use std::str::FromStr;
 use garde::Validate;
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, EngineStatus, GenerationParams,
-    HealthResponse, ParsedMessage, Role, SendConversationMessageRequest, Settings, SettingsPatch,
-    StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG,
-    TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, WeightDownloadState, WeightHealthResponse,
-    WeightRecord, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DownloadHubWeightRequest, EngineStatus,
+    GenerationParams, HealthResponse, HubWeightCard, HubWeightFilesResponse, HubWeightGroup,
+    HubWeightSearchResponse, HubWeightSort, HubWeightSource, HubWeightVariant, ParsedMessage, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
+    TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
+    UpdateConversationRequest, WeightDownloadState, WeightHealthResponse, WeightRecord,
+    WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -352,4 +354,112 @@ fn canonical_role_conversions_and_shared_constants_match_wire_contract() {
     assert_eq!(TEMPERATURE_MAX, 2.0);
     assert_eq!(TOP_P_MIN, 0.0);
     assert_eq!(TOP_P_MAX, 1.0);
+}
+
+#[test]
+fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
+    let search = HubWeightSearchResponse {
+        query: "gemma-3".to_string(),
+        results: vec![HubWeightGroup {
+            id: "google/gemma-3-4b-it".to_string(),
+            display_name: "Gemma 3 4B IT".to_string(),
+            base_repo: Some("google/gemma-3-4b-it".to_string()),
+            total_downloads: 354_200,
+            max_likes: 418,
+            last_modified: Some("2026-11-12T02:15:52.000Z".to_string()),
+            sources: vec![HubWeightSource {
+                repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
+                author: "unsloth".to_string(),
+                downloads: 193_167,
+                likes: 418,
+                gated: false,
+                private: false,
+                license: Some("gemma".to_string()),
+                last_modified: Some("2026-11-12T02:15:52.000Z".to_string()),
+            }],
+        }],
+    };
+    let encoded_search = serde_json::to_string(&search).unwrap();
+    assert_eq!(
+        serde_json::from_str::<HubWeightSearchResponse>(&encoded_search).unwrap(),
+        search
+    );
+
+    assert_eq!(HubWeightSort::default(), HubWeightSort::Downloads);
+    assert_eq!(HubWeightSort::from_str("downloads"), Ok(HubWeightSort::Downloads));
+    assert_eq!(HubWeightSort::from_str("likes"), Ok(HubWeightSort::Likes));
+    assert_eq!(HubWeightSort::from_str("recent"), Ok(HubWeightSort::Recent));
+    assert_eq!(HubWeightSort::from_str("trending"), Ok(HubWeightSort::Trending));
+    assert!(HubWeightSort::from_str("invalid").is_err());
+
+    let files = HubWeightFilesResponse {
+        repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
+        variants: vec![HubWeightVariant {
+            weight_id: "hf--unsloth-gemma-3-4b-it-gguf-q4-k-m--a1b2c3d4".to_string(),
+            repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            files: vec!["gemma-3-4b-it-Q4_K_M.gguf".to_string()],
+            size_bytes: 2_490_000_000,
+            download: WeightDownloadState::NotDownloaded,
+        }],
+        card: Some(HubWeightCard {
+            summary: "Gemma 3 4B instruction-tuned checkpoint.".to_string(),
+            architecture: Some("gemma3".to_string()),
+            parameters: Some("3.9B".to_string()),
+            context_length: Some(131_072),
+            license: Some("gemma".to_string()),
+            pipeline_tag: Some("image-text-to-text".to_string()),
+            last_modified: Some("2025-08-14T19:57:28.000Z".to_string()),
+            source_url: "https://huggingface.co/google/gemma-3-4b-it".to_string(),
+        }),
+    };
+    let encoded_files = serde_json::to_string(&files).unwrap();
+    assert_eq!(
+        serde_json::from_str::<HubWeightFilesResponse>(&encoded_files).unwrap(),
+        files
+    );
+
+    let valid_req = DownloadHubWeightRequest {
+        repo: "unsloth/Qwen3.6-35B-A3B-GGUF".to_string(),
+        display_name: Some("Qwen3.6 35B A3B".to_string()),
+        files: vec![
+            "BF16/Qwen3.6-35B-A3B-BF16-00001-of-00002.gguf".to_string(),
+            "BF16/Qwen3.6-35B-A3B-BF16-00002-of-00002.gguf".to_string(),
+        ],
+        size_bytes: 69_376_638_176,
+        quantization: Some("BF16".to_string()),
+        license: Some("Apache 2.0".to_string()),
+    };
+    assert!(valid_req.validate().is_ok());
+
+    for bad_repo in [
+        "",
+        "no-slash",
+        "a/b/c",
+        "../evil/repo",
+        "owner/..",
+        "owner--bad/repo",
+        " owner/repo",
+    ] {
+        let mut req = valid_req.clone();
+        req.repo = bad_repo.to_string();
+        assert!(req.validate().is_err(), "expected bad repo `{bad_repo}` to fail");
+    }
+
+    for bad_files in [
+        vec![],
+        vec!["../escape.gguf".to_string()],
+        vec!["/absolute.gguf".to_string()],
+        vec!["nested\\backslash.gguf".to_string()],
+        vec!["README.md".to_string()],
+        vec!["dup.gguf".to_string(), "dup.gguf".to_string()],
+    ] {
+        let mut req = valid_req.clone();
+        req.files = bad_files.clone();
+        assert!(req.validate().is_err(), "expected bad files `{bad_files:?}` to fail");
+    }
+
+    let mut blank_name = valid_req.clone();
+    blank_name.display_name = Some("   ".to_string());
+    assert!(blank_name.validate().is_err());
 }

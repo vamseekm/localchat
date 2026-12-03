@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::storage::{TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN};
 
 /// Rejects empty or whitespace-only text fields.
@@ -9,6 +11,81 @@ pub(crate) fn non_blank(value: &str, _context: &()) -> garde::Result {
         return Err(garde::Error::new("must not be empty"));
     }
     Ok(())
+}
+
+/// Rejects `Some(text)` values that contain only whitespace while allowing `None`.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is `Some` with no non-whitespace characters.
+pub(crate) fn optional_non_blank(value: &Option<String>, _context: &()) -> garde::Result {
+    if let Some(text) = value
+        && text.trim().is_empty()
+    {
+        return Err(garde::Error::new("must not be empty"));
+    }
+    Ok(())
+}
+
+/// Validates a Hugging Face repository identifier in strict `owner/name` form.
+///
+/// # Errors
+/// Returns a [`garde::Error`] if `value` has surrounding whitespace, does not split into two
+/// safe non-empty segments, contains control/query/path-traversal tokens, or has `--` in `owner`.
+pub(crate) fn valid_hf_repo(value: &str, _context: &()) -> garde::Result {
+    if value.is_empty() || value.trim() != value {
+        return Err(garde::Error::new("must be a trimmed owner/name repository"));
+    }
+    let Some((owner, name)) = value.split_once('/') else {
+        return Err(garde::Error::new("must be in owner/name format"));
+    };
+    if name.contains('/') || owner.contains("--") {
+        return Err(garde::Error::new("must be a valid owner/name repository"));
+    }
+    if !is_safe_path_segment(owner) || !is_safe_path_segment(name) {
+        return Err(garde::Error::new("contains unsafe repository characters"));
+    }
+    Ok(())
+}
+
+/// Validates a non-empty, deduplicated list of relative `.gguf` file paths inside a repository.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `files` is empty, contains duplicate paths, or includes any
+/// absolute, non-`.gguf`, or path-traversal entry.
+pub(crate) fn valid_gguf_files(files: &[String], _context: &()) -> garde::Result {
+    if files.is_empty() {
+        return Err(garde::Error::new("must include at least one GGUF file"));
+    }
+    let mut seen = HashSet::with_capacity(files.len());
+    for path in files {
+        if path.is_empty()
+            || path.trim() != path
+            || path.starts_with('/')
+            || path.ends_with('/')
+            || path.contains('\\')
+            || !path.to_ascii_lowercase().ends_with(".gguf")
+        {
+            return Err(garde::Error::new("must be a safe relative .gguf file path"));
+        }
+        if !path.split('/').all(is_safe_path_segment) {
+            return Err(garde::Error::new("contains unsafe file path segments"));
+        }
+        if !seen.insert(path.as_str()) {
+            return Err(garde::Error::new("must not contain duplicate file paths"));
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when `segment` is a safe single path component with no traversal or URI markers.
+fn is_safe_path_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.contains("..")
+        && !segment.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '?' | '#' | ':')
+        })
 }
 
 /// Validates an optional `temperature` override, requiring a finite value in

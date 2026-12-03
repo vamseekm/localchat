@@ -13,7 +13,7 @@ Design and interaction reference: [`../references/ui-guide.md`](../references/ui
 - `src/app.rs` and `src/main.rs`: starts `gpui_platform::application()` on native and `gpui_platform::single_threaded_web()` with `gpui_platform::web_init()` on `wasm32`. Registers bundled SIL OFL-1.1 IBM Plex Sans fonts (`crates/ui/assets/fonts/`) on `wasm32`.
 - `src/theme.rs`: neutral dark charcoal palette tokens owned by [`../preferences/theme.md`](../preferences/theme.md).
 - `src/client/` (`mod.rs` facade): cross-target HTTP JSON and SSE streaming client:
-  - `endpoints.rs`: single shared definition of all 14 typed API calls.
+  - `endpoints.rs`: single shared definition of all 17 typed API calls (including Hugging Face GGUF search, repo precision listing, and custom download).
   - `sse.rs`: `SseChunkParser`, `endpoint_url`, and shared SSE byte-forwarding/tail-flushing helpers.
   - `native.rs`: `reqwest` + 2-thread Tokio runtime transport and `AbortGuard` (`LCHAT_BACKEND` / CLI URL defaulting to `http://127.0.0.1:8080`).
   - `wasm.rs`: browser `fetch` + `ReadableStream` + `AbortController` transport and `AbortGuard` against same-origin `/api/*`.
@@ -22,7 +22,7 @@ Design and interaction reference: [`../references/ui-guide.md`](../references/ui
   - `chat.rs`: `ChatState`, `ConnectionState`, `DisplayMessage`.
   - `thinking.rs`: `ThinkingPreview`, `thinking_tail_preview`.
   - `conversations.rs`: `ConversationsState`, `ConversationGroup`, `current_unix_ms`.
-  - `weights.rs`: `WeightsState`, `WeightAction`, `WeightSummary`, `format_bytes`, `format_speed`, `download_progress_ratio`, `download_progress_percent`.
+  - `weights.rs`: `WeightsState`, `WeightAction`, `WeightSummary`, `WeightsSearchState`, `HubSearchStatus`, `GroupDetailState`, `format_bytes`, `format_compact_count`, `format_context_length`, `format_speed`, `download_progress_ratio`, `download_progress_percent`.
   - `settings.rs`: `SettingsState`, `SettingsSaveState`, `ToggleSettingField`.
 - `src/input/` (`mod.rs` facade; `editing.rs`, `ime.rs`, `element.rs`): minimal `EntityInputHandler` text input (`PromptInput`) supporting typing, `set_text`, cursor movement, selection, clipboard, `Enter` submit, and `Escape` cancel.
 - `src/components/` (`mod.rs` facade; `primitives.rs`): reusable GPUI building blocks (cards, buttons, error banners, status dots, metadata chips, pill switches, `StepperConfig` numeric steppers, and centered page scroll containers).
@@ -30,5 +30,5 @@ Design and interaction reference: [`../references/ui-guide.md`](../references/ui
   - `shell.rs`: thin `AppShell` owning shared state, inputs, page switching, startup restore, weights-status polling (`GET /api/weights/status`), separate read/mutation task slots with request generation guards, and top-level `Render`.
   - `topbar.rs`: top navigation bar, sidebar toggle, and connection status pill.
   - `chat/` (`mod.rs`, `actions.rs`, `view.rs`, `sidebar.rs`): generation-guarded chat streaming, conversation CRUD with double-submit guards, collapsible history sidebar (`< 760 px` overlay drawer), message thread, thinking disclosure, and composer.
-  - `weights/` (`mod.rs`, `actions.rs`, `view.rs`): per-weight guarded download/cancel/delete/load actions (isolated from background refreshes), 400 ms download polling, and catalog cards.
+  - `weights/` (`mod.rs`, `actions.rs`, `view.rs`): Hugging Face GGUF search with sort (`Downloads`, `Trending`, `Likes`, `Recent`), Split View master-detail layout with cleaned Model Card and one merged precisions list across uploaders, per-weight guarded download/cancel/delete/load actions, 400 ms download polling synced into search rows, and `Your weights` cards.
   - `settings/` (`mod.rs`, `actions.rs`, `view.rs`): settings persistence actions (preserving unsaved form edits across immediate toggles) and Startup, Generation, and Local storage cards.

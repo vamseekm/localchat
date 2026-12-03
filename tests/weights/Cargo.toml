@@ -13,6 +13,7 @@ path = "tests/weights.rs"
 axum = "0.8"
 futures.workspace = true
 protocol = { path = "../../crates/protocol" }
+serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 weights = { path = "../../crates/weights" }

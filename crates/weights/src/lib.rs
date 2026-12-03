@@ -9,6 +9,7 @@ mod catalog;
 mod download_job;
 mod downloader;
 mod error;
+mod hub;
 mod progress;
 mod resolved;
 mod store;

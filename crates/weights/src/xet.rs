@@ -560,7 +560,7 @@ fn build_xet_auth_headers() -> HeaderMap {
 }
 
 /// Resolves an optional `Bearer <token>` header from `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN`.
-fn resolve_auth_header() -> Option<String> {
+pub(crate) fn resolve_auth_header() -> Option<String> {
     let token = std::env::var("HF_TOKEN")
         .ok()
         .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok())?;

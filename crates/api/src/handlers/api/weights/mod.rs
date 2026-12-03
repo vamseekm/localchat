@@ -1,5 +1,9 @@
-//! Route handlers for `/api/weights`, `/api/weights/status`, and nested `/api/weights/{id}` (`_id`) endpoints.
+//! Route handlers for `/api/weights`, `/api/weights/status`, `/api/weights/search`,
+//! `/api/weights/search/files`, `/api/weights/download`, and nested `/api/weights/{id}` (`_id`)
+//! endpoints.
 
 pub(crate) mod _id;
+pub(crate) mod download;
 pub(crate) mod get;
+pub(crate) mod search;
 pub(crate) mod status;

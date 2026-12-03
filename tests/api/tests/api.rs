@@ -16,8 +16,9 @@ use futures::channel::mpsc::{self, UnboundedReceiver};
 use inference::{BoxFuture, InferenceEngine, WeightsTarget};
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    EngineStatus, GenerationParams, HealthResponse, Role, SendConversationMessageRequest, Settings,
-    SettingsPatch, StreamEvent, UpdateConversationRequest, WeightDownloadState,
+    DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse,
+    HubWeightFilesResponse, HubWeightSearchResponse, Role, SendConversationMessageRequest,
+    Settings, SettingsPatch, StreamEvent, UpdateConversationRequest, WeightDownloadState,
     WeightHealthResponse, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 use storage::Storage;
@@ -1197,4 +1198,243 @@ async fn api_config_last_storage_option_wins() {
         .await
         .unwrap();
     assert!(disk_convs.is_empty());
+}
+
+#[tokio::test]
+async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
+    let payload = b"api-custom-gguf-payload".to_vec();
+    let payload_for_get = payload.clone();
+    let mock_hf = spawn_router(
+        Router::new()
+            .route(
+                "/api/models",
+                get(|| async {
+                    axum::Json(serde_json::json!([
+                        {
+                            "id": "custom/Demo-3B-GGUF",
+                            "downloads": 42000,
+                            "likes": 120,
+                            "gated": false,
+                            "private": false,
+                            "tags": ["gguf", "base_model:org/Demo-3B", "license:apache-2.0"]
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/api/models/custom/Demo-3B-GGUF/tree/main",
+                get({
+                    let len = payload.len() as u64;
+                    move || async move {
+                        axum::Json(serde_json::json!([
+                            { "type": "file", "path": "mmproj-F16.gguf", "size": 100u64 },
+                            { "type": "file", "path": "Demo-3B-Q4_K_M.gguf", "size": len },
+                            { "type": "file", "path": "Demo-3B-BF16.gguf", "size": len * 2 }
+                        ]))
+                    }
+                }),
+            )
+            .route(
+                "/api/models/custom/Demo-3B-GGUF",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "id": "custom/Demo-3B-GGUF",
+                        "tags": ["gguf", "license:apache-2.0"],
+                        "gguf": {
+                            "architecture": "llama",
+                            "context_length": 32768,
+                            "total": 3_000_000_000u64
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/org/Demo-3B/raw/main/README.md",
+                get(|| async { "# Demo 3B\nCompact test model card.\n" }),
+            )
+            .route(
+                "/custom/Demo-3B-GGUF/resolve/main/Demo-3B-Q4_K_M.gguf",
+                head({
+                    let len = payload.len();
+                    move || async move {
+                        [
+                            (header::CONTENT_LENGTH, len.to_string()),
+                            (header::ETAG, "\"api-demo-etag\"".to_string()),
+                            (
+                                header::HeaderName::from_static("x-repo-commit"),
+                                COMMIT_SHA.to_string(),
+                            ),
+                        ]
+                    }
+                })
+                .get(move || {
+                    let body = payload_for_get.clone();
+                    async move {
+                        (
+                            [(header::CONTENT_LENGTH, body.len().to_string())],
+                            body,
+                        )
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let weights_dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        WeightStore::new(weights_dir.path().to_path_buf(), vec![])
+            .with_endpoint(Some(mock_hf.clone())),
+    );
+    let base_url = spawn_api(
+        ApiConfig::new()
+            .with_data_dir(data_dir.path().to_path_buf())
+            .with_weights(store)
+            .with_engine(Arc::new(MockEngine::unloaded())),
+    )
+    .await;
+    let client = reqwest::Client::new();
+
+    // Blank search or invalid sort returns 400 Bad Request.
+    let bad_search = client
+        .get(format!("{base_url}/api/weights/search?q=%20%20"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_search.status(), StatusCode::BAD_REQUEST);
+    let bad_sort = client
+        .get(format!("{base_url}/api/weights/search?q=demo&sort=invalid"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sort.status(), StatusCode::BAD_REQUEST);
+
+    // Valid search with explicit downloads sort returns grouped clean model name.
+    let search: HubWeightSearchResponse = client
+        .get(format!("{base_url}/api/weights/search?q=demo&sort=downloads"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search.results.len(), 1);
+    assert_eq!(search.results[0].display_name, "Demo 3B");
+    assert_eq!(search.results[0].sources[0].repo, "custom/Demo-3B-GGUF");
+
+    // Inspecting merged repo files returns all non-aux precisions sorted by size plus model card.
+    let files: HubWeightFilesResponse = client
+        .get(format!(
+            "{base_url}/api/weights/search/files?repos=custom/Demo-3B-GGUF&base_repo=org/Demo-3B"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let quants: Vec<&str> = files.variants.iter().map(|v| v.quantization.as_str()).collect();
+    assert_eq!(quants, vec!["Q4_K_M", "BF16"]);
+    assert_eq!(
+        files.card.as_ref().and_then(|c| c.architecture.as_deref()),
+        Some("llama")
+    );
+    assert!(
+        files
+            .card
+            .as_ref()
+            .is_some_and(|c| c.summary.contains("Compact test model card."))
+    );
+    let target = &files.variants[0];
+
+    // Path traversal download request is rejected at HTTP boundary with 400 Bad Request.
+    let bad_download = client
+        .post(format!("{base_url}/api/weights/download"))
+        .json(&DownloadHubWeightRequest {
+            repo: "custom/Demo-3B-GGUF".to_string(),
+            display_name: Some("Demo 3B".to_string()),
+            files: vec!["../escape.gguf".to_string()],
+            size_bytes: 10,
+            quantization: Some("Q4_K_M".to_string()),
+            license: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_download.status(), StatusCode::BAD_REQUEST);
+
+    // Valid custom download succeeds, finishes, loads into engine, and persists active_weight_id.
+    let started: WeightsResponse = client
+        .post(format!("{base_url}/api/weights/download"))
+        .json(&DownloadHubWeightRequest {
+            repo: "custom/Demo-3B-GGUF".to_string(),
+            display_name: Some("Demo 3B".to_string()),
+            files: target.files.clone(),
+            size_bytes: target.size_bytes,
+            quantization: Some(target.quantization.clone()),
+            license: Some("apache-2.0".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(started.weights.iter().any(|w| w.id == target.weight_id));
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let snap: WeightsResponse = client
+                .get(format!("{base_url}/api/weights"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if snap.weights.iter().any(|w| {
+                w.id == target.weight_id
+                    && matches!(w.download, WeightDownloadState::Downloaded { .. })
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("custom API download should finish");
+
+    let loaded: WeightsResponse = client
+        .post(format!("{base_url}/api/weights/{}/load", target.weight_id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(loaded.weights.iter().any(|w| w.id == target.weight_id && w.active));
+
+    // Fresh server restart with empty built-in catalog auto-restores the custom GGUF weight.
+    let restored_engine = Arc::new(MockEngine::unloaded());
+    let restarted_store = Arc::new(
+        WeightStore::new(weights_dir.path().to_path_buf(), vec![]).with_endpoint(Some(mock_hf)),
+    );
+    let (_router, restore_task) = ApiServer::build_with_restore(
+        ApiConfig::new()
+            .with_data_dir(data_dir.path().to_path_buf())
+            .with_weights(restarted_store)
+            .with_engine(Arc::clone(&restored_engine) as Arc<dyn InferenceEngine>),
+    )
+    .await
+    .unwrap();
+    restore_task.await;
+    assert_eq!(restored_engine.status().status, EngineStatus::Ready);
 }

@@ -2,14 +2,16 @@
 
 Covers weight discovery, downloads, cancellation, deletion, loading, and startup auto-restore across `crates/ui`, `crates/api`, `crates/weights`, `crates/inference`, `crates/storage`, and `crates/backend`.
 
-## 1. Catalog and Cache Inspection
-- `GET /api/weights` queries `WeightStore` (`crates/weights`), which checks the shared Hugging Face Hub cache (`HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`) without making network calls for already-cached GGUF snapshots.
-- On startup, `WeightStore` cleans up leftover `.incomplete` download files.
+## 1. Catalog, Cache Discovery, and Hugging Face Search
+- `GET /api/weights` queries `WeightStore` (`crates/weights`), which checks the shared Hugging Face Hub cache (`HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`) without making network calls for already-cached GGUF snapshots and auto-discovers cached custom GGUF checkpoints outside the built-in catalog.
+- `GET /api/weights/search?q=<query>&sort=<downloads|trending|likes|recent>&limit=<n>` queries Hugging Face GGUF repositories (honoring `HF_ENDPOINT` and `HF_TOKEN`), merges uploaders by normalized model name, and sorts results by downloads, trending, likes, or update time.
+- `GET /api/weights/search/files?repos=<r1,r2>&base_repo=<owner/name>` concurrently fetches and merges loadable `.gguf` precision variants across uploaders into one deduplicated list (excluding `mmproj`/`imatrix`, grouping complete split shards, preferring locally cached/downloading entries, and sorting by byte size) alongside the cleaned Hugging Face model card (`base_repo` README with automatic fallback to primary GGUF repo README).
+- On startup, `WeightStore` cleans up leftover `.incomplete` download files across built-in and cached repositories.
 
 ## 2. Download, Progress Polling, and Cancel
-1. Clicking **Download** calls `POST /api/weights/{id}/download`, starting an async `hf-hub 1.0` (Xet/HTTP) download job in `WeightStore`.
-2. While any weight has an active download state, `crates/ui` polls `GET /api/weights` every `400 ms` and shows a subtle indicator dot on the `Weights` tab.
-3. Clicking **Cancel** calls `POST /api/weights/{id}/cancel`, aborting the transfer and removing `.incomplete` files.
+1. Clicking **Download** on a starter card calls `POST /api/weights/{id}/download`; clicking **Download** on a searched Hugging Face precision calls `POST /api/weights/download` with a `garde`-validated `DownloadHubWeightRequest`, registering the dynamic entry (or reusing a matching built-in ID) and starting an async `hf-hub 1.0` (Xet/HTTP) download job in `WeightStore`.
+2. While any weight has an active download state, `crates/ui` polls `GET /api/weights` every `400 ms`, syncs live statuses into cached search precision tiles, and shows a subtle indicator dot on the `Weights` tab.
+3. Clicking **Cancel** calls `POST /api/weights/{id}/cancel`, aborting the transfer, removing `.incomplete` files, and dropping uncached custom entries from the dynamic list.
 
 ## 3. Load Active Weights
 1. Clicking **Use in chat** calls `POST /api/weights/{id}/load`.
