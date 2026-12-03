@@ -60,25 +60,6 @@ impl AppShell {
         });
     }
 
-    /// Refreshes settings counts quietly without cancelling an in-flight save or overwriting drafts.
-    pub(in crate::screens) fn refresh_settings_counts(&mut self, cx: &mut Context<Self>) {
-        let base_url = self.api_base_url.clone();
-        self.spawn_in_slot(
-            |s| &mut s.settings_refresh,
-            async move { client::fetch_settings(&base_url).await },
-            |view, result, _| {
-                if let Ok(saved) = result {
-                    if !view.settings.is_dirty() && !view.settings.is_saving() {
-                        view.settings.apply_response(Ok(saved), false);
-                    } else {
-                        view.settings.saved = Some(saved);
-                    }
-                }
-            },
-            cx,
-        );
-    }
-
     /// Flips one immediate boolean setting (`auto_load_last_weights` or `enable_thinking`) and
     /// persists it via `PATCH /api/settings` without discarding unsaved form edits.
     pub(in crate::screens) fn toggle_setting(

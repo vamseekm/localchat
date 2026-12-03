@@ -7,14 +7,14 @@ use protocol::{
 use crate::{
     components::{
         ClickExt, DivExt, active_badge, bold_label, compact_button, error_banner, hstack,
-        muted_label, outline_button, page_header, page_scroll_container, primary_button,
-        secondary_button, segmented_button, segmented_group, status_dot, surface_card, text_label,
-        vstack,
+        muted_label, outline_button, page_scroll_container, primary_button, secondary_button,
+        segmented_button, segmented_group, surface_card, text_label, vstack,
     },
     state::{
         GroupDetailState, HubSearchStatus, LoadStatus, WeightAction, card_source_repo,
         download_progress_percent, download_progress_ratio, format_bytes, format_compact_count,
-        format_context_length, format_group_publishers, format_speed, primary_group_repo,
+        format_context_length, format_group_publishers, format_speed, format_weight_metadata,
+        primary_group_repo,
     },
     theme,
 };
@@ -57,18 +57,10 @@ impl AppShell {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let header = page_header(
-            "Weights",
-            "Search Hugging Face models, inspect model cards, and pick any available GGUF precision.",
-        )
-        .when(!self.weights.weights_dir.is_empty(), |el| {
-            el.child(
-                muted_label(12.0, format!("Saved to {}", self.weights.weights_dir)).pt(px(2.0)),
-            )
-        });
+        let header = bold_label(18.0, theme::TEXT_PRIMARY, "Weights");
 
         let body_section = match self.weights.load_status {
-            LoadStatus::Loading => muted_label(13.0, "Loading weights catalog..."),
+            LoadStatus::Loading => muted_label(13.0, "Loading..."),
             LoadStatus::Failed => muted_label(13.0, "Unable to load weights catalog."),
             LoadStatus::Loaded => self.render_your_weights_section(narrow, cx),
         };
@@ -151,11 +143,7 @@ impl AppShell {
                 }),
         );
 
-        let sort_row = hstack(10.0)
-            .w_full()
-            .flex_wrap()
-            .child(muted_label(12.0, "Sort by"))
-            .child(sort_group);
+        let sort_row = hstack(0.0).w_full().flex_wrap().child(sort_group);
 
         vstack(10.0).w_full().child(search_row).child(sort_row)
     }
@@ -171,7 +159,7 @@ impl AppShell {
     ) -> Option<Div> {
         match &self.weights_search.status {
             HubSearchStatus::Idle => None,
-            HubSearchStatus::Searching => Some(muted_card("Searching Hugging Face...")),
+            HubSearchStatus::Searching => Some(muted_card("Searching...")),
             HubSearchStatus::Failed(err) => Some(error_banner(err.clone())),
             HubSearchStatus::Loaded if self.weights_search.results.is_empty() => {
                 Some(muted_card(format!(
@@ -196,16 +184,11 @@ impl AppShell {
                         .py(px(10.0))
                         .border_b_1()
                         .border_color(rgb(theme::BORDER_SUBTLE))
-                        .justify_between()
                         .child(
-                            outline_button("weights-split-back", "Back to models", 10.0)
+                            outline_button("weights-split-back", "Back", 10.0)
                                 .h(px(28.0))
                                 .on_press(cx, |this, cx| this.clear_search_selection(cx)),
-                        )
-                        .child(muted_label(
-                            12.0,
-                            format!("{} models", self.weights_search.results.len()),
-                        ));
+                        );
                     Some(
                         col.child(back_bar)
                             .child(self.render_detail_pane(group, compact, cx)),
@@ -213,13 +196,7 @@ impl AppShell {
                 } else {
                     let detail = match self.weights_search.selected_group() {
                         Some(group) => self.render_detail_pane(group, compact, cx),
-                        None => muted_label(
-                            13.0,
-                            "Select a model to inspect its model card and precisions.",
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .p(px(20.0)),
+                        None => div().flex_1().min_w_0(),
                     };
                     Some(
                         frame
@@ -244,17 +221,6 @@ impl AppShell {
                     .border_color(rgb(theme::BORDER_SUBTLE))
             })
             .when(!split_column, |el| el.w_full())
-            .child(
-                hstack(0.0)
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .justify_between()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child(format!("Models ({})", self.weights_search.results.len()))
-                    .child(self.weights_search.sort.label()),
-            )
             .children(
                 self.weights_search
                     .results
@@ -345,10 +311,7 @@ impl AppShell {
             .p(px(18.0))
             .child(header_col);
         match self.weights_search.group_detail(&group.id) {
-            None | Some(GroupDetailState::Loading) => pane.child(muted_label(
-                13.0,
-                "Loading model card and available precisions...",
-            )),
+            None | Some(GroupDetailState::Loading) => pane.child(muted_label(13.0, "Loading...")),
             Some(GroupDetailState::Failed(err)) => pane.child(error_banner(err.clone())),
             Some(GroupDetailState::Loaded { variants, card }) => pane
                 .when_some(card.as_ref(), |el, model_card| {
@@ -362,19 +325,17 @@ impl AppShell {
     /// README summary).
     fn render_model_card(&self, card: &HubWeightCard, cx: &mut Context<Self>) -> Div {
         let facts: Vec<String> = [
-            ("Architecture", card.architecture.clone()),
-            ("Parameters", card.parameters.clone()),
-            ("Context", card.context_length.map(format_context_length)),
-            ("License", card.license.clone()),
-            (
-                "Updated",
-                card.last_modified
-                    .as_deref()
-                    .map(|d| d.get(..10).unwrap_or(d).to_string()),
-            ),
+            card.architecture.clone(),
+            card.parameters.clone(),
+            card.context_length
+                .map(|tokens| format!("{} context", format_context_length(tokens))),
+            card.license.clone(),
+            card.last_modified
+                .as_deref()
+                .map(|d| d.get(..10).unwrap_or(d).to_string()),
         ]
         .into_iter()
-        .filter_map(|(k, v)| v.map(|val| format!("{k}: {val}")))
+        .flatten()
         .collect();
 
         let (summary_text, can_expand) =
@@ -427,11 +388,9 @@ impl AppShell {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let section = vstack(6.0).w_full().child(bold_label(
-            13.0,
-            theme::TEXT_PRIMARY,
-            format!("Precisions ({})", variants.len()),
-        ));
+        let section = vstack(6.0)
+            .w_full()
+            .child(bold_label(13.0, theme::TEXT_PRIMARY, "Precisions"));
         if variants.is_empty() {
             return section.child(muted_label(
                 13.0,
@@ -456,13 +415,7 @@ impl AppShell {
                     .child(div().w(px(80.0)).flex_shrink_0().child("Size"))
                     .child(div().flex_1().min_w_0().child("Repo & File"))
             })
-            .child(
-                hstack(0.0)
-                    .w(px(106.0))
-                    .flex_shrink_0()
-                    .justify_end()
-                    .child("Action"),
-            );
+            .child(div().w(px(106.0)).flex_shrink_0());
 
         section.child(
             vstack(0.0).w_full().child(header).children(
@@ -670,41 +623,21 @@ impl AppShell {
     /// Renders the `Your weights` section with one card per model and inline quantization variant
     /// rows, ordered with active downloads first, then active/downloaded models, then starter models.
     fn render_your_weights_section(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
-        let count = |f: fn(&WeightVariant) -> bool| {
-            self.weights.variants().filter(|variant| f(variant)).count()
-        };
-        let dl_ing = count(|v| matches!(v.download, WeightDownloadState::Downloading { .. }));
-        let dl_ed = count(|v| matches!(v.download, WeightDownloadState::Downloaded { .. }));
-        let summary_text = [
-            (dl_ing > 0).then(|| format!("{dl_ing} downloading")),
-            (dl_ed > 0).then(|| format!("{dl_ed} downloaded")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
-
         let mut indices: Vec<usize> = (0..self.weights.weights.len()).collect();
         indices.sort_by_key(|&idx| (model_sort_rank(&self.weights.weights[idx]), idx));
 
-        let header = hstack(12.0)
+        vstack(12.0)
             .w_full()
-            .items_baseline()
-            .justify_between()
             .child(bold_label(15.0, theme::TEXT_PRIMARY, "Your weights"))
-            .when(!summary_text.is_empty(), |el| {
-                el.child(muted_label(12.0, summary_text))
-            });
-
-        vstack(12.0).w_full().child(header).children(
-            indices
-                .into_iter()
-                .map(|idx| self.render_weight_card(idx, &self.weights.weights[idx], narrow, cx)),
-        )
+            .children(
+                indices
+                    .into_iter()
+                    .map(|idx| self.render_weight_card(idx, &self.weights.weights[idx], narrow, cx)),
+            )
     }
 
-    /// Renders one grouped model card with its header metadata and compact inline variant rows
-    /// (Option B) for downloading, cancelling, deleting, or loading individual quantizations.
+    /// Renders one grouped model card with its quiet header metadata and compact inline variant rows
+    /// for downloading, cancelling, deleting, or loading individual quantizations.
     fn render_weight_card(
         &self,
         model_idx: usize,
@@ -712,15 +645,7 @@ impl AppShell {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut meta_parts = Vec::new();
-        if !model.parameters.trim().is_empty() {
-            meta_parts.push(model.parameters.as_str());
-        }
-        meta_parts.push(model.format.label());
-        if !model.license.trim().is_empty() {
-            meta_parts.push(model.license.as_str());
-        }
-
+        let metadata = format_weight_metadata(model);
         let shared_repo = shared_model_repo(model);
         let header = vstack(3.0)
             .child(
@@ -728,7 +653,9 @@ impl AppShell {
                     .flex_wrap()
                     .items_baseline()
                     .child(bold_label(15.0, theme::TEXT_PRIMARY, model.name.clone()))
-                    .child(muted_label(12.5, meta_parts.join(" · "))),
+                    .when(!metadata.is_empty(), |el| {
+                        el.child(muted_label(12.5, metadata))
+                    }),
             )
             .when_some(shared_repo, |el, repo| {
                 el.child(muted_label(12.5, repo.to_string()))
@@ -772,39 +699,12 @@ impl AppShell {
         let size_label = text_label(12.5, theme::TEXT_SECONDARY, format_bytes(display_bytes))
             .when(!narrow, |el| el.min_w(px(64.0)));
 
-        let status_el = match &variant.download {
-            WeightDownloadState::Downloaded { .. } => {
-                let text = if variant.active {
-                    "Downloaded · Active"
-                } else {
-                    "Downloaded"
-                };
-                hstack(6.0)
-                    .text_size(px(12.5))
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(status_dot(theme::STATUS_READY, 6.0))
-                    .child(text)
-            }
-            WeightDownloadState::Downloading {
-                downloaded_bytes,
-                total_bytes,
-                ..
-            } => {
-                let pct =
-                    download_progress_percent(*downloaded_bytes, *total_bytes, variant.size_bytes);
-                muted_label(12.5, format!("Downloading {pct}%"))
-            }
-            WeightDownloadState::Failed { .. } => muted_label(12.5, "Download failed"),
-            WeightDownloadState::NotDownloaded => muted_label(12.5, "Not downloaded"),
-        };
-
         let info = hstack(if narrow { 8.0 } else { 14.0 })
             .flex_wrap()
             .flex_1()
             .min_w(px(180.0))
             .child(quant_label)
             .child(size_label)
-            .child(status_el)
             .when(show_repo && !variant.repo.trim().is_empty(), |el| {
                 el.child(muted_label(12.0, variant.repo.clone()))
             });

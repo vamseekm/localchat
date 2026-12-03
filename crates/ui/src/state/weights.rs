@@ -116,6 +116,16 @@ impl WeightsState {
     }
 }
 
+/// Formats a compact single-line factual metadata summary for one grouped [`WeightRecord`] model
+/// card header without redundant `GGUF` format labels.
+pub fn format_weight_metadata(model: &WeightRecord) -> String {
+    [model.parameters.trim(), model.license.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// Formats a byte count into a compact human-readable binary unit (`B`, `KB`, `MB`, or `GB`).
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;

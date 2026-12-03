@@ -4,7 +4,7 @@ use protocol::{ParsedMessage, Role};
 use crate::{
     components::{
         ClickExt, DivExt, bold_label, error_banner, hstack, muted_label, outline_button,
-        primary_button, secondary_button, status_dot, text_label, titled_block, vstack,
+        primary_button, secondary_button, status_dot, text_label, vstack,
     },
     state::{
         ActivePage, ConnectionState, DisplayMessage, ToggleSettingField, thinking_tail_preview,
@@ -18,50 +18,38 @@ const THINKING_PREVIEW_LINES: usize = 3;
 const THINKING_PREVIEW_CHARS_DESKTOP: usize = 112;
 const THINKING_PREVIEW_CHARS_NARROW: usize = 52;
 
-/// Appends a muted `·` separator and a 12 px label to an inline metadata row.
-fn append_meta_item<P: ParentElement>(
-    row: P,
-    color: u32,
-    text: impl Into<gpui::SharedString>,
-) -> P {
-    row.child(muted_label(12.0, "·"))
-        .child(text_label(12.0, color, text))
-}
-
 impl AppShell {
     /// Renders the Chat page combining the collapsible left history rail (desktop) or drawer +
     /// title strip (narrow) with the scrollable message thread and bottom prompt composer.
     pub(in crate::screens) fn render_chat_body(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
-        let is_ready = matches!(self.state.connection, ConnectionState::Ready { .. });
-        let weights_label = self.active_weights_label().map(str::to_string);
+        let needs_weights = matches!(self.state.connection, ConnectionState::NoWeights);
+        let inline_error = self
+            .state
+            .error
+            .as_ref()
+            .map(|error| format!("Error: {error}"))
+            .or_else(|| self.state.connection_error());
         let message_count = self.state.messages.len();
         let streaming = self.state.streaming;
 
-        // Build either the empty/no-weights guide or the chronological message thread.
+        // Build either the quiet empty state (with Open Weights when unloaded) or the thread.
         let messages_col = vstack(20.0)
             .w_full()
             .max_w(px(720.0))
             .mx_auto()
-            .when(self.state.messages.is_empty(), |el| {
-                el.child(self.render_empty_chat(is_ready, cx))
+            .when(self.state.messages.is_empty() && needs_weights, |el| {
+                el.child(self.render_empty_weights_action(cx))
             })
             .children(self.state.messages.iter().enumerate().map(|(idx, msg)| {
                 let is_last = idx + 1 == message_count;
                 match msg.role {
                     Role::User => render_user_message(msg),
-                    Role::Assistant => self.render_assistant_message(
-                        idx,
-                        msg,
-                        streaming && is_last,
-                        narrow,
-                        weights_label.as_deref(),
-                        cx,
-                    ),
+                    Role::Assistant => {
+                        self.render_assistant_message(idx, msg, streaming && is_last, narrow, cx)
+                    }
                 }
             }))
-            .when_some(self.state.error.as_ref(), |el, error| {
-                el.child(error_banner(format!("Error: {error}")))
-            });
+            .when_some(inline_error, |el, error| el.child(error_banner(error)));
 
         let inset_x = if narrow { px(14.0) } else { px(20.0) };
         let chat_scroll = div()
@@ -104,61 +92,32 @@ impl AppShell {
             })
     }
 
-    /// Renders the empty-thread prompt guide and optional `Open Weights` shortcut when unloaded.
-    fn render_empty_chat(&self, is_ready: bool, cx: &mut Context<Self>) -> Div {
-        let subtitle = if is_ready {
-            "Type a prompt below and press Enter. Conversations are saved automatically on this device."
-        } else {
-            "No local weights are loaded yet. Open Weights to download from Hugging Face."
-        };
-        let mut empty = titled_block("Local chat", subtitle, 15.0, 13.5, 8.0)
-            .pt(px(48.0))
-            .items_start();
-
-        if !is_ready {
-            empty = empty.child(
-                outline_button("empty-open-weights", "Open Weights", 12.0)
-                    .mt(px(4.0))
-                    .bg(rgb(theme::BG_SURFACE))
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme::TEXT_PRIMARY))
-                    .on_press_win(cx, |this, window, cx| {
-                        this.set_page(ActivePage::Weights, window, cx)
-                    }),
-            );
-        }
-        empty
+    /// Renders a single direct `Open Weights` action on an empty chat when no weights are loaded.
+    fn render_empty_weights_action(&self, cx: &mut Context<Self>) -> Div {
+        div().pt(px(48.0)).flex().items_start().child(
+            outline_button("empty-open-weights", "Open Weights", 12.0)
+                .bg(rgb(theme::BG_SURFACE))
+                .border_color(rgb(theme::BORDER_STRONG))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .on_press_win(cx, |this, window, cx| {
+                    this.set_page(ActivePage::Weights, window, cx)
+                }),
+        )
     }
 
-    /// Renders one assistant message with header metadata, optional thinking block, and answer text.
+    /// Renders one assistant message with an optional thinking block and answer text.
     fn render_assistant_message(
         &self,
         idx: usize,
         msg: &DisplayMessage,
         is_streaming_last: bool,
         narrow: bool,
-        weights_label: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Div {
         let parsed = ParsedMessage::parse(&msg.content);
         let is_live_thinking = is_streaming_last && parsed.thinking_open;
         let has_thinking = parsed.thinking.is_some() || is_live_thinking;
-
-        let meta = if is_streaming_last {
-            Some("Streaming reply...".to_string())
-        } else {
-            msg.weights_name
-                .clone()
-                .or_else(|| weights_label.map(str::to_string))
-        };
-
-        let header = hstack(8.0)
-            .text_size(px(12.0))
-            .child(bold_label(12.0, theme::TEXT_SECONDARY, "Assistant"))
-            .when_some(meta, |el, text| {
-                append_meta_item(el, theme::TEXT_MUTED, text)
-            });
 
         let body_text = if !parsed.answer.is_empty() {
             Some(parsed.answer.clone())
@@ -168,8 +127,7 @@ impl AppShell {
             None
         };
 
-        vstack(6.0)
-            .child(header)
+        vstack(8.0)
             .when(has_thinking, |el| {
                 el.child(self.render_thinking_block(
                     idx,
@@ -212,7 +170,6 @@ impl AppShell {
             .map(|thought| thinking_tail_preview(thought, THINKING_PREVIEW_LINES, preview_chars));
         let can_expand = preview.as_ref().is_some_and(|p| p.truncated);
         let expanded = thinking_expanded && can_expand;
-        let word_count = parsed.thinking_word_count();
 
         let indicator = if is_live_thinking {
             status_dot(theme::STATUS_READY, 6.0)
@@ -252,19 +209,7 @@ impl AppShell {
                     .on_press(cx, move |this, cx| this.toggle_message_thinking(idx, cx))
             })
             .child(indicator)
-            .child(bold_label(12.5, label_color, label_text))
-            .when(!is_live_thinking && word_count > 0, |el| {
-                let words = if word_count == 1 {
-                    "1 word".to_string()
-                } else {
-                    format!("{word_count} words")
-                };
-                append_meta_item(el, theme::TEXT_MUTED, words)
-            })
-            .when(can_expand, |el| {
-                let label = if expanded { "Show less" } else { "Show full" };
-                append_meta_item(el, theme::TEXT_SECONDARY, label)
-            });
+            .child(bold_label(12.5, label_color, label_text));
 
         vstack(6.0).items_start().child(trigger).when_some(
             parsed.thinking.as_ref().zip(preview),
@@ -293,8 +238,7 @@ impl AppShell {
         )
     }
 
-    /// Renders the bottom prompt composer with `PromptInput`, `Think` pill, `Send`/`Stop` button,
-    /// and keyboard/backend footer hints.
+    /// Renders the bottom prompt composer with `PromptInput`, `Think` toggle, and `Send`/`Stop`.
     fn render_composer(
         &self,
         narrow: bool,
@@ -355,12 +299,6 @@ impl AppShell {
             ))
             .child("Think");
 
-        let composer_hint = if narrow {
-            "Enter to send"
-        } else {
-            "Enter to send · Saved automatically"
-        };
-
         div()
             .w_full()
             .border_t_1()
@@ -370,30 +308,16 @@ impl AppShell {
             .pt(if narrow { px(12.0) } else { px(14.0) })
             .pb(if narrow { px(14.0) } else { px(16.0) })
             .child(
-                vstack(6.0)
+                hstack(8.0)
                     .w_full()
                     .max_w(px(720.0))
                     .mx_auto()
-                    .child(
-                        hstack(8.0)
-                            .w_full()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .box_style(theme::BG_SURFACE, theme::BORDER_STRONG, 12.0)
-                            .child(self.input.clone())
-                            .child(think_pill)
-                            .child(action_button),
-                    )
-                    .child(
-                        hstack(0.0)
-                            .w_full()
-                            .px(px(2.0))
-                            .justify_between()
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(composer_hint)
-                            .child(self.backend_display_label()),
-                    ),
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .box_style(theme::BG_SURFACE, theme::BORDER_STRONG, 12.0)
+                    .child(self.input.clone())
+                    .child(think_pill)
+                    .child(action_button),
             )
     }
 
@@ -423,14 +347,10 @@ impl AppShell {
 
 /// Renders one user message card in the conversation thread.
 fn render_user_message(msg: &DisplayMessage) -> Div {
-    vstack(6.0)
-        .child(bold_label(12.0, theme::TEXT_PRIMARY, "You"))
-        .child(
-            text_label(14.0, theme::TEXT_PRIMARY, msg.content.clone())
-                .w_full()
-                .px(px(14.0))
-                .py(px(12.0))
-                .line_height(px(22.0))
-                .box_style(theme::BG_SURFACE, theme::BORDER_SUBTLE, 10.0),
-        )
+    text_label(14.0, theme::TEXT_PRIMARY, msg.content.clone())
+        .w_full()
+        .px(px(14.0))
+        .py(px(12.0))
+        .line_height(px(22.0))
+        .box_style(theme::BG_SURFACE, theme::BORDER_SUBTLE, 10.0)
 }

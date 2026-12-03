@@ -200,27 +200,18 @@ impl ChatState {
         self.error = None;
     }
 
-    /// Returns the concise status badge label rendered in the top bar for the current connection state.
-    pub fn status_label(&self) -> String {
+    /// Returns an inline error message only when the backend is offline or weights failed to load.
+    pub fn connection_error(&self) -> Option<String> {
         match &self.connection {
-            ConnectionState::Checking => "Checking backend...".to_string(),
-            ConnectionState::NoWeights => "No weights loaded".to_string(),
-            ConnectionState::Loading { .. } => "Loading weights...".to_string(),
-            ConnectionState::Ready { weights_name } => format!("{weights_name} · Ready"),
-            ConnectionState::LoadFailed { weights_name, .. } => format!("{weights_name} · Failed"),
-            ConnectionState::Offline { .. } => "Backend offline".to_string(),
-        }
-    }
-
-    /// Returns a compact status label suitable for narrow viewports (`< 560 px`).
-    pub fn compact_status_label(&self) -> &'static str {
-        match &self.connection {
-            ConnectionState::Checking => "Checking",
-            ConnectionState::NoWeights => "Unloaded",
-            ConnectionState::Loading { .. } => "Loading",
-            ConnectionState::Ready { .. } => "Ready",
-            ConnectionState::LoadFailed { .. } => "Failed",
-            ConnectionState::Offline { .. } => "Offline",
+            ConnectionState::LoadFailed {
+                weights_name,
+                reason,
+            } => Some(format!("Failed to load {weights_name}: {reason}")),
+            ConnectionState::Offline { reason } => Some(format!("Backend offline: {reason}")),
+            ConnectionState::Checking
+            | ConnectionState::NoWeights
+            | ConnectionState::Loading { .. }
+            | ConnectionState::Ready { .. } => None,
         }
     }
 }

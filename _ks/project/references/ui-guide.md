@@ -1,40 +1,57 @@
 # UI Guide
 
+## Guideline: Quiet UI (No Unnecessary or Explanatory Labels)
+Owned by [`../preferences/quiet-ui.md`](../preferences/quiet-ui.md) and enforced across `crates/ui/src/screens/`:
+
+Every piece of visible text must earn its place in one of four categories:
+1. **Real content**: chat messages, conversation titles, date buckets (`Today`, `Yesterday`, `Earlier`), model card specs and README text, precision/size/repo rows, and the SQLite database file path.
+2. **Direct actions and self-explanatory controls**: `+ New chat`, `Send`, `Stop`, `Think`, `Open Weights`, `Download`, `Cancel`, `Use in chat`, `Delete`, `Save`, `Reset`, `Auto-load last weights`, `Enable thinking`, `System prompt`, `Temperature`, `Top-p`.
+3. **Live progress and brief mutation feedback**: active download progress bars (`downloaded / total · %` and transfer speed), `Thinking...`, `Saving...`, `Saved`, `Unsaved`, and active-download dot on `Weights`.
+4. **Unexpected errors**: inline `error_banner` messages when the backend is offline, weights fail to load, a download fails, or an API call fails.
+
+Do not add:
+- **Ambient status pills** for normal or idle state (such as `Model · Ready`, `No weights loaded`, or `Checking backend...` in the top bar).
+- **Footer counters, zero-state messages, or internal plumbing labels** (`0 saved chats`, `Local DB`, `same-origin`, `0 conversations · 0 messages`, `1 downloading · 2 downloaded`, `No saved chats yet.`).
+- **Explanatory subtitles, helper sentences, or micro text below controls** (`Enter to send · Saved automatically`, `Saved on this device`, `Applied to new replies`, `Higher is more varied`, `Optional`, or disk paths under page headings).
+- **Redundant tags or repeated state text** (`[GGUF]` chips when all weights are GGUF, `[Downloading]` chips next to a progress bar, `Active in chat` next to `Active`, `Ready to load` next to `Use in chat`, an `Action` column header above buttons, or repeating the active sort label inside a list header).
+- **Obvious role or chrome labels** (`You`, `Assistant`, `Streaming reply...`, `Sort by`, thinking word counts, or `Show full` / `Show less` on thinking headers).
+
 ## Theme: Neutral Dark Charcoal
 Owned by `crates/ui/src/theme.rs` and user preference [`../preferences/theme.md`](../preferences/theme.md):
+- Font: bundled IBM Plex Sans (`crates/ui/assets/fonts/`, Regular and SemiBold only).
 - Canvas background: `#111111` (`BG_CANVAS`)
 - Surface (top bar, sidebar rail, user card, weights/settings cards, composer): `#181818` (`BG_SURFACE`)
-- Elevated surface (status pill, active sidebar item, hover states, error banner): `#222222` (`BG_ELEVATED`)
-- Stop button / subtle pill surface: `#2b2b2b` (`BG_STOP`)
+- Elevated surface (active sidebar item, hover states, error banner): `#222222` (`BG_ELEVATED`)
+- Stop button / secondary control surface: `#2b2b2b` (`BG_STOP`)
 - Borders: `#2e2e2e` (`BORDER_SUBTLE`), `#404040` (`BORDER_STRONG`)
 - Text: `#ececec` (`TEXT_PRIMARY`), `#cfcfcf` (`TEXT_SECONDARY`), `#949494` (`TEXT_MUTED`)
-- Primary action (`Send`, `Save changes`, `Download`, `Use in chat`): `#ececec` background with `#111111` text
-- Live ready / saved indicator dot: `#6ee7b7` (`STATUS_READY`); offline/checking dot: `#949494` (`STATUS_OFFLINE`)
+- Primary action (`Send`, `Save`, `Download`, `Use in chat`): `#ececec` background with `#111111` text
+- Live active / saved indicator dot: `#6ee7b7` (`STATUS_READY`); inactive dot: `#949494` (`STATUS_OFFLINE`)
 
 ## Pattern: Collapsible Conversation Sidebar + `Chat | Weights | Settings` (Option A)
 Used by `crates/ui/src/screens/` (`AppShell`):
 - **When to use**: Multi-conversation local LLM chat with persisted backend history, Hugging Face weights management, and local settings shared identically on native macOS desktop and WebAssembly browser panes.
 - **Structure**:
-  1. Fixed `52 px` top bar (`crates/ui/src/screens/topbar.rs`): Chat sidebar toggle button (`30×30 px`), `lchat` title, segmented `Chat | Weights | Settings` switcher (with subtle active-download dot on `Weights`), and right-aligned live status pill (full label on desktop; compact `Ready` / `Unloaded` / `Offline` below `560 px`).
+  1. Fixed `52 px` top bar (`crates/ui/src/screens/topbar.rs`): Chat sidebar toggle button (`30x30 px`), `lchat` title, and segmented `Chat | Weights | Settings` switcher (with subtle active-download dot on `Weights`). No top-right status pill.
   2. **Chat page + Collapsible Sidebar** (`crates/ui/src/screens/chat/sidebar.rs`, `crates/ui/src/screens/chat/view.rs`):
-     - Desktop (`>= 760 px`): `248 px` collapsible left sidebar (`#181818`, `1 px` right border `#2e2e2e`, `12 px` padding) with `+ New chat`, date-grouped saved conversations (`Today`, `Yesterday`, `Earlier`), inline rename (`Edit`) and delete (`Del`) controls on the active row, and a `Local DB` count footer. Right pane holds the centered `max-width: 720 px` message thread (`20 px` horizontal inset, `20 px` gap) and bottom composer (`PromptInput` + `Send` / `Stop`).
+     - Desktop (`>= 760 px`): `248 px` collapsible left sidebar (`#181818`, `1 px` right border `#2e2e2e`, `12 px` padding) with `+ New chat`, date-grouped saved conversations (`Today`, `Yesterday`, `Earlier`), and inline rename (`Edit`) and delete (`Del`) controls on the active row. No sidebar footer or empty-list filler. Right pane holds the centered `max-width: 720 px` message thread (`20 px` horizontal inset, `20 px` gap) and bottom composer (`PromptInput` + `Think` + `Send` / `Stop`, with no footer row). User prompts render inside `#181818` cards; assistant replies render directly on `#111111` canvas without `You` / `Assistant` headers. Empty ready threads stay blank; unloaded empty threads show only `Open Weights`. Offline or load-failed states appear inline via `error_banner`.
      - Narrow (`< 760 px`): Sidebar auto-collapses into a compact top title bar (`+ New` button + clickable title) and opens as a `268 px` left overlay drawer with backdrop dismiss so messages retain full width (`14 px` horizontal inset).
-  3. **Weights page** (`crates/ui/src/screens/weights/view.rs`): Scrollable view (`id("weights-scroll")`, centered `max-width: 960 px`, `20 px` horizontal inset, `28 px` vertical padding) with a Hugging Face GGUF search bar (`PromptInput` with inline `Clear` and `Search` button), sort bar (`Downloads`, `Trending`, `Likes`, `Recent`), Split View search panel (left model list, right Model Card + single merged precision list), and `Your weights` `#181818` model cards (`#2e2e2e` border, `10 px` radius, `16 px` padding) grouping quantizations as compact `#111111` variant rows inside one card per model (ordered with active downloads first, then active/downloaded models, then remaining starter models).
-  4. **Settings page** (`crates/ui/src/screens/settings/view.rs`): Single-column scrollable settings view (`id("settings-scroll")`, centered `max-width: 720 px`, matching the Weights card system) with three `#181818` cards:
-     - **Startup weights**: Auto-load last active weights toggle + saved active weights status row.
-     - **Generation defaults**: `Enable thinking` toggle (default on, synced with the chat composer `Think` pill), optional `System prompt` (`PromptInput`), wrapping `Temperature` (`0.0–2.0`, `±0.10` stepper) and `Top-p` (`0.1–1.0`, `±0.05` stepper) controls, `Save changes`, `Reset defaults`, and inline `Saved` / `Unsaved changes` indicator.
-     - **Local storage**: Read-only SQLite database file path and saved conversation/message counts.
+  3. **Weights page** (`crates/ui/src/screens/weights/view.rs`): Scrollable view (`id("weights-scroll")`, centered `max-width: 960 px`, `20 px` horizontal inset, `28 px` vertical padding) with a plain `Weights` heading, Hugging Face search bar (`PromptInput` with inline `Clear` and `Search` button), sort bar (`Downloads`, `Trending`, `Likes`, `Recent`), Split View search panel (left model list, right Model Card + single merged precision list), and `Your weights` `#181818` model cards (`#2e2e2e` border, `10 px` radius, `16 px` padding) grouping quantizations as compact `#111111` variant rows inside one card per model (ordered with active downloads first, then active/downloaded models, then remaining starter models). Each model header shows the model name, factual metadata (`format_weight_metadata`, omitting `GGUF`), and shared repo when all variants share one; each variant row shows quantization, size, optional repo, action controls, and an active progress bar or error banner when applicable.
+  4. **Settings page** (`crates/ui/src/screens/settings/view.rs`): Single-column scrollable settings view (`id("settings-scroll")`, centered `max-width: 720 px`, matching the Weights card system) with a plain `Settings` heading and three `#181818` cards:
+     - **Startup**: `Auto-load last weights` toggle, plus a `Last active` inset row shown only when a weight is saved.
+     - **Generation**: `Enable thinking` toggle (default on, synced with the chat composer `Think` toggle), `System prompt` (`PromptInput`), wrapping `Temperature` (`0.0 - 2.0`, `±0.10` stepper) and `Top-p` (`0.1 - 1.0`, `±0.05` stepper) controls, `Save`, `Reset`, and transient `Saved` / `Unsaved` / `Saving...` indicator.
+     - **Storage**: Read-only `Database` SQLite file path.
 
-## Pattern: Minimal Left-Rail Thinking Disclosure + Composer `Think` Pill (Option A)
+## Pattern: Minimal Left-Rail Thinking Disclosure + Composer `Think` Toggle
 Used by `crates/ui/src/screens/chat/view.rs` and `crates/ui/src/state/thinking.rs`:
 - **When to use**: Displaying optional model reasoning (`<think>...</think>`) on assistant replies without adding heavy boxed chrome to the chat thread, while allowing one-click per-turn thinking control.
 - **How it works**:
   - `protocol::ParsedMessage::parse` separates thinking text from the final answer and hides empty `<think></think>` blocks completely (including legacy saved turns).
   - Non-empty thinking blocks (both live streaming and saved) show only the last 3 visual lines by default (`thinking_tail_preview`, prefixed with `… ` when earlier lines are omitted) beside a `2 px` left rail (`#2e2e2e`, or `#404040` while live streaming, `12 px` left padding, `12.5 px` `#949494` text).
-  - When earlier lines are omitted, clicking the header (`+ Thinking · N words · Show full`) or the truncated preview expands to the full thinking text (`− Thinking · N words · Show less`); clicking again returns to the compact 3-line tail view.
-  - A compact `Think` pill (`30 px` height, `#6ee7b7` dot when active) sits left of `Send` / `Stop` in the composer and persists immediately via `PATCH /api/settings` without overwriting unsaved Settings form edits.
+  - When earlier lines are omitted, clicking the header (`+ Thinking`) or the truncated preview expands to the full thinking text (`− Thinking`); clicking again returns to the compact 3-line tail view.
+  - A compact `Think` toggle (`30 px` height, `#6ee7b7` dot when active) sits left of `Send` / `Stop` in the composer and persists immediately via `PATCH /api/settings` without overwriting unsaved Settings form edits.
 - **Keyboard, async state, and interaction**:
-  - Initial fetches track explicit `LoadStatus` (`Loading`, `Loaded`, `Failed`) so first-load failures show clear unavailable/error text instead of infinite `"Loading..."` indicators.
+  - Initial fetches track explicit `LoadStatus` (`Loading`, `Loaded`, `Failed`) so first-load failures show clear unavailable/error text instead of infinite `Loading...` indicators.
   - Read refreshes and user mutations use separate task slots with request generation checks and double-submit guards so switching tabs never cancels in-flight weight loads or settings saves.
   - `PromptInput` receives focus on startup (Chat composer on `/chat` or `/chat/{id}`, Weights search input on `/weights`), on click, after creating or selecting a conversation, and when switching back to `Chat` or `Weights`.
   - Browser URLs map 1:1 to pages and conversations (`/chat`, `/chat/{id}`, `/weights`, `/settings`), normalizing `/` and trailing slashes via `replaceState`, pushing in-app navigation via `pushState`, and restoring page/chat state on reload and browser Back/Forward (`popstate`).
@@ -48,5 +65,5 @@ Used by `crates/ui/src/screens/weights/{actions.rs,view.rs}` and `crates/ui/src/
 - **When to use**: Searching remote Hugging Face GGUF models, sorting by popularity or recency, reading the model card, and picking any available bit precision from one merged list without separate uploader tabs.
 - **How it works**:
   - Top search bar (`weights_search_input` + `Search` button; `Enter` submits, `Escape` or `Clear` resets to idle) and sort switcher (`Downloads`, `Trending`, `Likes`, `Recent`) query `GET /api/weights/search`, merging uploaders by normalized model name.
-  - Desktop (`>= 760 px`) renders a side-by-side `#181818` Split View (`272 px` left model list showing model name, primary repo, and GGUF publisher summary beside the right detail pane). Narrow (`< 760 px`) stacks into a model list or selected detail pane with a `Back to models` button.
-  - The detail pane shows the model title, canonical repo and merged GGUF publishers, the cleaned Hugging Face **Model card** (source repo in the header, structured GGUF architecture, parameter count, context length, license, update date, plus collapsible plain-text README excerpt) above one merged **Precisions** list (`IQ2_XXS` through `BF16`/`F16`/`F32`, deduplicated across uploaders and sorted by byte size) showing each row's publishing `owner/repo` alongside the filename (desktop) or under the precision label (narrow) with direct per-row `Download`, `Cancel`, `Use in chat`, or `Active` actions synced live during 400 ms polling.
+  - Desktop (`>= 760 px`) renders a side-by-side `#181818` Split View (`272 px` left model list showing model name, primary repo, and GGUF publisher summary beside the right detail pane). Narrow (`< 760 px`) stacks into a model list or selected detail pane with a `Back` button.
+  - The detail pane shows the model title, canonical repo and merged GGUF publishers, the cleaned Hugging Face **Model card** (source repo in the header, compact factual specs, plus collapsible plain-text README excerpt) above one merged **Precisions** list (`IQ2_XXS` through `BF16`/`F16`/`F32`, deduplicated across uploaders and sorted by byte size) showing each row's publishing `owner/repo` alongside the filename (desktop) or under the precision label (narrow) with direct per-row `Download`, `Cancel`, `Use in chat`, or `Active` actions synced live during 400 ms polling.

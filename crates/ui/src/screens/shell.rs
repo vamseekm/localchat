@@ -11,8 +11,8 @@ use crate::{
     components::vstack,
     input::{PromptInput, PromptInputEvent},
     state::{
-        ActivePage, AppRoute, ChatState, ConnectionState, ConversationsState, LoadStatus,
-        SettingsState, WeightsSearchState, WeightsState,
+        ActivePage, AppRoute, ChatState, ConversationsState, LoadStatus, SettingsState,
+        WeightsSearchState, WeightsState,
     },
     theme,
 };
@@ -111,9 +111,8 @@ impl AppShell {
         let mk = |ph: &'static str, cx: &mut Context<Self>| cx.new(|cx| PromptInput::new(ph, cx));
         let input = mk("Type a prompt...", cx);
         let rename_input = mk("Conversation title...", cx);
-        let system_prompt_input = mk("Optional default instructions for replies...", cx);
-        let search_ph = "Search Hugging Face GGUF models (e.g. gemma-3, qwen3.5, llama)...";
-        let weights_search_input = mk(search_ph, cx);
+        let system_prompt_input = mk("System prompt...", cx);
+        let weights_search_input = mk("Search Hugging Face...", cx);
 
         // Resolve the starting page and optional conversation ID from the browser URL (wasm32).
         let default_route = AppRoute::Chat {
@@ -437,27 +436,6 @@ impl AppShell {
             self.sync_chat_route(true);
         }
     }
-
-    /// Formats `self.api_base_url` without scheme prefix for the composer footer, or `"same-origin"`
-    /// when targeting the browser's current origin.
-    pub(super) fn backend_display_label(&self) -> String {
-        if self.api_base_url.is_empty() {
-            "same-origin".to_string()
-        } else {
-            self.api_base_url
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .to_string()
-        }
-    }
-
-    /// Returns the loaded weights name when connected and ready, or `None` otherwise.
-    pub(super) fn active_weights_label(&self) -> Option<&str> {
-        match &self.state.connection {
-            ConnectionState::Ready { weights_name } => Some(weights_name.as_str()),
-            _ => None,
-        }
-    }
 }
 
 impl Focusable for AppShell {
@@ -487,17 +465,17 @@ fn effective_viewport_width(window: &Window) -> f32 {
 
 impl Render for AppShell {
     /// Renders the full-window application shell combining the top bar with the Chat, Weights, or
-    /// Settings page body, adapting layout chrome below 760 px and status pill text below 560 px.
+    /// Settings page body, adapting layout chrome below 760 px and Weights rows below 560 px.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_width = effective_viewport_width(window);
         let narrow = viewport_width < 760.0;
-        let compact_status = viewport_width < 560.0;
+        let compact = viewport_width < 560.0;
 
-        let topbar = self.render_topbar(narrow, compact_status, cx);
+        let topbar = self.render_topbar(narrow, cx);
         let body = match self.page {
             ActivePage::Chat => self.render_chat_body(narrow, cx).into_any_element(),
             ActivePage::Weights => self
-                .render_weights_body(narrow, compact_status, cx)
+                .render_weights_body(narrow, compact, cx)
                 .into_any_element(),
             ActivePage::Settings => self.render_settings_body(cx).into_any_element(),
         };

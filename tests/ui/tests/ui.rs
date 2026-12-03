@@ -13,7 +13,8 @@ use ui::{
         HubSearchStatus, LoadStatus, SettingsSaveState, SettingsState, ToggleSettingField,
         WeightAction, WeightSummary, WeightsSearchState, WeightsState, card_source_repo,
         download_progress_percent, format_bytes, format_compact_count, format_context_length,
-        format_group_publishers, format_speed, primary_group_repo, thinking_tail_preview,
+        format_group_publishers, format_speed, format_weight_metadata, primary_group_repo,
+        thinking_tail_preview,
     },
 };
 
@@ -98,19 +99,17 @@ fn variant(id: &str, repo: &str, quant: &str, size_bytes: u64) -> HubWeightVaria
 }
 
 #[test]
-fn weights_status_updates_connection_state_and_status_label() {
+fn weights_status_surfaces_connection_error_only_on_failure_or_offline() {
     let mut state = ChatState::default();
-    assert_eq!(state.status_label(), "Checking backend...");
-    assert_eq!(state.compact_status_label(), "Checking");
+    assert_eq!(state.connection_error(), None);
 
     use ConnectionState as CS;
     use EngineStatus as ES;
     let (w, b) = ("local-weights.gguf", "broken.gguf");
-    let mut check = |resp, conn, label, compact| {
+    let mut check = |resp, conn, expected_error: Option<&str>| {
         state.apply_weights_status(resp);
         assert_eq!(state.connection, conn);
-        assert_eq!(state.status_label(), label);
-        assert_eq!(state.compact_status_label(), compact);
+        assert_eq!(state.connection_error().as_deref(), expected_error);
     };
     let ok = |status, name: &str, err: Option<&str>| {
         Ok(WeightHealthResponse {
@@ -119,40 +118,39 @@ fn weights_status_updates_connection_state_and_status_label() {
             error: err.map(Into::into),
         })
     };
-    let r = ok(ES::Ready, w, None);
     check(
-        r,
+        ok(ES::Ready, w, None),
         CS::Ready {
             weights_name: w.into(),
         },
-        "local-weights.gguf · Ready",
-        "Ready",
+        None,
     );
-    let u = ok(ES::Unloaded, "No weights loaded", Some("Download"));
-    check(u, CS::NoWeights, "No weights loaded", "Unloaded");
-    let l = ok(ES::Loading, w, Some("Loading..."));
     check(
-        l,
+        ok(ES::Unloaded, "No weights loaded", Some("Download")),
+        CS::NoWeights,
+        None,
+    );
+    check(
+        ok(ES::Loading, w, Some("Loading...")),
         CS::Loading {
             weights_name: w.into(),
         },
-        "Loading weights...",
-        "Loading",
+        None,
     );
-    let f = ok(ES::Failed, b, Some("invalid gguf"));
-    let fc = CS::LoadFailed {
-        weights_name: b.into(),
-        reason: "invalid gguf".into(),
-    };
-    check(f, fc, "broken.gguf · Failed", "Failed");
-    let off = CS::Offline {
-        reason: "connection refused".into(),
-    };
+    check(
+        ok(ES::Failed, b, Some("invalid gguf")),
+        CS::LoadFailed {
+            weights_name: b.into(),
+            reason: "invalid gguf".into(),
+        },
+        Some("Failed to load broken.gguf: invalid gguf"),
+    );
     check(
         Err("connection refused".into()),
-        off,
-        "Backend offline",
-        "Offline",
+        CS::Offline {
+            reason: "connection refused".into(),
+        },
+        Some("Backend offline: connection refused"),
     );
 }
 
@@ -410,6 +408,12 @@ fn weights_state_tracks_active_downloads_and_formats_progress() {
     weights.apply_response(Err("backend offline".into()));
     assert_eq!(weights.load_status, LoadStatus::Loaded);
     assert_eq!(weights.error.as_deref(), Some("backend offline"));
+
+    // Grouped model card metadata omits redundant GGUF format labels.
+    let mut model = dl_record(id, name, "Q4_K_M", size, done, bps);
+    assert_eq!(format_weight_metadata(&model), "0.8B · Apache 2.0");
+    model.parameters.clear();
+    assert_eq!(format_weight_metadata(&model), "Apache 2.0");
 }
 
 #[test]

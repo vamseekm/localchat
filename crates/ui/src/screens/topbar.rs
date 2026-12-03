@@ -4,22 +4,17 @@ use crate::{
     components::{
         ClickExt, DivExt, bold_label, hstack, segmented_button, segmented_group, status_dot,
     },
-    state::{ActivePage, ConnectionState},
+    state::ActivePage,
     theme,
 };
 
 use super::AppShell;
 
 impl AppShell {
-    /// Renders the 52 px top navigation bar with the Chat sidebar toggle, `lchat` title,
+    /// Renders the 52 px top navigation bar with the Chat sidebar toggle, `lchat` title, and
     /// `Chat | Weights | Settings` segmented switcher (showing an activity dot during active
-    /// downloads), and live backend status pill.
-    pub(super) fn render_topbar(
-        &self,
-        narrow: bool,
-        compact_status: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// downloads).
+    pub(super) fn render_topbar(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
         let gap = if narrow { 8.0 } else { 12.0 };
         let tabs = [
             ("nav-chat", "Chat", ActivePage::Chat, false),
@@ -67,9 +62,7 @@ impl AppShell {
             .bg(rgb(theme::BG_SURFACE))
             .border_b_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
-            .justify_between()
             .child(left_group)
-            .child(self.render_status_pill(compact_status))
     }
 
     /// Renders the 30x30 px geometric sidebar toggle button shown on the Chat page.
@@ -110,38 +103,5 @@ impl AppShell {
             .hover(|style| style.bg(rgb(theme::BG_ELEVATED)))
             .on_press(cx, move |this, cx| this.toggle_sidebar(narrow, cx))
             .child(sidebar_icon)
-    }
-
-    /// Renders the right-aligned live backend connection status pill (compact below 560 px).
-    fn render_status_pill(&self, compact_status: bool) -> Div {
-        let dot_color = if matches!(self.state.connection, ConnectionState::Ready { .. }) {
-            theme::STATUS_READY
-        } else {
-            theme::STATUS_OFFLINE
-        };
-        let status_label = if compact_status {
-            self.state.compact_status_label().to_string()
-        } else {
-            self.state.status_label()
-        };
-
-        hstack(7.0)
-            .px(px(10.0))
-            .py(px(4.0))
-            .rounded_full()
-            .bg(rgb(theme::BG_ELEVATED))
-            .border_rgb(theme::BORDER_SUBTLE)
-            .text_size(px(12.0))
-            .text_color(rgb(theme::TEXT_SECONDARY))
-            .min_w_0()
-            .overflow_hidden()
-            .child(status_dot(dot_color, 6.0))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(status_label),
-            )
     }
 }

@@ -126,24 +126,6 @@ pub(crate) fn page_scroll_container(id: &'static str, content: Div) -> Stateful<
         .child(content)
 }
 
-/// Renders a stacked semibold primary title above a muted subtitle.
-pub(crate) fn titled_block(
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-    title_size: f32,
-    sub_size: f32,
-    gap_px: f32,
-) -> Div {
-    vstack(gap_px)
-        .child(bold_label(title_size, theme::TEXT_PRIMARY, title))
-        .child(muted_label(sub_size, subtitle))
-}
-
-/// Renders a top-level page heading and muted subtitle block.
-pub(crate) fn page_header(title: &'static str, subtitle: &'static str) -> Div {
-    titled_block(title, subtitle, 18.0, 13.5, 6.0)
-}
-
 /// Renders a bordered container for segmented switcher buttons (`Chat | Weights | Settings`, sort).
 pub(crate) fn segmented_group(bg: u32) -> Div {
     hstack(2.0)
@@ -293,7 +275,6 @@ pub(crate) fn pill_switch<V: 'static>(
 pub(crate) struct StepperConfig {
     pub(crate) id_prefix: &'static str,
     pub(crate) name: &'static str,
-    pub(crate) hint: &'static str,
     pub(crate) value_text: String,
 }
 
@@ -322,7 +303,7 @@ pub(crate) fn stepper_row<V: 'static>(
     inset_row(10.0)
         .flex_1()
         .min_w(px(220.0))
-        .child(titled_block(config.name, config.hint, 13.0, 11.5, 2.0))
+        .child(bold_label(13.0, theme::TEXT_PRIMARY, config.name))
         .child(
             hstack(4.0)
                 .child(step_btn(0, "−", Box::new(on_dec), cx))

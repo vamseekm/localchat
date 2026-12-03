@@ -98,13 +98,8 @@ impl AppShell {
                 // Advance the read generation so any older in-flight GET cannot overwrite this result.
                 view.weights_refresh.invalidate();
                 view.apply_weights_update(result, cx);
-                if ok {
-                    if action == WeightAction::Loading {
-                        view.refresh_weights_status(cx);
-                    }
-                    if matches!(action, WeightAction::Loading | WeightAction::Deleting) {
-                        view.refresh_settings_counts(cx);
-                    }
+                if ok && action == WeightAction::Loading {
+                    view.refresh_weights_status(cx);
                 }
             });
         });

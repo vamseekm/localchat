@@ -143,13 +143,12 @@ impl AppShell {
         self.spawn_in_slot(
             |s| &mut s.conversation_detail,
             create_and_persist_conversation(base_url),
-            |view, result, cx| {
+            |view, result, _| {
                 view.creating_conversation = false;
                 match result {
                     Ok(conv) => {
                         view.activate_created_conversation(&conv);
                         view.state.hydrate_conversation(&conv);
-                        view.refresh_settings_counts(cx);
                     }
                     Err(err) => view.conversations.error = Some(err),
                 }
@@ -249,7 +248,6 @@ impl AppShell {
                 match result {
                     Ok(()) => {
                         view.conversations.remove(&id);
-                        view.refresh_settings_counts(cx);
                         if was_active {
                             if let Some(next_id) =
                                 view.conversations.items.first().map(|item| item.id.clone())
@@ -377,11 +375,10 @@ impl AppShell {
         });
     }
 
-    /// Clears the active stream handle and refreshes sidebar summaries and storage counts.
+    /// Clears the active stream handle and refreshes sidebar summaries.
     fn finish_stream_refresh(&mut self, cx: &mut Context<Self>) {
         self.active_stream = None;
         self.refresh_conversations(cx);
-        self.refresh_settings_counts(cx);
     }
 
     /// Cancels any active chat stream by dropping its [`AbortGuard`](crate::client::AbortGuard),

@@ -14,7 +14,7 @@ use super::super::AppShell;
 impl AppShell {
     /// Renders the collapsible conversation history sidebar (248 px on desktop, 268 px inside the
     /// narrow overlay drawer) with `+ New chat`, date-grouped saved conversations, inline rename,
-    /// delete controls, and local database count footer.
+    /// and delete controls.
     pub(super) fn render_sidebar(&self, drawer_mode: bool, cx: &mut Context<Self>) -> Div {
         // Top action button to create and switch to a fresh conversation.
         let new_chat_btn = compact_button("new-chat-btn", "+ New chat", 34.0, 0.0, 8.0, 13.0)
@@ -32,19 +32,17 @@ impl AppShell {
             list_col = list_col.child(error_banner(error.clone()));
         }
 
-        // Render explicit loading, failed-initial-load, empty, or grouped conversation lists.
-        let groups = self.conversations.grouped_items(current_unix_ms());
-        let empty_message = match self.conversations.load_status {
-            LoadStatus::Loading => Some("Loading chats..."),
+        // Render loading, failed-initial-load, or grouped conversation lists without empty filler.
+        let status_message = match self.conversations.load_status {
+            LoadStatus::Loading => Some("Loading..."),
             LoadStatus::Failed => Some("Unable to load saved chats."),
-            LoadStatus::Loaded if groups.is_empty() => Some("No saved chats yet."),
             LoadStatus::Loaded => None,
         };
-        if let Some(msg) = empty_message {
+        if let Some(msg) = status_message {
             list_col = list_col.child(muted_label(12.5, msg).px(px(8.0)).py(px(6.0)));
         } else {
             let mut row_idx = 0usize;
-            for group in groups {
+            for group in self.conversations.grouped_items(current_unix_ms()) {
                 let mut group_el = vstack(2.0).w_full().child(
                     bold_label(11.0, theme::TEXT_MUTED, group.label)
                         .px(px(8.0))
@@ -75,26 +73,6 @@ impl AppShell {
             .overflow_y_scroll()
             .child(list_col);
 
-        // Footer showing total saved conversations stored in local SQLite.
-        let count = self.conversations.items.len();
-        let count_label = if count == 1 {
-            "1 saved chat".to_string()
-        } else {
-            format!("{count} saved chats")
-        };
-
-        let footer = hstack(0.0)
-            .w_full()
-            .border_t_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .pt(px(10.0))
-            .px(px(4.0))
-            .justify_between()
-            .text_size(px(11.5))
-            .text_color(rgb(theme::TEXT_MUTED))
-            .child(count_label)
-            .child("Local DB");
-
         vstack(14.0)
             .w(if drawer_mode { px(268.0) } else { px(248.0) })
             .h_full()
@@ -110,7 +88,6 @@ impl AppShell {
             .min_h_0()
             .child(new_chat_btn)
             .child(scroll)
-            .child(footer)
     }
 
     /// Renders the inline conversation title editor with `Cancel` and `Save` actions.

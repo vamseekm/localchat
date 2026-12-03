@@ -20,5 +20,5 @@ pub use weights::{
     GroupDetailState, HubSearchStatus, WeightAction, WeightSummary, WeightsSearchState,
     WeightsState, card_source_repo, download_progress_percent, download_progress_ratio,
     format_bytes, format_compact_count, format_context_length, format_group_publishers,
-    format_speed, primary_group_repo,
+    format_speed, format_weight_metadata, primary_group_repo,
 };

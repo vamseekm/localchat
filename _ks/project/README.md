@@ -4,7 +4,7 @@ Read only the topic relevant to your task, then verify against source and tests.
 
 ## Project Rules and Preferences
 - [`rules/README.md`](rules/README.md) — `lchat`-specific rules extending the portable `_ks/code/` packs (canonical `weights` naming, workspace crate boundaries).
-- [`preferences/README.md`](preferences/README.md) — `lchat`-specific durable user preferences (neutral dark charcoal theme).
+- [`preferences/README.md`](preferences/README.md): `lchat`-specific durable user preferences (quiet UI copy rule, neutral dark charcoal theme).
 
 ## Architecture
 - [`architecture/workspace.md`](architecture/workspace.md) — Cargo workspace crates (`Cargo.toml`), dependency graph, Rust `1.100.0` toolchain (`rust-toolchain.toml`), Metal/WASM build notes, `deny.toml` license policy, and `justfile` / test commands.
@@ -20,4 +20,4 @@ Read only the topic relevant to your task, then verify against source and tests.
 - [`flows/weights-lifecycle.md`](flows/weights-lifecycle.md) — Weight download, HF cache reuse, active polling, cancel/delete, active weight load, and startup auto-restore.
 
 ## References
-- [`references/ui-guide.md`](references/ui-guide.md) — Neutral dark charcoal design system (`crates/ui/src/theme.rs`), Option A layout patterns (`crates/ui/src/screens/`), thinking disclosure pattern, and keyboard/interaction behavior.
+- [`references/ui-guide.md`](references/ui-guide.md): Quiet UI copy guideline, neutral dark charcoal design system (`crates/ui/src/theme.rs`), screen patterns (`crates/ui/src/screens/`), thinking disclosure pattern, and keyboard/interaction behavior.
