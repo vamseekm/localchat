@@ -106,7 +106,7 @@ impl AppShell {
         self.weight_mutation_tasks.insert(weight_id, task);
     }
 
-    /// Dispatches one catalog mutation (`download`, `cancel`, `delete`, or `load`) for `weight_id`.
+    /// Dispatches one catalog mutation (`download`, `pause`, `cancel`, `delete`, or `load`) for `weight_id`.
     pub(super) fn run_weight_action(
         &mut self,
         weight_id: String,
@@ -119,6 +119,7 @@ impl AppShell {
             move |b, id| async move {
                 match action {
                     WeightAction::Downloading => client::start_weight_download(&b, &id).await,
+                    WeightAction::Pausing => client::pause_weight_download(&b, &id).await,
                     WeightAction::Cancelling => client::cancel_weight_download(&b, &id).await,
                     WeightAction::Deleting => client::delete_weight(&b, &id).await,
                     WeightAction::Loading => client::load_weight(&b, &id).await,

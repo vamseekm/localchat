@@ -12,6 +12,7 @@ mod error;
 mod hub;
 mod progress;
 mod resolved;
+mod resume;
 mod store;
 mod xet;
 

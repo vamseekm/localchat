@@ -12,8 +12,13 @@ path = "tests/weights.rs"
 [dev-dependencies]
 axum = "0.8"
 futures.workspace = true
+hf-xet = "1.8"
 protocol = { path = "../../crates/protocol" }
 serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 weights = { path = "../../crates/weights" }
+
+[package.metadata.cargo-machete]
+# Imported as `use xet::...` in tests/weights.rs for local CAS resume verification.
+ignored = ["hf-xet"]

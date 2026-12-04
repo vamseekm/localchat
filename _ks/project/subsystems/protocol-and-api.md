@@ -33,8 +33,9 @@ Pure HTTP/SSE adapter crate exporting `ApiConfig`, `ApiServer`, and `StartupTask
   - `api/weights/search/files/get.rs`: `GET /api/weights/search/files?repos=<r1,r2>&base_repo=<owner/name>` (merged loadable GGUF precisions across uploaders + cleaned model card)
   - `api/weights/download/post.rs`: `POST /api/weights/download` (validated `DownloadHubWeightRequest` starting custom Hugging Face GGUF downloads)
   - `api/weights/_id/delete.rs`: `DELETE /api/weights/{id}` (blocks only `Ready`/`Loading` or downloading weights, allowing `Failed` weights to be deleted, and clears stale saved `active_weight_id`)
-  - `api/weights/_id/download/post.rs`: `POST /api/weights/{id}/download`
-  - `api/weights/_id/cancel/post.rs`: `POST /api/weights/{id}/cancel`
+  - `api/weights/_id/download/post.rs`: `POST /api/weights/{id}/download` (starts or resumes a download)
+  - `api/weights/_id/pause/post.rs`: `POST /api/weights/{id}/pause` (pauses an active download while preserving `.incomplete` + `.incomplete.resume` blobs on disk)
+  - `api/weights/_id/cancel/post.rs`: `POST /api/weights/{id}/cancel` (aborts the download and discards `.incomplete*` files)
   - `api/weights/_id/load/post.rs`: `POST /api/weights/{id}/load` (persists `active_weight_id`)
 
 ## `crates/backend`

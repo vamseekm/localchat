@@ -515,7 +515,7 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
     let api = TestApi::spawn(ApiConfig::new().with_weights(store)).await;
 
     let defaults = CatalogWeight::defaults();
-    assert_eq!(defaults.len(), 1);
+    assert_eq!(defaults.len(), 2);
     assert_eq!(defaults[0].id, "qwen3.5-0.8b");
     assert_eq!(defaults[0].name, "Qwen3.5 0.8B");
     assert_eq!(defaults[0].format, WeightsFormat::Gguf);
@@ -524,6 +524,14 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
     assert_eq!(defaults[0].variants[0].quantization, "Q4_K_M");
     assert_eq!(defaults[0].variants[1].id, "qwen3.5-0.8b-gguf-q8_0");
     assert_eq!(defaults[0].variants[1].quantization, "Q8_0");
+    assert_eq!(defaults[1].id, "qwen4-35b-a3b");
+    assert_eq!(defaults[1].name, "Qwen4 35B A3B");
+    assert_eq!(defaults[1].format, WeightsFormat::Gguf);
+    assert_eq!(defaults[1].variants.len(), 2);
+    assert_eq!(defaults[1].variants[0].id, "qwen4-35b-a3b-gguf-q4_k");
+    assert_eq!(defaults[1].variants[0].quantization, "Q4_K");
+    assert_eq!(defaults[1].variants[1].id, "qwen4-35b-a3b-gguf-q8_0");
+    assert_eq!(defaults[1].variants[1].quantization, "Q8_0");
 
     assert!(!stale_incomplete.exists());
     let initial: WeightsResponse = get_json!(api, "/api/weights");
@@ -567,11 +575,38 @@ async fn weights_endpoint_lists_qwen_catalog_and_downloads_cancels_and_deletes()
         StatusCode::OK
     );
     tokio::time::sleep(Duration::from_millis(120)).await;
+    let slow_blobs = weights_dir.path().join("models--test--slow").join("blobs");
+    std::fs::create_dir_all(&slow_blobs).unwrap();
+    let paused_blob = slow_blobs.join("slow-pause-etag.incomplete");
+    let paused_sidecar = slow_blobs.join("slow-pause-etag.incomplete.resume");
+    std::fs::write(&paused_blob, vec![0u8; 4096]).unwrap();
+    std::fs::write(
+        &paused_sidecar,
+        r#"{"filename":"slow.gguf","file_size":4096,"ranges":[[0,1024]]}"#,
+    )
+    .unwrap();
+    let after_pause: WeightsResponse = post_ok_json!(api, "/api/weights/slow-weights/pause");
+    assert_eq!(
+        after_pause.weights[1].variants[0].download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 1024,
+            total_bytes: Some(4096),
+        }
+    );
+    assert!(paused_blob.exists());
+    assert!(paused_sidecar.exists());
+    assert_eq!(
+        api.post_status("/api/weights/does-not-exist/pause").await,
+        StatusCode::NOT_FOUND
+    );
+
     let after_cancel: WeightsResponse = post_ok_json!(api, "/api/weights/slow-weights/cancel");
     assert_eq!(
         after_cancel.weights[1].variants[0].download,
         WeightDownloadState::NotDownloaded
     );
+    assert!(!paused_blob.exists());
+    assert!(!paused_sidecar.exists());
 
     assert_eq!(
         api.post_status("/api/weights/fail-weights/download").await,

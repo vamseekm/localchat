@@ -13,8 +13,8 @@ use crate::{
 };
 
 /// Background task that downloads all files for `entry` into the shared Hugging Face cache (using
-/// high-performance batched `hf-xet` transfers when advertised, or `hf-hub` HTTP fallback) and
-/// finalizes its job state in `store`.
+/// `xet-data` streaming transfers when advertised, or `hf-hub` HTTP fallback) and finalizes its
+/// job state in `store`.
 pub(crate) async fn run_download_task(
     store: Arc<WeightStore>,
     client: HFClient,
@@ -26,7 +26,7 @@ pub(crate) async fn run_download_task(
 }
 
 /// Probes remote file metadata, reuses already-cached blobs, fetches non-Xet files through
-/// `hf-hub`, and batches all Xet files into one concurrent high-performance `XetFileDownloadGroup`.
+/// `hf-hub`, and downloads Xet-backed files via `xet-data` [`FileDownloadSession`](xet_data::processing::FileDownloadSession).
 async fn download_entry(
     store: &Arc<WeightStore>,
     client: &HFClient,
@@ -34,7 +34,14 @@ async fn download_entry(
     generation: u64,
 ) -> Result<(), String> {
     let started = Instant::now();
-    let probed = probe_files_metadata(&store.endpoint_base(), &entry.repo, &entry.files).await?;
+    let auth = store.auth_header();
+    let probed = probe_files_metadata(
+        &store.endpoint_base(),
+        &entry.repo,
+        &entry.files,
+        auth.as_deref(),
+    )
+    .await?;
 
     // Partition files into cached blobs, batched Xet transfers, and standard HTTP downloads.
     let blobs_dir = repo_cache_dir(store.cache_dir(), &entry.repo).join("blobs");
@@ -100,7 +107,7 @@ async fn download_entry(
         completed_bytes = completed_bytes.saturating_add(file_bytes);
     }
 
-    // Batch all Xet-backed checkpoint shards into one concurrent high-performance download group.
+    // Download all Xet-backed checkpoint shards via `xet-data` with resume support.
     download_xet_batch(
         store,
         entry,

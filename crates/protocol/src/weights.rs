@@ -31,6 +31,10 @@ pub enum WeightDownloadState {
         total_bytes: Option<u64>,
         bytes_per_sec: u64,
     },
+    Paused {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
     Downloaded {
         size_bytes: u64,
     },

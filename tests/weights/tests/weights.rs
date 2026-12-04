@@ -11,7 +11,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::Query,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     routing::{MethodRouter, get, head},
 };
 use protocol::{DownloadHubWeightRequest, HubWeightSort, WeightDownloadState, WeightsFormat};
@@ -152,19 +152,39 @@ fn slow_file_route(etag: &'static str, fill: u8, delay_ms: u64) -> MethodRouter 
 }
 
 /// Builds a `HEAD` mock route advertising a 302 Xet redirect with linked ETag, size, and hash.
-fn xet_redirect_route(part: &'static str, xet_hash: &'static str) -> MethodRouter {
-    head(move || async move {
-        (
-            StatusCode::FOUND,
-            [
-                ("location", format!("https://cdn.example.invalid/{part}")),
-                ("x-linked-etag", format!("\"xet-{part}\"")),
-                ("x-linked-size", "4096".to_string()),
-                ("x-repo-commit", COMMIT_SHA.to_string()),
-                ("x-xet-hash", xet_hash.to_string()),
-            ],
-        )
+fn xet_head_route(
+    filename: &'static str,
+    etag: impl Into<String>,
+    size: usize,
+    xet_hash: String,
+) -> MethodRouter {
+    let etag_header = format!("\"{}\"", etag.into());
+    let size_header = size.to_string();
+    head(move || {
+        let hash = xet_hash.clone();
+        let etag = etag_header.clone();
+        let size = size_header.clone();
+        async move {
+            (
+                StatusCode::FOUND,
+                [
+                    (
+                        "location",
+                        format!("https://cdn.example.invalid/{filename}"),
+                    ),
+                    ("x-linked-etag", etag),
+                    ("x-linked-size", size),
+                    ("x-repo-commit", COMMIT_SHA.to_string()),
+                    ("x-xet-hash", hash),
+                ],
+            )
+        }
     })
+}
+
+/// Builds a 4 KiB `HEAD` mock Xet redirect route for `part` and `xet_hash`.
+fn xet_redirect_route(part: &'static str, xet_hash: &'static str) -> MethodRouter {
+    xet_head_route(part, format!("xet-{part}"), 4096, xet_hash.to_string())
 }
 
 /// Builds a `HEAD` + `GET` mock route returning `502 Bad Gateway`.
@@ -178,29 +198,63 @@ fn json_route(payload: serde_json::Value) -> MethodRouter {
 }
 
 #[test]
-fn default_catalog_groups_qwen35_0_8b_variants_under_one_model() {
+fn default_catalog_groups_starter_models_and_variants() {
     let defaults = CatalogWeight::defaults();
-    assert_eq!(defaults.len(), 1);
+    assert_eq!(defaults.len(), 2);
 
-    let model = &defaults[0];
-    assert_eq!(model.id, "qwen3.5-0.8b");
-    assert_eq!(model.name, "Qwen3.5 0.8B");
-    assert_eq!(model.format, WeightsFormat::Gguf);
-    assert_eq!(model.parameters, "0.8B");
-    assert_eq!(model.license, "Apache 2.0");
-    assert_eq!(model.variants.len(), 2);
+    let qwen35 = &defaults[0];
+    assert_eq!(qwen35.id, "qwen3.5-0.8b");
+    assert_eq!(qwen35.name, "Qwen3.5 0.8B");
+    assert_eq!(qwen35.format, WeightsFormat::Gguf);
+    assert_eq!(qwen35.parameters, "0.8B");
+    assert_eq!(qwen35.license, "Apache 2.0");
+    assert_eq!(qwen35.variants.len(), 2);
 
-    assert_eq!(model.variants[0].id, "qwen3.5-0.8b-gguf-q4_k_m");
-    assert_eq!(model.variants[0].quantization, "Q4_K_M");
-    assert_eq!(model.variants[0].repo, "unsloth/Qwen3.5-0.8B-GGUF");
-    assert_eq!(model.variants[0].files, vec!["Qwen3.5-0.8B-Q4_K_M.gguf"]);
-    assert_eq!(model.variants[0].size_bytes, 532_517_120);
+    assert_eq!(qwen35.variants[0].id, "qwen3.5-0.8b-gguf-q4_k_m");
+    assert_eq!(qwen35.variants[0].quantization, "Q4_K_M");
+    assert_eq!(qwen35.variants[0].repo, "unsloth/Qwen3.5-0.8B-GGUF");
+    assert_eq!(qwen35.variants[0].files, vec!["Qwen3.5-0.8B-Q4_K_M.gguf"]);
+    assert_eq!(qwen35.variants[0].size_bytes, 532_517_120);
 
-    assert_eq!(model.variants[1].id, "qwen3.5-0.8b-gguf-q8_0");
-    assert_eq!(model.variants[1].quantization, "Q8_0");
-    assert_eq!(model.variants[1].repo, "unsloth/Qwen3.5-0.8B-GGUF");
-    assert_eq!(model.variants[1].files, vec!["Qwen3.5-0.8B-Q8_0.gguf"]);
-    assert_eq!(model.variants[1].size_bytes, 811_843_840);
+    assert_eq!(qwen35.variants[1].id, "qwen3.5-0.8b-gguf-q8_0");
+    assert_eq!(qwen35.variants[1].quantization, "Q8_0");
+    assert_eq!(qwen35.variants[1].repo, "unsloth/Qwen3.5-0.8B-GGUF");
+    assert_eq!(qwen35.variants[1].files, vec!["Qwen3.5-0.8B-Q8_0.gguf"]);
+    assert_eq!(qwen35.variants[1].size_bytes, 811_843_840);
+
+    let qwen4 = &defaults[1];
+    assert_eq!(qwen4.id, "qwen4-35b-a3b");
+    assert_eq!(qwen4.name, "Qwen4 35B A3B");
+    assert_eq!(qwen4.format, WeightsFormat::Gguf);
+    assert_eq!(qwen4.parameters, "35B-A3B");
+    assert_eq!(qwen4.license, "Apache 2.0");
+    assert_eq!(qwen4.variants.len(), 2);
+
+    assert_eq!(qwen4.variants[0].id, "qwen4-35b-a3b-gguf-q4_k");
+    assert_eq!(qwen4.variants[0].quantization, "Q4_K");
+    assert_eq!(qwen4.variants[0].repo, "ggml-org/Qwen4-35B-A3B-GGUF");
+    assert_eq!(
+        qwen4.variants[0].files,
+        vec![
+            "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf",
+        ]
+    );
+    assert_eq!(qwen4.variants[0].size_bytes, 32_897_838_496);
+
+    assert_eq!(qwen4.variants[1].id, "qwen4-35b-a3b-gguf-q8_0");
+    assert_eq!(qwen4.variants[1].quantization, "Q8_0");
+    assert_eq!(qwen4.variants[1].repo, "ggml-org/Qwen4-35B-A3B-GGUF");
+    assert_eq!(
+        qwen4.variants[1].files,
+        vec![
+            "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+            "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+            "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+        ]
+    );
+    assert_eq!(qwen4.variants[1].size_bytes, 49_003_965_856);
 }
 
 #[tokio::test]
@@ -798,7 +852,7 @@ async fn custom_quantization_for_builtin_model_merges_into_same_model_group() {
     wait_downloaded(&store, &custom_id, payload.len() as u64).await;
 
     let snap = store.snapshot("");
-    assert_eq!(snap.weights.len(), 1);
+    assert_eq!(snap.weights.len(), 2);
     assert_eq!(snap.weights[0].name, "Qwen3.5 0.8B");
     let quants: Vec<&str> = snap.weights[0]
         .variants
@@ -806,4 +860,556 @@ async fn custom_quantization_for_builtin_model_merges_into_same_model_group() {
         .map(|v| v.quantization.as_str())
         .collect();
     assert_eq!(quants, vec!["Q4_K_M", "Q5_K_M", "Q8_0"]);
+}
+
+#[tokio::test]
+async fn list_hub_variants_and_cache_discovery_exclude_mtp_sidecars_and_reuse_qwen4_catalog_ids() {
+    let mock_hf = spawn_routes([
+        (
+            "/api/models/ggml-org/Qwen4-35B-A3B-GGUF/tree/main",
+            json_route(serde_json::json!([
+                { "type": "file", "path": "imatrix-Qwen4-35B-A3B.gguf", "size": 389_436_480u64 },
+                { "type": "file", "path": "mmproj-Qwen4-35B-A3B-BF16.gguf", "size": 902_822_368u64 },
+                { "type": "file", "path": "mtp-Qwen4-35B-A3B-Q4_K_M.gguf", "size": 1_288_913_120u64 },
+                { "type": "file", "path": "mtp-Qwen4-35B-A3B-Q8_0.gguf", "size": 2_018_664_448u64 },
+                { "type": "file", "path": "mtp-Qwen4-35B-A3B-BF16.gguf", "size": 3_763_560_448u64 },
+                { "type": "file", "path": "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf", "size": 10_948_032u64 },
+                { "type": "file", "path": "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf", "size": 27_989_660_224u64 },
+                { "type": "file", "path": "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf", "size": 4_897_230_240u64 },
+                { "type": "file", "path": "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf", "size": 10_948_032u64 },
+                { "type": "file", "path": "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", "size": 42_619_392_576u64 },
+                { "type": "file", "path": "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf", "size": 6_373_625_248u64 }
+            ])),
+        ),
+        (
+            "/api/models/unsloth/Qwen4-35B-A3B-GGUF/tree/main",
+            json_route(serde_json::json!([
+                { "type": "file", "path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "size": 2_006_805_984u64 },
+                { "type": "file", "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "size": 23_664_328_800u64 },
+                { "type": "file", "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "size": 11_520_258_240u64 }
+            ])),
+        ),
+    ])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    // Seed a cached MTP sidecar file to verify offline cache discovery ignores it too.
+    seed_hf_cached_file(
+        cache_dir.path(),
+        "ggml-org/Qwen4-35B-A3B-GGUF",
+        "mtp-Qwen4-35B-A3B-Q4_K_M.gguf",
+        "mtp-q4-etag",
+        b"mtp-draft-head",
+    );
+
+    let store = test_store(cache_dir.path(), CatalogWeight::defaults(), mock_hf);
+    let snap = store.snapshot("");
+    let qwen4_group = snap
+        .weights
+        .iter()
+        .find(|m| m.id == "qwen4-35b-a3b")
+        .expect("Qwen4 starter model should be present");
+    assert_eq!(qwen4_group.variants.len(), 2);
+
+    let files = store
+        .list_hub_variants(
+            &[
+                "ggml-org/Qwen4-35B-A3B-GGUF".to_string(),
+                "unsloth/Qwen4-35B-A3B-GGUF".to_string(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let summary: Vec<(&str, &str, u64)> = files
+        .variants
+        .iter()
+        .map(|v| (v.quantization.as_str(), v.weight_id.as_str(), v.size_bytes))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Q4_K", "qwen4-35b-a3b-gguf-q4_k", 32_897_838_496),
+            (
+                "UD-Q4_K_M",
+                files.variants[1].weight_id.as_str(),
+                35_184_587_040
+            ),
+            ("Q8_0", "qwen4-35b-a3b-gguf-q8_0", 49_003_965_856),
+        ]
+    );
+    assert!(files.variants[1].weight_id.starts_with("hf--"));
+}
+
+#[tokio::test]
+async fn saved_hf_home_token_is_sent_on_hub_search_probe_and_xet_token_requests() {
+    type AuthLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    let seen_auth: AuthLog = Arc::new(Mutex::new(Vec::new()));
+    let record = |label: &'static str, log: &AuthLog| {
+        let log = Arc::clone(log);
+        move |headers: &HeaderMap| {
+            let value = headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            log.lock().unwrap().push((label.to_string(), value));
+        }
+    };
+
+    let rec_search = record("search", &seen_auth);
+    let rec_head = record("head", &seen_auth);
+    let rec_xet = record("xet-token", &seen_auth);
+
+    let mock_hf = spawn_routes([
+        (
+            "/api/models",
+            get(move |headers: HeaderMap| {
+                rec_search(&headers);
+                async { Json(serde_json::json!([])) }
+            }),
+        ),
+        (
+            "/test/authrepo/resolve/main/model.gguf",
+            head(move |headers: HeaderMap| {
+                rec_head(&headers);
+                async {
+                    (
+                        StatusCode::FOUND,
+                        [
+                            ("location", "https://cdn.example.invalid/model.gguf"),
+                            ("x-linked-etag", "\"auth-etag\""),
+                            ("x-linked-size", "4096"),
+                            ("x-repo-commit", COMMIT_SHA),
+                            (
+                                "x-xet-hash",
+                                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                            ),
+                        ],
+                    )
+                }
+            }),
+        ),
+        (
+            "/api/models/test/authrepo/xet-read-token/{rev}",
+            get(move |headers: HeaderMap| {
+                rec_xet(&headers);
+                async { StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        ),
+    ])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let hf_home = tempfile::tempdir().unwrap();
+    std::fs::write(hf_home.path().join("token"), "  hf_saved_token_123 \n").unwrap();
+
+    let catalog = vec![test_weight(
+        "auth-weights",
+        "test/authrepo",
+        &["model.gguf"],
+        4096,
+    )];
+    let store = Arc::new(
+        WeightStore::new(cache_dir.path().to_path_buf(), catalog)
+            .with_endpoint(Some(mock_hf))
+            .with_hf_home(Some(hf_home.path().to_path_buf())),
+    );
+
+    store
+        .search_hub("qwen4", HubWeightSort::Downloads, 5)
+        .await
+        .unwrap();
+    store.start_download("auth-weights").unwrap();
+    wait_failed(&store, "auth-weights").await;
+
+    let recorded = seen_auth.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                "search".to_string(),
+                Some("Bearer hf_saved_token_123".to_string())
+            ),
+            (
+                "head".to_string(),
+                Some("Bearer hf_saved_token_123".to_string())
+            ),
+            (
+                "xet-token".to_string(),
+                Some("Bearer hf_saved_token_123".to_string())
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn resumable_incomplete_blob_survives_startup_and_failure_but_clears_on_cancel() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let blobs_dir = cache_dir
+        .path()
+        .join("models--test--resumefail")
+        .join("blobs");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+
+    // Seed one bare stale `.incomplete` (must be cleaned on startup) and one valid resumable pair.
+    let stale_incomplete = blobs_dir.join("stale-etag.incomplete");
+    std::fs::write(&stale_incomplete, b"stale").unwrap();
+
+    let resumable_incomplete = blobs_dir.join("xet-part.incomplete");
+    let resumable_sidecar = blobs_dir.join("xet-part.incomplete.resume");
+    std::fs::write(&resumable_incomplete, vec![0u8; 4096]).unwrap();
+    std::fs::write(
+        &resumable_sidecar,
+        r#"{"file_size":4096,"ranges":[[0,2048]]}"#,
+    )
+    .unwrap();
+
+    let mock_hf = spawn_routes([
+        (
+            "/test/resumefail/resolve/main/part.gguf",
+            xet_redirect_route(
+                "part",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+        ),
+        (
+            "/api/models/test/resumefail/xet-read-token/{rev}",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        ),
+    ])
+    .await;
+
+    let catalog = vec![test_weight(
+        "resume-fail",
+        "test/resumefail",
+        &["part.gguf"],
+        4096,
+    )];
+    let store = test_store(cache_dir.path(), catalog, mock_hf);
+
+    // Startup removes bare stale `.incomplete` but preserves valid resumable partial state.
+    assert!(!stale_incomplete.exists());
+    assert!(resumable_incomplete.exists());
+    assert!(resumable_sidecar.exists());
+
+    // Transient failure preserves resumable partial state so Retry can continue.
+    store.start_download("resume-fail").unwrap();
+    wait_failed(&store, "resume-fail").await;
+    assert!(resumable_incomplete.exists());
+    assert!(resumable_sidecar.exists());
+
+    // Explicit Cancel clears both the `.incomplete` blob and its `.resume` sidecar.
+    store.cancel_download("resume-fail").unwrap();
+    assert!(!resumable_incomplete.exists());
+    assert!(!resumable_sidecar.exists());
+}
+
+/// Uploads `payload` into an ephemeral `local://` `hf-xet` CAS directory and returns its Xet hash.
+async fn upload_local_xet_cas(cas_dir: &Path, filename: &str, payload: Vec<u8>) -> String {
+    let endpoint = format!("local://{}", cas_dir.display());
+    let name = filename.to_string();
+    tokio::task::spawn_blocking(move || {
+        let session = xet::xet_session::XetSessionBuilder::new().build().unwrap();
+        let commit = session
+            .new_upload_commit()
+            .unwrap()
+            .with_endpoint(endpoint)
+            .build_blocking()
+            .unwrap();
+        let handle = commit
+            .upload_bytes_blocking(payload, xet::xet_session::Sha256Policy::Compute, Some(name))
+            .unwrap();
+        let meta = handle.finalize_ingestion_blocking().unwrap();
+        commit.commit_blocking().unwrap();
+        meta.xet_info.hash().to_string()
+    })
+    .await
+    .unwrap()
+}
+
+/// Generates a deterministic non-repeating test payload of `len` bytes.
+fn synthetic_payload(len: usize, seed: u32) -> Vec<u8> {
+    (0u32..(len as u32))
+        .map(|i| ((i.wrapping_mul(seed) ^ (i >> 6)) & 0xff) as u8)
+        .collect()
+}
+
+/// Builds a mock Xet read-token JSON response pointing at `cas_url`.
+fn xet_token_json(cas_url: String) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "accessToken": "local-test-token",
+        "casUrl": cas_url,
+        "exp": 4_102_444_800u64,
+    }))
+}
+
+/// Writes an `.incomplete` blob with copied `ranges` from `payload` and its `.incomplete.resume` sidecar.
+fn seed_resumable_blob(
+    blobs_dir: &Path,
+    etag: &str,
+    filename: Option<&str>,
+    payload: &[u8],
+    ranges: &[(usize, usize)],
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    std::fs::create_dir_all(blobs_dir).unwrap();
+    let mut partial = vec![0u8; payload.len()];
+    for &(start, end) in ranges {
+        partial[start..end].copy_from_slice(&payload[start..end]);
+    }
+    let incomplete_path = blobs_dir.join(format!("{etag}.incomplete"));
+    let sidecar_path = blobs_dir.join(format!("{etag}.incomplete.resume"));
+    std::fs::write(&incomplete_path, &partial).unwrap();
+    let json = match filename {
+        Some(name) => serde_json::json!({
+            "filename": name,
+            "file_size": payload.len(),
+            "ranges": ranges,
+        }),
+        None => serde_json::json!({
+            "file_size": payload.len(),
+            "ranges": ranges,
+        }),
+    };
+    std::fs::write(&sidecar_path, json.to_string()).unwrap();
+    (incomplete_path, sidecar_path)
+}
+
+#[tokio::test]
+async fn xet_download_resumes_missing_byte_ranges_from_existing_incomplete_blob() {
+    let cas_dir = tempfile::tempdir().unwrap();
+    let endpoint = format!("local://{}", cas_dir.path().display());
+    let payload = synthetic_payload(128 * 1024, 31);
+    let xet_hash = upload_local_xet_cas(cas_dir.path(), "model.gguf", payload.clone()).await;
+
+    // Seed `.incomplete` with two non-contiguous already-downloaded slices and zeroed gaps so
+    // resuming must preserve existing slices and write missing gaps at exact file offsets.
+    let cache_dir = tempfile::tempdir().unwrap();
+    let blobs_dir = cache_dir
+        .path()
+        .join("models--test--xetresume")
+        .join("blobs");
+    let (incomplete_path, sidecar_path) = seed_resumable_blob(
+        &blobs_dir,
+        "xet-resume-etag",
+        None,
+        &payload,
+        &[(0, 32_768), (65_536, 98_304)],
+    );
+
+    let mock_hf = spawn_routes([
+        (
+            "/test/xetresume/resolve/main/model.gguf",
+            xet_head_route("model.gguf", "xet-resume-etag", payload.len(), xet_hash),
+        ),
+        (
+            "/api/models/test/xetresume/xet-read-token/{rev}",
+            get(move || {
+                let cas_url = endpoint.clone();
+                async move { xet_token_json(cas_url) }
+            }),
+        ),
+    ])
+    .await;
+
+    let catalog = vec![test_weight(
+        "xet-resume",
+        "test/xetresume",
+        &["model.gguf"],
+        payload.len() as u64,
+    )];
+    let store = test_store(cache_dir.path(), catalog, mock_hf);
+
+    store.start_download("xet-resume").unwrap();
+    wait_downloaded(&store, "xet-resume", payload.len() as u64).await;
+
+    let resolved = store.resolve_loadable("xet-resume").unwrap();
+    assert_eq!(std::fs::read(&resolved.path).unwrap(), payload);
+    assert!(!sidecar_path.exists());
+    assert!(!incomplete_path.exists());
+}
+
+#[tokio::test]
+async fn xet_download_automatically_resumes_after_transient_stream_failure() {
+    let cas_dir = tempfile::tempdir().unwrap();
+    let good_endpoint = format!("local://{}", cas_dir.path().display());
+    let payload = synthetic_payload(64 * 1024, 17);
+    let xet_hash = upload_local_xet_cas(cas_dir.path(), "retry.gguf", payload.clone()).await;
+
+    // First CAS attempt points at an empty local CAS so Xet stream fails immediately; second
+    // attempt points at the populated local CAS so automatic in-job resume completes cleanly.
+    let empty_cas_dir = tempfile::tempdir().unwrap();
+    let bad_endpoint = format!("local://{}", empty_cas_dir.path().display());
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_route = Arc::clone(&attempts);
+
+    let mock_hf = spawn_routes([
+        (
+            "/test/xetretry/resolve/main/retry.gguf",
+            xet_head_route("retry.gguf", "xet-retry-etag", payload.len(), xet_hash),
+        ),
+        (
+            "/api/models/test/xetretry/xet-read-token/{rev}",
+            get(move || {
+                let attempt = attempts_route.fetch_add(1, Ordering::SeqCst);
+                let cas_url = if attempt == 0 {
+                    bad_endpoint.clone()
+                } else {
+                    good_endpoint.clone()
+                };
+                async move { xet_token_json(cas_url) }
+            }),
+        ),
+    ])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let catalog = vec![test_weight(
+        "xet-retry",
+        "test/xetretry",
+        &["retry.gguf"],
+        payload.len() as u64,
+    )];
+    let store = test_store(cache_dir.path(), catalog, mock_hf);
+
+    store.start_download("xet-retry").unwrap();
+    // Allow >2s backoff between attempt 1 failure and automatic resume attempt 2.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if find_variant(&store.snapshot(""), "xet-retry").is_some_and(|v| {
+                v.download
+                    == WeightDownloadState::Downloaded {
+                        size_bytes: payload.len() as u64,
+                    }
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("automatic Xet resume should recover after first transient stream failure");
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let resolved = store.resolve_loadable("xet-retry").unwrap();
+    assert_eq!(std::fs::read(&resolved.path).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn pause_download_preserves_resumable_blob_reports_paused_across_restart_and_resumes_to_completion()
+ {
+    let cas_dir = tempfile::tempdir().unwrap();
+    let endpoint = format!("local://{}", cas_dir.path().display());
+    let payload = synthetic_payload(128 * 1024, 29);
+    let xet_hash = upload_local_xet_cas(cas_dir.path(), "paused.gguf", payload.clone()).await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let blobs_dir = cache_dir
+        .path()
+        .join("models--test--xetpause")
+        .join("blobs");
+
+    // Seed a valid resumable partial blob with filename metadata to simulate an app restart
+    // after pausing halfway through a download.
+    let (incomplete_path, sidecar_path) = seed_resumable_blob(
+        &blobs_dir,
+        "xet-pause-etag",
+        Some("paused.gguf"),
+        &payload,
+        &[(0, 32_768)],
+    );
+
+    let mock_hf = spawn_routes([
+        (
+            "/test/xetpause/resolve/main/paused.gguf",
+            xet_head_route("paused.gguf", "xet-pause-etag", payload.len(), xet_hash),
+        ),
+        (
+            "/api/models/test/xetpause/xet-read-token/{rev}",
+            get(move || {
+                let cas_url = endpoint.clone();
+                async move { xet_token_json(cas_url) }
+            }),
+        ),
+        (
+            "/test/xetpause/resolve/main/slow.gguf",
+            slow_file_route("slow-pause-etag", 0x5A, 60),
+        ),
+    ])
+    .await;
+
+    let catalog = vec![
+        test_weight(
+            "xet-paused",
+            "test/xetpause",
+            &["paused.gguf"],
+            payload.len() as u64,
+        ),
+        test_weight("slow-paused", "test/xetpause", &["slow.gguf"], 51_200),
+    ];
+    let store = test_store(cache_dir.path(), catalog, mock_hf);
+
+    // Offline startup inspection surfaces Paused with persisted progress and blocks loading.
+    let initial = find_variant(&store.snapshot(""), "xet-paused")
+        .unwrap()
+        .download
+        .clone();
+    assert_eq!(
+        initial,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 32_768,
+            total_bytes: Some(payload.len() as u64),
+        }
+    );
+    assert!(matches!(
+        store.resolve_loadable("xet-paused"),
+        Err(WeightError::Conflict(_))
+    ));
+
+    // Pausing an active sibling job stops it immediately without deleting the resumable pair.
+    store.start_download("slow-paused").unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    store.pause_download("slow-paused").unwrap();
+    assert!(incomplete_path.exists());
+    assert!(sidecar_path.exists());
+    assert!(matches!(
+        store.pause_download("does-not-exist"),
+        Err(WeightError::NotFound(_))
+    ));
+
+    // Resuming the paused Xet download completes remaining ranges cleanly.
+    store.start_download("xet-paused").unwrap();
+    wait_downloaded(&store, "xet-paused", payload.len() as u64).await;
+    let resolved = store.resolve_loadable("xet-paused").unwrap();
+    assert_eq!(std::fs::read(&resolved.path).unwrap(), payload);
+    assert!(!incomplete_path.exists());
+    assert!(!sidecar_path.exists());
+
+    // Explicit cancel on a paused blob removes `.incomplete` + `.incomplete.resume` and resets state.
+    let (discard_incomplete, discard_sidecar) = seed_resumable_blob(
+        &blobs_dir,
+        "discard-etag",
+        Some("slow.gguf"),
+        &vec![0u8; 4096],
+        &[(0, 2048)],
+    );
+    assert_eq!(
+        find_variant(&store.snapshot(""), "slow-paused")
+            .unwrap()
+            .download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 2048,
+            total_bytes: Some(4096),
+        }
+    );
+    store.cancel_download("slow-paused").unwrap();
+    assert!(!discard_incomplete.exists());
+    assert!(!discard_sidecar.exists());
+    assert_eq!(
+        find_variant(&store.snapshot(""), "slow-paused")
+            .unwrap()
+            .download,
+        WeightDownloadState::NotDownloaded
+    );
 }

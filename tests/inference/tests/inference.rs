@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use inference::{InferenceEngine, LlamaCppEngine, WeightsTarget};
+use inference::{FormattedPrompt, InferenceEngine, LlamaCppEngine, WeightsTarget};
 use protocol::{ChatMessage, EngineStatus, GenerationParams, Role, WeightsFormat};
 
 fn gguf_target(name: &str, path: impl Into<PathBuf>) -> WeightsTarget {
@@ -52,4 +52,95 @@ async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
         .await;
     assert!(missing_after_fail.is_err());
     assert_eq!(engine.status().weights_name, "Broken (GGUF)");
+}
+
+#[test]
+fn formatted_prompt_handles_qwen4_qwen35_and_standard_templates() {
+    const QWEN4_TEMPLATE: &str = "\
+        {%- set enable_thinking = enable_thinking | default(none) -%}\
+        {%- set reasoning_effort = reasoning_effort | default(none) -%}\
+        {{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}\
+        <think></think>";
+    const QWEN35_TEMPLATE: &str =
+        "{%- if enable_thinking -%}<think>\n{%- else -%}<think>\n\n</think>\n\n{%- endif -%}";
+
+    let history = vec![
+        ChatMessage {
+            role: Role::User,
+            content: "First question".to_string(),
+        },
+        ChatMessage {
+            role: Role::Assistant,
+            content: "<think>scratchpad</think>\nFirst answer".to_string(),
+        },
+        ChatMessage {
+            role: Role::User,
+            content: "Second question".to_string(),
+        },
+    ];
+
+    // Qwen4 with thinking enabled: effort header, separate user system prompt, stripped history
+    // wrapped in <think></think>, <think> opener, and zero extra presence penalty.
+    let qwen4_on = FormattedPrompt::render(
+        Some(QWEN4_TEMPLATE),
+        None,
+        &history,
+        Some("Be concise."),
+        true,
+    );
+    assert_eq!(
+        qwen4_on.prompt,
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+         <|im_start|>system\nBe concise.<|im_end|>\n\
+         <|im_start|>user\nFirst question<|im_end|>\n\
+         <|im_start|>assistant\n<think></think>First answer<|im_end|>\n\
+         <|im_start|>user\nSecond question<|im_end|>\n\
+         <|im_start|>assistant\n<think>"
+    );
+    assert_eq!(qwen4_on.thinking_open_prefix, Some("<think>"));
+    assert_eq!(qwen4_on.presence_penalty, 0.0);
+
+    // Qwen4 with thinking disabled: effort set to off, closed <think></think>, and 1.5 presence penalty.
+    let qwen4_off = FormattedPrompt::render(Some(QWEN4_TEMPLATE), None, &history, None, false);
+    assert_eq!(
+        qwen4_off.prompt,
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+         <|im_start|>user\nFirst question<|im_end|>\n\
+         <|im_start|>assistant\n<think></think>First answer<|im_end|>\n\
+         <|im_start|>user\nSecond question<|im_end|>\n\
+         <|im_start|>assistant\n<think></think>"
+    );
+    assert_eq!(qwen4_off.thinking_open_prefix, None);
+    assert_eq!(qwen4_off.presence_penalty, 1.5);
+
+    // Qwen3.5 thinking on/off behavior stays unchanged.
+    let qwen35_on = FormattedPrompt::render(Some(QWEN35_TEMPLATE), None, &history, None, true);
+    assert!(
+        qwen35_on
+            .prompt
+            .ends_with("<|im_start|>assistant\n<think>\n")
+    );
+    assert_eq!(qwen35_on.thinking_open_prefix, Some("<think>\n"));
+    assert_eq!(qwen35_on.presence_penalty, 1.5);
+
+    let qwen35_off = FormattedPrompt::render(Some(QWEN35_TEMPLATE), None, &history, None, false);
+    assert!(
+        qwen35_off
+            .prompt
+            .ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    );
+    assert_eq!(qwen35_off.thinking_open_prefix, None);
+    assert_eq!(qwen35_off.presence_penalty, 0.0);
+
+    // Standard templates preserve the base prompt verbatim without thinking metadata.
+    let standard = FormattedPrompt::render(
+        Some("{{ bos_token }}{{ messages }}"),
+        Some("BASE_PROMPT".to_string()),
+        &history,
+        None,
+        true,
+    );
+    assert_eq!(standard.prompt, "BASE_PROMPT");
+    assert_eq!(standard.thinking_open_prefix, None);
+    assert_eq!(standard.presence_penalty, 0.0);
 }

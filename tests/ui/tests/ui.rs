@@ -13,8 +13,8 @@ use ui::{
         HubSearchStatus, LoadStatus, SettingsSaveState, SettingsState, ToggleSettingField,
         WeightAction, WeightSummary, WeightsSearchState, WeightsState, card_source_repo,
         download_progress_percent, format_bytes, format_compact_count, format_context_length,
-        format_group_publishers, format_speed, format_weight_metadata, primary_group_repo,
-        thinking_tail_preview,
+        format_eta, format_group_publishers, format_speed, format_weight_metadata,
+        primary_group_repo, thinking_tail_preview,
     },
 };
 
@@ -404,6 +404,35 @@ fn weights_state_tracks_active_downloads_and_formats_progress() {
     assert_eq!(format_speed(bps), "18.4 MB/s");
     assert_eq!(download_progress_percent(done, Some(size), size), 42);
     assert_eq!(download_progress_percent(100, Some(0), 0), 0);
+    assert_eq!(format_eta(done, Some(size), size, 0), None);
+    assert_eq!(format_eta(size, Some(size), size, bps), None);
+    assert_eq!(
+        format_eta(done, Some(size), size, bps),
+        Some("<1m left".into())
+    );
+    assert_eq!(
+        format_eta(0, Some(14 * 60 * 1_000_000), 0, 1_000_000),
+        Some("14m left".into())
+    );
+    assert_eq!(
+        format_eta(0, Some(126 * 60 * 1_000_000), 0, 1_000_000),
+        Some("2h 06m left".into())
+    );
+    assert!(weights.begin_action(id, WeightAction::Pausing));
+    assert_eq!(weights.pending_action(id), Some(WeightAction::Pausing));
+    weights.finish_action(id);
+
+    // Paused downloads do not keep active polling running.
+    let mut paused_model = dl_record(id, name, "Q4_K_M", size, done, bps);
+    paused_model.variants[0].download = WeightDownloadState::Paused {
+        downloaded_bytes: done,
+        total_bytes: Some(size),
+    };
+    weights.apply_response(Ok(WeightsResponse {
+        weights_dir: "/weights".into(),
+        weights: vec![paused_model],
+    }));
+    assert!(!weights.has_active_downloads());
 
     weights.apply_response(Err("backend offline".into()));
     assert_eq!(weights.load_status, LoadStatus::Loaded);

@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use protocol::WeightDownloadState;
 use tokio::task::AbortHandle;
-use xet::xet_session::XetSession;
+use xet_runtime::core::XetRuntime;
 
 /// Mutable fields of an actively running download job inside [`crate::WeightStore`].
 pub(crate) struct ActiveDownload {
@@ -8,7 +10,7 @@ pub(crate) struct ActiveDownload {
     pub(crate) total_bytes: Option<u64>,
     pub(crate) bytes_per_sec: u64,
     pub(crate) abort: Option<AbortHandle>,
-    pub(crate) xet_session: Option<XetSession>,
+    pub(crate) xet_runtime: Option<Arc<XetRuntime>>,
 }
 
 /// Discriminated state of one tracked download job inside [`crate::WeightStore`].

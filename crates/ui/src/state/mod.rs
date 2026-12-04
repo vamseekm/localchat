@@ -19,6 +19,6 @@ pub use thinking::{ThinkingPreview, thinking_tail_preview};
 pub use weights::{
     GroupDetailState, HubSearchStatus, WeightAction, WeightSummary, WeightsSearchState,
     WeightsState, card_source_repo, download_progress_percent, download_progress_ratio,
-    format_bytes, format_compact_count, format_context_length, format_group_publishers,
+    format_bytes, format_compact_count, format_context_length, format_eta, format_group_publishers,
     format_speed, format_weight_metadata, primary_group_repo,
 };

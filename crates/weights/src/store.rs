@@ -13,7 +13,7 @@ use protocol::{
     WeightsResponse,
 };
 use tokio::task::AbortHandle;
-use xet::xet_session::XetSession;
+use xet_runtime::core::XetRuntime;
 
 use crate::{
     catalog::{CatalogVariant, CatalogWeight, VariantEntry, model_group_id, model_group_key},
@@ -25,7 +25,8 @@ use crate::{
         fetch_merged_repo_gguf_variants, group_gguf_entries, non_empty_trimmed, search_hub_models,
     },
     resolved::ResolvedWeights,
-    xet::shutdown_xet_session_async,
+    resume::{has_valid_resume_sidecar, resumable_progress_for_files},
+    xet::{resolve_auth_header, resolve_auth_token, shutdown_xet_runtime_async},
 };
 
 /// Domain manager owning the built-in GGUF catalog, custom Hugging Face GGUF downloads, and
@@ -33,6 +34,7 @@ use crate::{
 pub struct WeightStore {
     cache_dir: PathBuf,
     endpoint: Option<String>,
+    hf_home: Option<PathBuf>,
     catalog: Vec<CatalogWeight>,
     dynamic: Mutex<HashMap<String, VariantEntry>>,
     jobs: Mutex<HashMap<String, DownloadJob>>,
@@ -54,11 +56,12 @@ impl WeightStore {
     /// any custom GGUF checkpoints already cached locally.
     pub fn new(cache_dir: PathBuf, catalog: Vec<CatalogWeight>) -> Self {
         for (_, repo_dir) in cached_repo_dirs(&cache_dir) {
-            cleanup_blobs_incomplete(&repo_dir);
+            cleanup_incomplete(&repo_dir, true);
         }
         let store = Self {
             cache_dir,
             endpoint: None,
+            hf_home: None,
             catalog,
             dynamic: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
@@ -75,6 +78,14 @@ impl WeightStore {
         self
     }
 
+    /// Overrides the Hugging Face home directory used to resolve the saved `token` file (`None`
+    /// resolves `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HF_TOKEN_PATH`, `$HF_HOME/token`, and
+    /// `~/.cache/huggingface/token`).
+    pub fn with_hf_home(mut self, hf_home: Option<PathBuf>) -> Self {
+        self.hf_home = hf_home;
+        self
+    }
+
     /// Searches Hugging Face Hub for GGUF repositories matching `query`, grouping uploaders by
     /// model name and sorting according to `sort`.
     ///
@@ -87,7 +98,8 @@ impl WeightStore {
         sort: HubWeightSort,
         limit: usize,
     ) -> Result<HubWeightSearchResponse, WeightError> {
-        search_hub_models(&self.endpoint_base(), query, sort, limit).await
+        let auth = self.auth_header();
+        search_hub_models(&self.endpoint_base(), query, sort, limit, auth.as_deref()).await
     }
 
     /// Merges all loadable GGUF precision variants across `repos` (in priority order, deduplicating
@@ -110,9 +122,10 @@ impl WeightStore {
                 WeightError::InvalidInput("At least one repository must be specified.".to_string())
             })?;
 
+        let auth = self.auth_header();
         let (merged_res, card) = futures::future::join(
-            fetch_merged_repo_gguf_variants(&endpoint, repos),
-            fetch_hub_model_card(&endpoint, &primary_repo, base_repo),
+            fetch_merged_repo_gguf_variants(&endpoint, repos, auth.as_deref()),
+            fetch_hub_model_card(&endpoint, &primary_repo, base_repo, auth.as_deref()),
         )
         .await;
         let per_repo = merged_res?;
@@ -130,8 +143,13 @@ impl WeightStore {
                         .unwrap_or_else(|| {
                             deterministic_weight_id(&repo, &variant.files, &variant.quantization)
                         });
-                    let download =
-                        self.download_state_for(&jobs, &weight_id, &repo, &variant.files);
+                    let download = self.download_state_for(
+                        &jobs,
+                        &weight_id,
+                        &repo,
+                        &variant.files,
+                        variant.size_bytes,
+                    );
                     let candidate = HubWeightVariant {
                         weight_id,
                         repo: repo.clone(),
@@ -241,7 +259,13 @@ impl WeightStore {
             repo: variant.repo.clone(),
             files: variant.files.clone(),
             size_bytes: variant.size_bytes,
-            download: self.download_state_for(&jobs, &variant.id, &variant.repo, &variant.files),
+            download: self.download_state_for(
+                &jobs,
+                &variant.id,
+                &variant.repo,
+                &variant.files,
+                variant.size_bytes,
+            ),
             active: active_weights_name == active_label,
         };
 
@@ -341,6 +365,22 @@ impl WeightStore {
         Ok(())
     }
 
+    /// Pauses any active download job for `weight_id`, terminating its sockets immediately while
+    /// preserving `.incomplete` blobs and `.incomplete.resume` sidecars on disk so a later
+    /// [`Self::start_download`] resumes from the last completed chunk.
+    ///
+    /// # Errors
+    /// Returns [`WeightError::NotFound`] if `weight_id` is not in the catalog.
+    ///
+    /// # Panics
+    /// Panics if the internal download jobs mutex is poisoned.
+    pub fn pause_download(&self, weight_id: &str) -> Result<(), WeightError> {
+        let _entry = self.find_variant(weight_id)?;
+        let (abort, xet_runtime) = take_active_handles(&mut self.lock_jobs(), weight_id);
+        stop_active_job(abort, xet_runtime);
+        Ok(())
+    }
+
     /// Cancels any active download job for `weight_id` and removes incomplete temporary files for
     /// that repository to free disk space immediately.
     ///
@@ -352,30 +392,22 @@ impl WeightStore {
     pub fn cancel_download(&self, weight_id: &str) -> Result<(), WeightError> {
         let entry = self.find_variant(weight_id)?;
         let repo_ids = self.entry_ids_for_repo(&entry.variant.repo);
-        let (abort, xet_session, should_cleanup) = {
+        let (abort, xet_runtime, should_cleanup) = {
             let mut jobs = self.lock_jobs();
-            let (abort, xet_session) = match jobs.remove(weight_id).map(|job| job.state) {
-                Some(DownloadJobState::Downloading(active)) => (active.abort, active.xet_session),
-                _ => (None, None),
-            };
+            let (abort, xet_runtime) = take_active_handles(&mut jobs, weight_id);
             (
                 abort,
-                xet_session,
+                xet_runtime,
                 !has_active_download_for_ids(&jobs, &repo_ids),
             )
         };
 
         // Shut down the download's owned Xet runtime on a non-Tokio thread so every in-flight
         // Xet HTTP range socket terminates immediately without affecting sibling downloads.
-        if let Some(session) = xet_session {
-            shutdown_xet_session_async(session, true);
-        }
-        if let Some(abort) = abort {
-            abort.abort();
-        }
+        stop_active_job(abort, xet_runtime);
         // Only remove repo-level `.incomplete` blobs when no sibling entry from the same repo is active.
         if should_cleanup {
-            cleanup_blobs_incomplete(&repo_cache_dir(&self.cache_dir, &entry.variant.repo));
+            cleanup_incomplete(&repo_cache_dir(&self.cache_dir, &entry.variant.repo), false);
         }
         self.remove_dynamic_if_uncached(weight_id);
         Ok(())
@@ -477,6 +509,13 @@ impl WeightStore {
         let mut builder = HFClient::builder()
             .cache_dir(&self.cache_dir)
             .user_agent(USER_AGENT);
+        if let Some(token) = self
+            .hf_home
+            .as_deref()
+            .and_then(|home| resolve_auth_token(Some(home)))
+        {
+            builder = builder.token(token);
+        }
         if let Some(endpoint) = &self.endpoint {
             builder = builder.endpoint(endpoint).retry_max_attempts(0);
         }
@@ -519,6 +558,7 @@ impl WeightStore {
         weight_id: &str,
         repo: &str,
         files: &[String],
+        expected_total: u64,
     ) -> WeightDownloadState {
         if let Some(job) = jobs.get(weight_id) {
             job.state.to_wire()
@@ -526,9 +566,43 @@ impl WeightStore {
             && let Some(size_bytes) = cached_files_total_size(&rev_dir, files)
         {
             WeightDownloadState::Downloaded { size_bytes }
+        } else if let Some((downloaded_bytes, total_bytes)) =
+            self.resumable_progress(repo, files, expected_total)
+        {
+            WeightDownloadState::Paused {
+                downloaded_bytes,
+                total_bytes: Some(total_bytes),
+            }
         } else {
             WeightDownloadState::NotDownloaded
         }
+    }
+
+    /// Returns `(downloaded_bytes, total_bytes)` when `repo` has valid resumable `.incomplete`
+    /// blobs matching `files`, including any already-completed sibling shards for multi-part weights.
+    fn resumable_progress(
+        &self,
+        repo: &str,
+        files: &[String],
+        expected_total: u64,
+    ) -> Option<(u64, u64)> {
+        let repo_dir = repo_cache_dir(&self.cache_dir, repo);
+        let (mut downloaded, mut total) =
+            resumable_progress_for_files(&repo_dir.join("blobs"), files)?;
+        if files.len() > 1 {
+            if let Some(rev_dir) = snapshot_revision_dirs(&repo_dir).into_iter().next() {
+                for file in files {
+                    if let Ok(meta) = std::fs::metadata(rev_dir.join(file))
+                        && meta.is_file()
+                    {
+                        downloaded = downloaded.saturating_add(meta.len());
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+            total = total.max(expected_total);
+        }
+        Some((downloaded, total))
     }
 
     /// Collects all built-in and dynamic variant IDs belonging to `repo` without holding `jobs`.
@@ -546,12 +620,19 @@ impl WeightStore {
         ids
     }
 
-    /// Removes a dynamic entry when its files are not fully cached locally on disk.
+    /// Removes a dynamic entry when its files are neither cached nor paused with resumable blobs.
     fn remove_dynamic_if_uncached(&self, weight_id: &str) {
         let entry = self.lock_dynamic().get(weight_id).cloned();
         if let Some(entry) = entry
             && self
                 .cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
+                .is_none()
+            && self
+                .resumable_progress(
+                    &entry.variant.repo,
+                    &entry.variant.files,
+                    entry.variant.size_bytes,
+                )
                 .is_none()
         {
             self.lock_dynamic().remove(weight_id);
@@ -565,12 +646,19 @@ impl WeightStore {
         let active_job_ids: HashSet<String> = self.lock_jobs().keys().cloned().collect();
 
         let mut dynamic = self.lock_dynamic();
-        // Prune stale custom entries deleted externally that have no tracked download job.
+        // Prune stale custom entries deleted externally that have no tracked download job or paused blob.
         dynamic.retain(|id, entry| {
             active_job_ids.contains(id)
                 || discovered.contains_key(id)
                 || self
                     .cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
+                    .is_some()
+                || self
+                    .resumable_progress(
+                        &entry.variant.repo,
+                        &entry.variant.files,
+                        entry.variant.size_bytes,
+                    )
                     .is_some()
         });
         // Add newly discovered cached custom GGUFs without overwriting richer in-session metadata.
@@ -623,16 +711,21 @@ impl WeightStore {
 
         // Allocate a unique generation atomically so stale tasks cannot overwrite newer state.
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let (initial_downloaded, initial_total) = self
+            .resumable_progress(&entry.repo, &entry.files, entry.size_bytes)
+            .map_or((0, Some(entry.size_bytes)), |(done, total)| {
+                (done, Some(total))
+            });
         jobs.insert(
             entry.id.clone(),
             DownloadJob {
                 generation,
                 state: DownloadJobState::Downloading(ActiveDownload {
-                    downloaded_bytes: 0,
-                    total_bytes: Some(entry.size_bytes),
+                    downloaded_bytes: initial_downloaded,
+                    total_bytes: initial_total,
                     bytes_per_sec: 0,
                     abort: None,
-                    xet_session: None,
+                    xet_runtime: None,
                 }),
             },
         );
@@ -642,6 +735,11 @@ impl WeightStore {
     /// Returns the Hugging Face cache directory owned by this store.
     pub(crate) fn cache_dir(&self) -> &Path {
         &self.cache_dir
+    }
+
+    /// Returns the resolved `Bearer <token>` authorization header for Hub and Xet requests.
+    pub(crate) fn auth_header(&self) -> Option<String> {
+        resolve_auth_header(self.hf_home.as_deref())
     }
 
     /// Resolves the active Hugging Face Hub base URL (`self.endpoint` -> `HF_ENDPOINT` -> default).
@@ -657,22 +755,26 @@ impl WeightStore {
             .to_string()
     }
 
-    /// Attaches an isolated per-job owned [`XetSession`] to `(weight_id, generation)` so
-    /// [`Self::cancel_download`] can immediately tear down its runtime and sockets. Returns
-    /// `false` (and tears down `session`) if the job was already cancelled or superseded.
-    pub(crate) fn attach_xet_session(
+    /// Attaches an isolated per-job owned [`XetRuntime`] to `(weight_id, generation)` so
+    /// [`Self::pause_download`] and [`Self::cancel_download`] can immediately tear down its
+    /// sockets. Returns `false` (and tears down `runtime`) if the job was already stopped.
+    pub(crate) fn attach_xet_runtime(
         &self,
         weight_id: &str,
         generation: u64,
-        session: XetSession,
+        runtime: Arc<XetRuntime>,
     ) -> bool {
         let mut jobs = self.lock_jobs();
         if let Some(active) = active_job_mut(&mut jobs, weight_id, generation) {
-            active.xet_session = Some(session);
+            let previous = active.xet_runtime.replace(runtime);
+            drop(jobs);
+            if let Some(old) = previous {
+                shutdown_xet_runtime_async(old, false);
+            }
             true
         } else {
             drop(jobs);
-            shutdown_xet_session_async(session, true);
+            shutdown_xet_runtime_async(runtime, true);
             false
         }
     }
@@ -684,6 +786,11 @@ impl WeightStore {
         } else {
             abort_handle.abort();
         }
+    }
+
+    /// Returns `true` when `(weight_id, generation)` is still the active downloading job.
+    pub(crate) fn is_job_active(&self, weight_id: &str, generation: u64) -> bool {
+        active_job_mut(&mut self.lock_jobs(), weight_id, generation).is_some()
     }
 
     /// Updates byte progress and transfer speed for `(weight_id, generation)`, ignoring stale jobs.
@@ -711,39 +818,72 @@ impl WeightStore {
         generation: u64,
         result: Result<(), String>,
     ) {
-        // Update tracked job state under the lock, then clean `.incomplete` files only when idle.
+        // Update tracked job state under the lock, shut down any attached XetRuntime off-thread,
+        // and clean stale unresumable `.incomplete` files only when idle.
         let repo_ids = self.entry_ids_for_repo(repo);
-        let should_cleanup = {
+        let (should_cleanup, detached_runtime) = {
             let mut jobs = self.lock_jobs();
             let is_current = jobs
                 .get(weight_id)
                 .is_some_and(|job| job.generation == generation);
             match (is_current, result) {
                 (true, Ok(())) => {
-                    jobs.remove(weight_id);
-                    false
+                    let detached = jobs.remove(weight_id).and_then(|job| match job.state {
+                        DownloadJobState::Downloading(active) => active.xet_runtime,
+                        DownloadJobState::Failed { .. } => None,
+                    });
+                    (false, detached)
                 }
                 (true, Err(message)) => {
-                    if let Some(job) = jobs.get_mut(weight_id) {
-                        job.state = DownloadJobState::Failed { message };
-                    }
-                    !has_active_download_for_ids(&jobs, &repo_ids)
+                    let detached = jobs.get_mut(weight_id).and_then(|job| {
+                        let prev =
+                            std::mem::replace(&mut job.state, DownloadJobState::Failed { message });
+                        match prev {
+                            DownloadJobState::Downloading(active) => active.xet_runtime,
+                            DownloadJobState::Failed { .. } => None,
+                        }
+                    });
+                    (!has_active_download_for_ids(&jobs, &repo_ids), detached)
                 }
-                (false, _) => !has_active_download_for_ids(&jobs, &repo_ids),
+                (false, _) => (!has_active_download_for_ids(&jobs, &repo_ids), None),
             }
         };
 
+        if let Some(runtime) = detached_runtime {
+            shutdown_xet_runtime_async(runtime, false);
+        }
         if should_cleanup {
-            cleanup_blobs_incomplete(&repo_cache_dir(&self.cache_dir, repo));
+            cleanup_incomplete(&repo_cache_dir(&self.cache_dir, repo), true);
         }
     }
 
-    /// Removes leftover `*.incomplete` blob files for `repo` when no entry sharing `repo` is active.
+    /// Removes all `*.incomplete*` blob files for `repo` when no entry sharing `repo` is active.
     fn cleanup_repo_incomplete_if_idle(&self, repo: &str) {
         let repo_ids = self.entry_ids_for_repo(repo);
         if !has_active_download_for_ids(&self.lock_jobs(), &repo_ids) {
-            cleanup_blobs_incomplete(&repo_cache_dir(&self.cache_dir, repo));
+            cleanup_incomplete(&repo_cache_dir(&self.cache_dir, repo), false);
         }
+    }
+}
+
+/// Removes `weight_id` from `jobs` and extracts its active abort handle and Xet runtime.
+fn take_active_handles(
+    jobs: &mut HashMap<String, DownloadJob>,
+    weight_id: &str,
+) -> (Option<AbortHandle>, Option<Arc<XetRuntime>>) {
+    match jobs.remove(weight_id).map(|job| job.state) {
+        Some(DownloadJobState::Downloading(active)) => (active.abort, active.xet_runtime),
+        _ => (None, None),
+    }
+}
+
+/// Immediately tears down an owned Xet runtime (off-thread) and aborts its Tokio task.
+fn stop_active_job(abort: Option<AbortHandle>, xet_runtime: Option<Arc<XetRuntime>>) {
+    if let Some(runtime) = xet_runtime {
+        shutdown_xet_runtime_async(runtime, true);
+    }
+    if let Some(abort) = abort {
+        abort.abort();
     }
 }
 
@@ -848,11 +988,12 @@ fn blob_is_referenced(snapshots_dir: &Path, target_blob: &Path) -> bool {
 }
 
 /// Ranks download state priority when merging duplicate precisions across multiple Hugging Face
-/// uploaders so already-downloaded or actively downloading local entries take precedence.
+/// uploaders so already-downloaded, active, or paused local entries take precedence.
 fn download_priority(state: &WeightDownloadState) -> u8 {
     match state {
-        WeightDownloadState::Downloaded { .. } => 3,
-        WeightDownloadState::Downloading { .. } => 2,
+        WeightDownloadState::Downloaded { .. } => 4,
+        WeightDownloadState::Downloading { .. } => 3,
+        WeightDownloadState::Paused { .. } => 2,
         WeightDownloadState::Failed { .. } => 1,
         WeightDownloadState::NotDownloaded => 0,
     }
@@ -963,19 +1104,29 @@ fn collect_ggufs_in_snapshot(snapshot_root: &Path, dir: &Path, seen: &mut HashMa
     }
 }
 
-/// Removes leftover `*.incomplete` files inside `repo_dir/blobs`, ignoring missing folders/errors.
-fn cleanup_blobs_incomplete(repo_dir: &Path) {
+/// Removes `*.incomplete`, `*.incomplete.resume`, and `*.incomplete.resume.tmp` files inside
+/// `repo_dir/blobs`, preserving valid resumable pairs when `preserve_resumable` is `true`.
+fn cleanup_incomplete(repo_dir: &Path, preserve_resumable: bool) {
     let Ok(entries) = std::fs::read_dir(repo_dir.join("blobs")) else {
         return;
     };
     for path in entries.flatten().map(|e| e.path()) {
-        if path.is_file()
-            && path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name.ends_with(".incomplete"))
+        let Some(name) = path.is_file().then(|| path.file_name()?.to_str()).flatten() else {
+            continue;
+        };
+        let should_remove = if name.ends_with(".incomplete.resume.tmp") {
+            true
+        } else if let Some(incomplete_name) = name.strip_suffix(".resume")
+            && incomplete_name.ends_with(".incomplete")
         {
-            let _ = std::fs::remove_file(path);
+            !preserve_resumable || !has_valid_resume_sidecar(&path.with_file_name(incomplete_name))
+        } else if name.ends_with(".incomplete") {
+            !preserve_resumable || !has_valid_resume_sidecar(&path)
+        } else {
+            false
+        };
+        if should_remove {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }

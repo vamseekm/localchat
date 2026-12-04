@@ -3453,7 +3453,6 @@ dependencies = [
 [[package]]
 name = "llama-cpp-sys-2"
 version = "0.1.162"
-source = "git+https://github.com/ocavue-forks/llama-cpp-rs?rev=125e89165384bdb52c1ba37aa026e9cf3410bc4d#125e89165384bdb52c1ba37aa026e9cf3410bc4d"
 dependencies = [
  "cc",
  "cmake",
@@ -6926,12 +6925,14 @@ dependencies = [
  "futures",
  "garde",
  "hf-hub",
- "hf-xet",
  "protocol",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tokio",
+ "xet-client",
+ "xet-data",
+ "xet-runtime",
 ]
 
 [[package]]
@@ -6940,6 +6941,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures",
+ "hf-xet",
  "protocol",
  "serde_json",
  "tempfile",

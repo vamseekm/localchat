@@ -10,7 +10,7 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
-use protocol::{ChatMessage, GenerationParams, StreamEvent, THINK_OPEN_TAG, WeightHealthResponse};
+use protocol::{ChatMessage, GenerationParams, StreamEvent, WeightHealthResponse};
 
 use crate::{
     BoxFuture, InferenceEngine, WeightsTarget,
@@ -214,8 +214,8 @@ fn run_generation(
     }
 
     // Configure greedy or temperature/top-p sampling from persisted generation settings.
-    // Small thinking weights (such as Qwen3.5 0.8B) need presence penalty + top-k to avoid
-    // repetition loops inside `<think>` blocks.
+    // Apply template-guided presence penalty when requested (Qwen3.5 thinking mode and Qwen4
+    // non-thinking mode) alongside top-k to prevent repetition loops.
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -224,13 +224,13 @@ fn run_generation(
         LlamaSampler::greedy()
     } else {
         let mut chain = Vec::with_capacity(5);
-        if formatted.thinking_prefilled {
+        if formatted.presence_penalty > 0.0 {
             chain.push(LlamaSampler::penalties(
                 vocab.n_tokens(),
                 256,
                 1.0,
                 0.0,
-                1.5,
+                formatted.presence_penalty,
             ));
         }
         chain.extend([
@@ -263,12 +263,14 @@ fn run_generation(
         if let Some(text) = utf8.push(&bytes)
             && !text.is_empty()
         {
-            // Mirror the prompt-prefilled `<think>\n` opener into the stream before the first chunk
+            // Mirror any prompt-prefilled `<think>` opener into the stream before the first chunk
             // so callers and persisted messages see balanced `<think>...</think>` blocks.
-            if formatted.thinking_prefilled && !emitted_think_open {
+            if let Some(prefix) = formatted.thinking_open_prefix
+                && !emitted_think_open
+            {
                 emitted_think_open = true;
                 if tx
-                    .unbounded_send(StreamEvent::Token(format!("{THINK_OPEN_TAG}\n")))
+                    .unbounded_send(StreamEvent::Token(prefix.to_string()))
                     .is_err()
                 {
                     return Ok(());

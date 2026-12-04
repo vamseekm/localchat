@@ -97,12 +97,21 @@ pub async fn start_hub_weight_download(
     transport::request_json("POST", base, "/api/weights/download", Some(request)).await
 }
 
-/// Sends `POST /api/weights/{id}/download` to start downloading weights entry `id`.
+/// Sends `POST /api/weights/{id}/download` to start or resume downloading weights entry `id`.
 ///
 /// # Errors
 /// Fails on network, non-2xx HTTP, or JSON decode errors.
 pub async fn start_weight_download(base: &str, id: &str) -> Result<WeightsResponse, String> {
     req("POST", base, &format!("/api/weights/{id}/download")).await
+}
+
+/// Sends `POST /api/weights/{id}/pause` to pause an active download for weights entry `id` while
+/// keeping resumable partial files on disk.
+///
+/// # Errors
+/// Fails on network, non-2xx HTTP, or JSON decode errors.
+pub async fn pause_weight_download(base: &str, id: &str) -> Result<WeightsResponse, String> {
+    req("POST", base, &format!("/api/weights/{id}/pause")).await
 }
 
 /// Sends `POST /api/weights/{id}/cancel` to cancel an active download for weights entry `id`.

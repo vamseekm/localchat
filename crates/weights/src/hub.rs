@@ -11,7 +11,7 @@ use protocol::{
 };
 use serde::Deserialize;
 
-use crate::{error::WeightError, xet::resolve_auth_header};
+use crate::error::WeightError;
 
 pub(crate) const USER_AGENT: &str = "lchat/0.1";
 const HUB_API_TIMEOUT: Duration = Duration::from_secs(20);
@@ -134,6 +134,7 @@ pub(crate) async fn search_hub_models(
     raw_query: &str,
     sort: HubWeightSort,
     limit: usize,
+    auth: Option<&str>,
 ) -> Result<HubWeightSearchResponse, WeightError> {
     let normalized = normalize_hub_query(raw_query);
     if normalized.is_empty() {
@@ -170,7 +171,7 @@ pub(crate) async fn search_hub_models(
         ("expand[]", "tags"),
     ]);
 
-    let models: Vec<RawHubModel> = fetch_hub_json(url, "Hugging Face search").await?;
+    let models: Vec<RawHubModel> = fetch_hub_json(url, "Hugging Face search", auth).await?;
     let mut results = group_search_results(models, sort);
     results.truncate(group_limit);
     Ok(HubWeightSearchResponse {
@@ -191,6 +192,7 @@ pub(crate) async fn search_hub_models(
 pub(crate) async fn fetch_merged_repo_gguf_variants(
     endpoint: &str,
     repos: &[String],
+    auth: Option<&str>,
 ) -> Result<Vec<(String, Vec<GroupedGguf>)>, WeightError> {
     if repos.is_empty() {
         return Err(WeightError::InvalidInput(
@@ -210,7 +212,7 @@ pub(crate) async fn fetch_merged_repo_gguf_variants(
     // Fetch recursive GGUF trees concurrently while preserving source priority order.
     let results: Vec<_> = stream::iter(clean_repos)
         .map(|repo| async move {
-            let res = fetch_repo_gguf_variants(endpoint, &repo).await;
+            let res = fetch_repo_gguf_variants(endpoint, &repo, auth).await;
             (repo, res)
         })
         .buffered(4)
@@ -241,6 +243,7 @@ pub(crate) async fn fetch_hub_model_card(
     endpoint: &str,
     primary_repo: &str,
     base_repo: Option<&str>,
+    auth: Option<&str>,
 ) -> Option<HubWeightCard> {
     let base = endpoint.trim_end_matches('/');
     let primary = primary_repo.trim();
@@ -252,13 +255,13 @@ pub(crate) async fn fetch_hub_model_card(
             "{base}/api/models/{primary}?expand[]=gguf&expand[]=tags&expand[]=lastModified&expand[]=pipeline_tag"
         ))
         .ok()?;
-        fetch_hub_json::<RawHubModelDetail>(url, "Model card metadata")
+        fetch_hub_json::<RawHubModelDetail>(url, "Model card metadata", auth)
             .await
             .ok()
     };
     let (detail, readme) = futures::future::join(
         detail_fut,
-        fetch_readme_with_fallback(base, primary, base_repo),
+        fetch_readme_with_fallback(base, primary, base_repo, auth),
     )
     .await;
 
@@ -299,6 +302,7 @@ pub(crate) async fn fetch_hub_model_card(
 async fn fetch_repo_gguf_variants(
     endpoint: &str,
     repo: &str,
+    auth: Option<&str>,
 ) -> Result<Vec<GroupedGguf>, WeightError> {
     let (owner, name) = validate_repo_pair(repo)?;
     let base = endpoint.trim_end_matches('/');
@@ -308,7 +312,7 @@ async fn fetch_repo_gguf_variants(
         })?;
     url.query_pairs_mut().append_pair("recursive", "true");
 
-    let entries: Vec<RawTreeEntry> = fetch_hub_json(url, "Hugging Face file list").await?;
+    let entries: Vec<RawTreeEntry> = fetch_hub_json(url, "Hugging Face file list", auth).await?;
     let raw_files = entries
         .into_iter()
         .filter(|entry| entry.entry_type == "file")
@@ -342,11 +346,11 @@ async fn fetch_readme_with_fallback(
     base_endpoint: &str,
     primary_repo: &str,
     base_repo: Option<&str>,
+    auth: Option<&str>,
 ) -> Option<(String, String)> {
     let base_candidate = base_repo
         .map(str::trim)
         .filter(|repo| *repo != primary_repo && validate_repo_pair(repo).is_ok());
-    let auth = resolve_auth_header();
 
     for repo in base_candidate
         .into_iter()
@@ -356,7 +360,7 @@ async fn fetch_readme_with_fallback(
         else {
             continue;
         };
-        let Ok(resp) = send_hub_get(url, HUB_README_TIMEOUT, auth.as_deref()).await else {
+        let Ok(resp) = send_hub_get(url, HUB_README_TIMEOUT, auth).await else {
             continue;
         };
         if resp.status().is_success()
@@ -606,9 +610,9 @@ fn is_markdown_ref_def(line: &str) -> bool {
 async fn fetch_hub_json<T: serde::de::DeserializeOwned>(
     url: reqwest::Url,
     context: &str,
+    auth: Option<&str>,
 ) -> Result<T, WeightError> {
-    let auth = resolve_auth_header();
-    let resp = send_hub_get(url, HUB_API_TIMEOUT, auth.as_deref())
+    let resp = send_hub_get(url, HUB_API_TIMEOUT, auth)
         .await
         .map_err(|err| match err {
             WeightError::Upstream(msg) => WeightError::Upstream(format!("{context} failed: {msg}")),
@@ -810,8 +814,8 @@ fn extract_license(tags: &[String]) -> Option<String> {
     })
 }
 
-/// Filters auxiliary `.gguf` files (`mmproj`, `imatrix`), groups complete split-shard sets into
-/// sorted multi-file entries, extracts precision codes, and sorts ascending by total size.
+/// Filters auxiliary `.gguf` files (`mmproj`, `imatrix`, `mtp`), groups complete split-shard sets
+/// into sorted multi-file entries, extracts precision codes, and sorts ascending by total size.
 pub(crate) fn group_gguf_entries(raw_files: Vec<(String, u64)>) -> Vec<GroupedGguf> {
     let mut singles = Vec::new();
     // Map split prefix -> (expected total shards, shard index -> (path, size)).
@@ -864,14 +868,18 @@ pub(crate) fn group_gguf_entries(raw_files: Vec<(String, u64)>) -> Vec<GroupedGg
     singles
 }
 
-/// Returns `true` for non-chat auxiliary GGUF files (vision projectors and imatrix calibration data).
+/// Returns `true` for non-chat auxiliary GGUF files (vision projectors, imatrix calibration data,
+/// and multi-token prediction draft sidecars).
 fn is_auxiliary_gguf(path: &str) -> bool {
-    let filename = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    filename.contains("mmproj")
+    let mut segments = path.rsplit('/');
+    let filename = segments.next().unwrap_or(path).to_ascii_lowercase();
+    let in_mtp_dir = segments.any(|seg| seg.eq_ignore_ascii_case("mtp"));
+    in_mtp_dir
+        || filename.contains("mmproj")
         || filename.starts_with("imatrix")
-        || filename.contains("imatrix_")
-        || filename.contains("-imatrix")
-        || filename.contains(".imatrix")
+        || filename
+            .split(['-', '_', '.'])
+            .any(|token| matches!(token, "imatrix" | "mtp"))
 }
 
 /// Parses a `llama.cpp` split-shard filename (`<prefix>-00001-of-00002.gguf`) into

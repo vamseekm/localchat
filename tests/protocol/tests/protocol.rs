@@ -100,6 +100,22 @@ fn weights_response_and_download_states_round_trip_json() {
                     },
                     active: false,
                 },
+                WeightVariant {
+                    id: "qwen4-35b-a3b-gguf-q4_k".to_string(),
+                    quantization: "Q4_K".to_string(),
+                    repo: "ggml-org/Qwen4-35B-A3B-GGUF".to_string(),
+                    files: vec![
+                        "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf".to_string(),
+                        "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf".to_string(),
+                        "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf".to_string(),
+                    ],
+                    size_bytes: 32_897_838_496,
+                    download: WeightDownloadState::Paused {
+                        downloaded_bytes: 4_800_000_000,
+                        total_bytes: Some(32_897_838_496),
+                    },
+                    active: false,
+                },
             ],
         }],
     };

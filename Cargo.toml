@@ -16,6 +16,7 @@ members = [
     "tests/backend",
     "tests/ui",
 ]
+exclude = ["third_party/llama-cpp-sys-2"]
 
 [workspace.package]
 edition = "2024"
@@ -34,3 +35,8 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "11e4141d
 # keeping workspace crates unoptimized for fast incremental rebuilds.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Patch llama-cpp-sys-2 locally to bundle llama.cpp v1.1.1 (tag b12977) for Qwen4 (`qwen4exp` +
+# `qwen4` pre-tokenizer) support until upstream llama-cpp-rs ships v1.1.1.
+[patch."https://github.com/ocavue-forks/llama-cpp-rs"]
+llama-cpp-sys-2 = { path = "third_party/llama-cpp-sys-2" }

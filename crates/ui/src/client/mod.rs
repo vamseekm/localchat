@@ -14,8 +14,9 @@ mod wasm;
 pub use endpoints::{
     cancel_weight_download, create_conversation, delete_conversation, delete_weight,
     fetch_conversation, fetch_conversations, fetch_hub_weight_files, fetch_settings, fetch_weights,
-    fetch_weights_status, load_weight, patch_settings, rename_conversation, search_hub_weights,
-    start_hub_weight_download, start_weight_download, stream_conversation_message,
+    fetch_weights_status, load_weight, patch_settings, pause_weight_download, rename_conversation,
+    search_hub_weights, start_hub_weight_download, start_weight_download,
+    stream_conversation_message,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use native::AbortGuard;

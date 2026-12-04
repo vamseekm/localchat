@@ -13,8 +13,8 @@ use crate::{
     state::{
         GroupDetailState, HubSearchStatus, LoadStatus, WeightAction, card_source_repo,
         download_progress_percent, download_progress_ratio, format_bytes, format_compact_count,
-        format_context_length, format_group_publishers, format_speed, format_weight_metadata,
-        primary_group_repo,
+        format_context_length, format_eta, format_group_publishers, format_speed,
+        format_weight_metadata, primary_group_repo,
     },
     theme,
 };
@@ -506,8 +506,8 @@ impl AppShell {
         )
     }
 
-    /// Renders Download, Cancel, Use in chat (+ Delete on local variant rows), or Active controls
-    /// shared between Hugging Face precision rows and `Your weights` variant rows.
+    /// Renders Download, Pause, Resume, Cancel, Use in chat (+ Delete on local variant rows), or
+    /// Active controls shared between Hugging Face precision rows and `Your weights` variant rows.
     fn render_weight_controls(
         &self,
         row_key: usize,
@@ -543,6 +543,15 @@ impl AppShell {
                 this.run_weight_action(id.clone(), act, cx)
             })
         };
+        let cancel_btn = |cx: &mut Context<Self>| {
+            let label = if pending == Some(WeightAction::Cancelling) {
+                "Cancelling..."
+            } else {
+                "Cancel"
+            };
+            let btn = compact_btn(outline_button(("weight-cancel-btn", row_key), label, 10.0));
+            bind(btn, WeightAction::Cancelling, cx)
+        };
 
         match download {
             WeightDownloadState::NotDownloaded | WeightDownloadState::Failed { .. } => {
@@ -577,21 +586,45 @@ impl AppShell {
                 total_bytes,
                 ..
             } => {
-                let label = if pending == Some(WeightAction::Cancelling) {
-                    "Cancelling...".to_string()
+                let pause_label = if pending == Some(WeightAction::Pausing) {
+                    "Pausing...".to_string()
                 } else if is_search_row {
                     let pct =
                         download_progress_percent(*downloaded_bytes, *total_bytes, fallback_total);
-                    format!("{pct}% · Cancel")
+                    format!("{pct}% · Pause")
                 } else {
-                    "Cancel".to_string()
+                    "Pause".to_string()
                 };
-                let btn = compact_btn(secondary_button(btn_id(
-                    "hub-prec-cancel",
-                    "weight-cancel-btn",
+                let pause_btn = compact_btn(secondary_button(btn_id(
+                    "hub-prec-pause",
+                    "weight-pause-btn",
                 )))
-                .child(label);
-                container.child(bind(btn, WeightAction::Cancelling, cx))
+                .child(pause_label);
+                container
+                    .child(bind(pause_btn, WeightAction::Pausing, cx))
+                    .when(!is_search_row, |el| el.child(cancel_btn(cx)))
+            }
+            WeightDownloadState::Paused { .. } => {
+                let resume_label = if pending == Some(WeightAction::Downloading) {
+                    "Starting..."
+                } else {
+                    "Resume"
+                };
+                let resume_btn = compact_btn(primary_button(
+                    btn_id("hub-prec-resume", "weight-resume-btn"),
+                    resume_label,
+                ));
+                let resume_btn = if let Some(variant) = hub_variant {
+                    let variant = variant.clone();
+                    resume_btn.on_press(cx, move |this, cx| {
+                        this.download_hub_variant(variant.clone(), cx)
+                    })
+                } else {
+                    bind(resume_btn, WeightAction::Downloading, cx)
+                };
+                container
+                    .child(resume_btn)
+                    .when(!is_search_row, |el| el.child(cancel_btn(cx)))
             }
             WeightDownloadState::Downloaded { .. } if active => container.child(active_badge()),
             WeightDownloadState::Downloaded { .. } => {
@@ -744,7 +777,16 @@ impl AppShell {
                 *downloaded_bytes,
                 *total_bytes,
                 variant.size_bytes,
-                *bytes_per_sec,
+                Some(*bytes_per_sec),
+            )),
+            WeightDownloadState::Paused {
+                downloaded_bytes,
+                total_bytes,
+            } => row.child(render_download_progress(
+                *downloaded_bytes,
+                *total_bytes,
+                variant.size_bytes,
+                None,
             )),
             WeightDownloadState::Failed { message } => row.child(error_banner(message.clone())),
             _ => row,
@@ -759,13 +801,14 @@ fn model_sort_rank(model: &WeightRecord) -> u8 {
         .iter()
         .map(|variant| match variant.download {
             WeightDownloadState::Downloading { .. } => 0,
-            WeightDownloadState::Downloaded { .. } if variant.active => 1,
-            WeightDownloadState::Downloaded { .. } => 2,
-            WeightDownloadState::Failed { .. } => 3,
-            WeightDownloadState::NotDownloaded => 4,
+            WeightDownloadState::Paused { .. } => 1,
+            WeightDownloadState::Downloaded { .. } if variant.active => 2,
+            WeightDownloadState::Downloaded { .. } => 3,
+            WeightDownloadState::Failed { .. } => 4,
+            WeightDownloadState::NotDownloaded => 5,
         })
         .min()
-        .unwrap_or(4)
+        .unwrap_or(5)
 }
 
 /// Returns the shared repository string when every variant in `model` belongs to the same repo.
@@ -802,16 +845,27 @@ fn preview_card_summary(summary: &str, expanded: bool) -> (String, bool) {
     (format!("{}...", slice[..cutoff].trim_end()), true)
 }
 
-/// Renders the live download progress bar, byte counters, percentage, and transfer rate.
+/// Renders the live or paused download progress bar, byte counters, percentage, and speed + ETA
+/// (or `Paused` when `bytes_per_sec` is `None`).
 fn render_download_progress(
     downloaded_bytes: u64,
     total_bytes: Option<u64>,
     fallback_total: u64,
-    bytes_per_sec: u64,
+    bytes_per_sec: Option<u64>,
 ) -> Div {
     let ratio = download_progress_ratio(downloaded_bytes, total_bytes, fallback_total);
     let pct = download_progress_percent(downloaded_bytes, total_bytes, fallback_total);
     let total_label = format_bytes(total_bytes.unwrap_or(fallback_total));
+    let (fill_color, right_label) = match bytes_per_sec {
+        Some(speed) => {
+            let label = match format_eta(downloaded_bytes, total_bytes, fallback_total, speed) {
+                Some(eta) => format!("{} · {eta}", format_speed(speed)),
+                None => format_speed(speed),
+            };
+            (theme::TEXT_PRIMARY, label)
+        }
+        None => (theme::TEXT_MUTED, "Paused".to_string()),
+    };
 
     vstack(6.0)
         .w_full()
@@ -827,12 +881,13 @@ fn render_download_progress(
                         .h_full()
                         .w(relative(ratio))
                         .rounded_full()
-                        .bg(rgb(theme::TEXT_PRIMARY)),
+                        .bg(rgb(fill_color)),
                 ),
         )
         .child(
-            hstack(0.0)
+            hstack(6.0)
                 .w_full()
+                .flex_wrap()
                 .justify_between()
                 .text_size(px(12.0))
                 .text_color(rgb(theme::TEXT_MUTED))
@@ -842,6 +897,6 @@ fn render_download_progress(
                     total_label,
                     pct
                 ))
-                .child(format_speed(bytes_per_sec)),
+                .child(right_label),
         )
 }

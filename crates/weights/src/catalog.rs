@@ -38,33 +38,67 @@ pub(crate) struct VariantEntry {
 }
 
 impl CatalogWeight {
-    /// Returns the built-in Hugging Face weights catalog containing `Qwen3.5 0.8B` with selectable
-    /// `Q4_K_M` (4-bit) and `Q8_0` (8-bit) GGUF variants.
+    /// Returns the built-in Hugging Face weights catalog containing `Qwen3.5 0.8B` (`Q4_K_M`,
+    /// `Q8_0`) and `Qwen4 35B A3B` (`Q4_K`, `Q8_0` 3-shard split GGUF variants).
     pub fn defaults() -> Vec<Self> {
-        let repo = "unsloth/Qwen3.5-0.8B-GGUF";
-        vec![Self {
-            id: "qwen3.5-0.8b".to_string(),
-            name: "Qwen3.5 0.8B".to_string(),
-            format: WeightsFormat::Gguf,
-            parameters: "0.8B".to_string(),
-            license: "Apache 2.0".to_string(),
-            variants: vec![
-                CatalogVariant {
-                    id: "qwen3.5-0.8b-gguf-q4_k_m".to_string(),
-                    quantization: "Q4_K_M".to_string(),
-                    repo: repo.to_string(),
-                    files: vec!["Qwen3.5-0.8B-Q4_K_M.gguf".to_string()],
-                    size_bytes: 532_517_120,
-                },
-                CatalogVariant {
-                    id: "qwen3.5-0.8b-gguf-q8_0".to_string(),
-                    quantization: "Q8_0".to_string(),
-                    repo: repo.to_string(),
-                    files: vec!["Qwen3.5-0.8B-Q8_0.gguf".to_string()],
-                    size_bytes: 811_843_840,
-                },
-            ],
-        }]
+        let qwen35_repo = "unsloth/Qwen3.5-0.8B-GGUF";
+        let qwen4_repo = "ggml-org/Qwen4-35B-A3B-GGUF";
+        vec![
+            Self {
+                id: "qwen3.5-0.8b".to_string(),
+                name: "Qwen3.5 0.8B".to_string(),
+                format: WeightsFormat::Gguf,
+                parameters: "0.8B".to_string(),
+                license: "Apache 2.0".to_string(),
+                variants: vec![
+                    CatalogVariant {
+                        id: "qwen3.5-0.8b-gguf-q4_k_m".to_string(),
+                        quantization: "Q4_K_M".to_string(),
+                        repo: qwen35_repo.to_string(),
+                        files: vec!["Qwen3.5-0.8B-Q4_K_M.gguf".to_string()],
+                        size_bytes: 532_517_120,
+                    },
+                    CatalogVariant {
+                        id: "qwen3.5-0.8b-gguf-q8_0".to_string(),
+                        quantization: "Q8_0".to_string(),
+                        repo: qwen35_repo.to_string(),
+                        files: vec!["Qwen3.5-0.8B-Q8_0.gguf".to_string()],
+                        size_bytes: 811_843_840,
+                    },
+                ],
+            },
+            Self {
+                id: "qwen4-35b-a3b".to_string(),
+                name: "Qwen4 35B A3B".to_string(),
+                format: WeightsFormat::Gguf,
+                parameters: "35B-A3B".to_string(),
+                license: "Apache 2.0".to_string(),
+                variants: vec![
+                    CatalogVariant {
+                        id: "qwen4-35b-a3b-gguf-q4_k".to_string(),
+                        quantization: "Q4_K".to_string(),
+                        repo: qwen4_repo.to_string(),
+                        files: vec![
+                            "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf".to_string(),
+                            "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf".to_string(),
+                            "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf".to_string(),
+                        ],
+                        size_bytes: 32_897_838_496,
+                    },
+                    CatalogVariant {
+                        id: "qwen4-35b-a3b-gguf-q8_0".to_string(),
+                        quantization: "Q8_0".to_string(),
+                        repo: qwen4_repo.to_string(),
+                        files: vec![
+                            "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf".to_string(),
+                            "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf".to_string(),
+                            "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf".to_string(),
+                        ],
+                        size_bytes: 49_003_965_856,
+                    },
+                ],
+            },
+        ]
     }
 
     /// Returns the unique active-weights display label for a built-in `variant` of this model.

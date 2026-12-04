@@ -21,7 +21,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 - `rust-toolchain.toml` pins Rust `1.100.0` (matching pinned `zed-industries/zed` revision `11e4141daab052916566e2f617f128b15b5b7d1c`) with `clippy`, `rustfmt`, and the `wasm32-unknown-unknown` target.
 - `justfile` unsets inherited `RUSTUP_TOOLCHAIN`, `CARGO`, `RUSTC`, and `CARGO_TARGET_DIR` so managed app instances launched from another Cargo process honor `rust-toolchain.toml` and the current worktree's `target/`.
 - `Cargo.toml` sets `[profile.dev.package."*"] opt-level = 2` so pure-Rust hot dependencies (`hf-xet`, `lz4_flex`, `blake3`, `rustls`) run optimized in `just dev` and tests while workspace crates stay fast to rebuild.
-- Building `crates/inference` compiles vendored `llama.cpp` (`v1.1.0`, pinned via `utilityai/llama-cpp-rs#1202` rev `125e89165384bdb52c1ba37aa026e9cf3410bc4d`) via `cmake` + `clang` (with Apple Metal shaders on macOS).
+- Building `crates/inference` compiles `llama.cpp` `v1.1.1` (`b12977`, commit `1579b0254527`, patched locally via `third_party/llama-cpp-sys-2` and its `llama.cpp` git submodule over `utilityai/llama-cpp-rs#1202` rev `125e89165384bdb52c1ba37aa026e9cf3410bc4d`) via `cmake` + `clang` (with Apple Metal shaders on macOS).
 - `gpui_platform` disables the default `multithreaded` feature so `gpui_web` compiles on stable Rust without nightly WASM atomics.
 - macOS enables `gpui_platform`'s `runtime_shaders` feature so `gpui_apple` compiles Metal shaders at runtime.
 - The web bundle builds with `trunk build` from `crates/ui/` (`crates/ui/index.html`) into `crates/ui/dist/` and embeds into `crates/backend` via `crates/backend/build.rs`.

@@ -18,6 +18,7 @@ pub struct WeightSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeightAction {
     Downloading,
+    Pausing,
     Cancelling,
     Deleting,
     Loading,
@@ -157,6 +158,32 @@ pub fn format_speed(bytes_per_sec: u64) -> String {
     } else {
         format!("{bytes_per_sec} B/s")
     }
+}
+
+/// Formats remaining download time into a compact label (`<1m left`, `14m left`, or `2h 06m left`),
+/// returning `None` when transfer speed or remaining byte count is zero.
+pub fn format_eta(
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    fallback_total: u64,
+    bytes_per_sec: u64,
+) -> Option<String> {
+    let total = total_bytes.unwrap_or(fallback_total);
+    let remaining = total.saturating_sub(downloaded_bytes);
+    if bytes_per_sec == 0 || remaining == 0 {
+        return None;
+    }
+    let secs = remaining.div_ceil(bytes_per_sec);
+    if secs < 60 {
+        return Some("<1m left".to_string());
+    }
+    let total_mins = secs.div_ceil(60);
+    if total_mins < 60 {
+        return Some(format!("{total_mins}m left"));
+    }
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    Some(format!("{hours}h {mins:02}m left"))
 }
 
 /// Computes a clamped `[0.0, 1.0]` download progress ratio using `total_bytes` or `fallback_total`.

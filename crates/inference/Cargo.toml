@@ -7,7 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 futures.workspace = true
-# Pinned to utilityai/llama-cpp-rs#1202 (llama.cpp v1.1.0) for Inkling 2 Mini (`inkling2_loop`) support.
+# Pinned to utilityai/llama-cpp-rs#1202 with llama-cpp-sys-2 patched locally to llama.cpp v1.1.1
+# (b12977) in workspace Cargo.toml for Qwen4 (`qwen4exp` + `qwen4` pre-tokenizer) and Inkling 2 support.
 llama-cpp-2 = { git = "https://github.com/ocavue-forks/llama-cpp-rs", rev = "125e89165384bdb52c1ba37aa026e9cf3410bc4d", default-features = false }
 protocol = { path = "../protocol" }
 tokio = { version = "1", features = ["rt", "sync"] }

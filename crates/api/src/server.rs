@@ -84,6 +84,10 @@ impl ApiServer {
                 post(api::weights::_id::download::post::handle),
             )
             .route(
+                "/api/weights/{id}/pause",
+                post(api::weights::_id::pause::post::handle),
+            )
+            .route(
                 "/api/weights/{id}/cancel",
                 post(api::weights::_id::cancel::post::handle),
             )
