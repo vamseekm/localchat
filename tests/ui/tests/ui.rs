@@ -9,12 +9,12 @@ use ui::{
     client::{SseChunkParser, endpoint_url},
     input::prompt_key_bindings,
     state::{
-        ActivePage, AppRoute, ChatState, ConnectionState, ConversationsState, GroupDetailState,
-        HubSearchStatus, LoadStatus, SettingsSaveState, SettingsState, ToggleSettingField,
-        WeightAction, WeightSummary, WeightsSearchState, WeightsState, card_source_repo,
-        download_progress_percent, format_bytes, format_compact_count, format_context_length,
-        format_eta, format_group_publishers, format_speed, format_weight_metadata,
-        primary_group_repo, thinking_tail_preview,
+        ActivePage, AppRoute, ChatState, ComposerWeightsLabel, ConnectionState, ConversationsState,
+        GroupDetailState, HubSearchStatus, LoadStatus, SettingsSaveState, SettingsState,
+        ToggleSettingField, WeightAction, WeightSummary, WeightsSearchState, WeightsState,
+        card_source_repo, download_progress_percent, format_bytes, format_compact_count,
+        format_context_length, format_eta, format_group_publishers, format_speed,
+        format_weight_metadata, primary_group_repo, thinking_tail_preview,
     },
 };
 
@@ -627,4 +627,69 @@ fn app_route_parses_normalizes_and_formats_page_and_chat_urls() {
 #[test]
 fn all_prompt_keybindings_parse_cleanly() {
     assert_eq!(prompt_key_bindings().len(), 18);
+}
+
+#[test]
+fn macos_ui_manifest_enables_font_kit_and_runtime_shaders() {
+    let manifest = include_str!("../../../crates/ui/Cargo.toml");
+    let macos_section = manifest
+        .split("[target.'cfg(target_os = \"macos\")'.dependencies]")
+        .nth(1)
+        .expect("crates/ui/Cargo.toml must define macOS dependencies");
+    let macos_section = macos_section.split("\n[").next().unwrap_or(macos_section);
+    assert!(
+        macos_section.contains("\"runtime_shaders\""),
+        "macOS gpui_platform must enable runtime_shaders"
+    );
+    assert!(
+        macos_section.contains("\"font-kit\""),
+        "macOS gpui_platform must enable font-kit so text renders in desktop mode"
+    );
+}
+
+#[test]
+fn composer_weights_label_shows_ready_and_loading_states_only() {
+    let mut state = ChatState::default();
+    assert_eq!(state.composer_weights_label(), None);
+
+    state.connection = ConnectionState::NoWeights;
+    assert_eq!(state.composer_weights_label(), None);
+
+    state.connection = ConnectionState::Loading {
+        weights_name: "Qwen3.5-0.8B-Q4_K_M".into(),
+    };
+    assert_eq!(
+        state.composer_weights_label(),
+        Some(ComposerWeightsLabel {
+            text: "Loading Qwen3.5-0.8B-Q4_K_M...".into(),
+            ready: false,
+        })
+    );
+
+    state.connection = ConnectionState::Ready {
+        weights_name: "Qwen3.5-0.8B-Q4_K_M".into(),
+    };
+    assert_eq!(
+        state.composer_weights_label(),
+        Some(ComposerWeightsLabel {
+            text: "Qwen3.5-0.8B-Q4_K_M".into(),
+            ready: true,
+        })
+    );
+
+    state.connection = ConnectionState::Ready {
+        weights_name: "   ".into(),
+    };
+    assert_eq!(state.composer_weights_label(), None);
+
+    state.connection = ConnectionState::LoadFailed {
+        weights_name: "broken.gguf".into(),
+        reason: "invalid file".into(),
+    };
+    assert_eq!(state.composer_weights_label(), None);
+
+    state.connection = ConnectionState::Offline {
+        reason: "connection refused".into(),
+    };
+    assert_eq!(state.composer_weights_label(), None);
 }

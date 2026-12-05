@@ -11,7 +11,7 @@ mod settings;
 mod thinking;
 mod weights;
 
-pub use chat::{ChatState, ConnectionState, DisplayMessage};
+pub use chat::{ChatState, ComposerWeightsLabel, ConnectionState, DisplayMessage};
 pub use conversations::{ConversationGroup, ConversationsState, current_unix_ms};
 pub use navigation::{ActivePage, AppRoute, LoadStatus};
 pub use settings::{SettingsSaveState, SettingsState, ToggleSettingField};

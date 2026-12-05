@@ -23,7 +23,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 - `Cargo.toml` sets `[profile.dev.package."*"] opt-level = 2` so pure-Rust hot dependencies (`hf-xet`, `lz4_flex`, `blake3`, `rustls`) run optimized in `just dev` and tests while workspace crates stay fast to rebuild.
 - Building `crates/inference` compiles `llama.cpp` `v1.1.1` (`b12977`, commit `1579b0254527`, patched locally via `third_party/llama-cpp-sys-2` and its `llama.cpp` git submodule over `utilityai/llama-cpp-rs#1202` rev `125e89165384bdb52c1ba37aa026e9cf3410bc4d`) via `cmake` + `clang` (with Apple Metal shaders on macOS).
 - `gpui_platform` disables the default `multithreaded` feature so `gpui_web` compiles on stable Rust without nightly WASM atomics.
-- macOS enables `gpui_platform`'s `runtime_shaders` feature so `gpui_apple` compiles Metal shaders at runtime.
+- macOS enables `gpui_platform`'s `runtime_shaders` and `font-kit` features so `gpui_apple` compiles Metal shaders at runtime and renders text with CoreText (`AppleTextSystem`) instead of `NoopTextSystem`.
 - The web bundle builds with `trunk build` from `crates/ui/` (`crates/ui/index.html`) into `crates/ui/dist/` and embeds into `crates/backend` via `crates/backend/build.rs`.
 
 ## Commercial Licensing Policy (`deny.toml`)
@@ -47,5 +47,5 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 - WASM compile and bundle: `just check`, `just web-build`, `just web-build-release`
 - Standalone self-contained release binary: `just build-release` (`target/release/backend`)
 - Managed app instance (`LCHAT_PORT` preview resource): `just dev` (builds release WASM bundle, embeds it into `backend`, serves web UI + API on `LCHAT_HOST` defaulting to `0.0.0.0`)
-- Native desktop UI: `just desktop [backend_url]`
+- Native desktop UI: `just desktop [backend_url]` (auto-starts a local `backend` on `127.0.0.1:<port>` when `/api/health` is unreachable and stops it when the desktop window closes)
 - License audit: `just licenses` (`cargo deny check licenses`)

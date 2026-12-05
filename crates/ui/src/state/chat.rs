@@ -32,6 +32,13 @@ pub enum ConnectionState {
     },
 }
 
+/// Loaded or loading weights summary shown directly under the chat composer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerWeightsLabel {
+    pub text: String,
+    pub ready: bool,
+}
+
 /// Target-independent state for the active chat thread, streaming flag, and weights readiness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatState {
@@ -212,6 +219,31 @@ impl ChatState {
             | ConnectionState::NoWeights
             | ConnectionState::Loading { .. }
             | ConnectionState::Ready { .. } => None,
+        }
+    }
+
+    /// Returns the active or loading weights label for the chat composer, or `None` when no
+    /// weights are loaded or loading.
+    pub fn composer_weights_label(&self) -> Option<ComposerWeightsLabel> {
+        match &self.connection {
+            ConnectionState::Ready { weights_name } if !weights_name.trim().is_empty() => {
+                Some(ComposerWeightsLabel {
+                    text: weights_name.clone(),
+                    ready: true,
+                })
+            }
+            ConnectionState::Loading { weights_name } if !weights_name.trim().is_empty() => {
+                Some(ComposerWeightsLabel {
+                    text: format!("Loading {weights_name}..."),
+                    ready: false,
+                })
+            }
+            ConnectionState::Checking
+            | ConnectionState::NoWeights
+            | ConnectionState::Ready { .. }
+            | ConnectionState::Loading { .. }
+            | ConnectionState::LoadFailed { .. }
+            | ConnectionState::Offline { .. } => None,
         }
     }
 }

@@ -19,7 +19,7 @@ Design and interaction reference: [`../references/ui-guide.md`](../references/ui
   - `wasm.rs`: browser `fetch` + `ReadableStream` + `AbortController` transport and `AbortGuard` against same-origin `/api/*`.
 - `src/state/` (`mod.rs` facade): target-independent UI state split by domain:
   - `navigation.rs`: `ActivePage`, `AppRoute` (`/chat`, `/chat/{id}`, `/weights`, `/settings` parser, canonicalizer, and document titles), `LoadStatus` (`Loading`, `Loaded`, `Failed`).
-  - `chat.rs`: `ChatState`, `ConnectionState`, `DisplayMessage`.
+  - `chat.rs`: `ChatState`, `ComposerWeightsLabel`, `ConnectionState`, `DisplayMessage`.
   - `thinking.rs`: `ThinkingPreview`, `thinking_tail_preview`.
   - `conversations.rs`: `ConversationsState`, `ConversationGroup`, `current_unix_ms`.
   - `weights.rs`: `WeightsState`, `WeightAction`, `WeightSummary`, `WeightsSearchState`, `HubSearchStatus`, `GroupDetailState`, `format_bytes`, `format_compact_count`, `format_context_length`, `format_speed`, `format_weight_metadata`, `download_progress_ratio`, `download_progress_percent`.

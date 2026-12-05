@@ -49,7 +49,7 @@ Or run `just backend 9090` to launch the backend binary without rebuilding the W
 ```bash
 just desktop
 ```
-Connects to `http://127.0.0.1:8080` by default (override with `just desktop http://127.0.0.1:9090` or `LCHAT_BACKEND`).
+Connects to `http://127.0.0.1:8080` by default (override with `just desktop http://127.0.0.1:9090` or `LCHAT_BACKEND`). If no backend is listening on a local `127.0.0.1` or `localhost` URL, `just desktop` builds and starts the local backend automatically and stops it when the desktop window closes.
 
 ### 5. Lint, detect dead code, test, and install Git hooks
 ```bash

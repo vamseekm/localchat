@@ -13,7 +13,7 @@ serde.workspace = true
 unicode-segmentation = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui_platform = { workspace = true, features = ["runtime_shaders"] }
+gpui_platform = { workspace = true, features = ["runtime_shaders", "font-kit"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }

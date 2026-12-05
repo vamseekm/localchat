@@ -68,6 +68,54 @@ backend port="8080":
 web port="8080": web-build
     cargo run -p backend -- --port "{{port}}"
 
-# Start the native GPUI desktop window connected to the local backend.
+# Start the native GPUI desktop window, auto-starting a local backend if none is running.
 desktop backend_url="http://127.0.0.1:8080":
-    cargo run -p ui -- --backend "{{backend_url}}"
+    #!/usr/bin/env sh
+    set -eu
+    unset RUSTUP_TOOLCHAIN CARGO RUSTC CARGO_TARGET_DIR MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
+    url="{{backend_url}}"
+    base="${url%/}"
+    backend_pid=""
+
+    cleanup() {
+        if [ -n "$backend_pid" ] && kill -0 "$backend_pid" 2>/dev/null; then
+            kill "$backend_pid" 2>/dev/null || true
+            i=0
+            while [ "$i" -lt 20 ] && kill -0 "$backend_pid" 2>/dev/null; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+            kill -9 "$backend_pid" 2>/dev/null || true
+            wait "$backend_pid" 2>/dev/null || true
+        fi
+    }
+    trap cleanup EXIT INT TERM
+
+    if ! curl -fsS --max-time 1 "$base/api/health" >/dev/null 2>&1; then
+        case "$base" in
+            http://127.0.0.1:*|http://localhost:*)
+                port="${base##*:}"
+                if [ ! -f third_party/llama-cpp-sys-2/llama.cpp/include/llama.h ]; then
+                    git submodule update --init --depth 1 third_party/llama-cpp-sys-2/llama.cpp
+                fi
+                cargo build -p backend
+                ./target/debug/backend --host 127.0.0.1 --port "$port" &
+                backend_pid=$!
+                i=0
+                while ! curl -fsS --max-time 1 "$base/api/health" >/dev/null 2>&1; do
+                    if ! kill -0 "$backend_pid" 2>/dev/null; then
+                        echo "local backend exited before becoming ready" >&2
+                        exit 1
+                    fi
+                    if [ "$i" -ge 150 ]; then
+                        echo "timed out waiting for local backend at $base" >&2
+                        exit 1
+                    fi
+                    sleep 0.1
+                    i=$((i + 1))
+                done
+                ;;
+        esac
+    fi
+
+    cargo run -p ui -- --backend "$url"

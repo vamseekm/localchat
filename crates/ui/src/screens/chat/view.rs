@@ -299,6 +299,16 @@ impl AppShell {
             ))
             .child("Think");
 
+        let loaded_weights = self.state.composer_weights_label();
+        let composer_box = hstack(8.0)
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .box_style(theme::BG_SURFACE, theme::BORDER_STRONG, 12.0)
+            .child(self.input.clone())
+            .child(think_pill)
+            .child(action_button);
+
         div()
             .w_full()
             .border_t_1()
@@ -306,18 +316,44 @@ impl AppShell {
             .bg(rgb(theme::BG_CANVAS))
             .px(inset_x)
             .pt(if narrow { px(12.0) } else { px(14.0) })
-            .pb(if narrow { px(14.0) } else { px(16.0) })
+            .pb(if loaded_weights.is_some() {
+                if narrow { px(10.0) } else { px(12.0) }
+            } else if narrow {
+                px(14.0)
+            } else {
+                px(16.0)
+            })
             .child(
-                hstack(8.0)
+                vstack(8.0)
                     .w_full()
                     .max_w(px(720.0))
                     .mx_auto()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .box_style(theme::BG_SURFACE, theme::BORDER_STRONG, 12.0)
-                    .child(self.input.clone())
-                    .child(think_pill)
-                    .child(action_button),
+                    .child(composer_box)
+                    .when_some(loaded_weights, |col, label| {
+                        col.child(
+                            hstack(6.0)
+                                .id("composer-loaded-weights")
+                                .w_full()
+                                .min_w_0()
+                                .px(px(4.0))
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(rgb(theme::TEXT_SECONDARY)))
+                                .on_press_win(cx, |this, window, cx| {
+                                    this.set_page(ActivePage::Weights, window, cx)
+                                })
+                                .child(status_dot(
+                                    if label.ready {
+                                        theme::STATUS_READY
+                                    } else {
+                                        theme::STATUS_OFFLINE
+                                    },
+                                    6.0,
+                                ))
+                                .child(div().min_w_0().flex_1().truncate().child(label.text)),
+                        )
+                    }),
             )
     }
 
