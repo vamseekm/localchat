@@ -7,16 +7,16 @@ use tower_http::compression::CompressionLayer;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 
-/// Attaches compiled-in GPUI WebAssembly static assets onto an API router.
+/// Attaches compiled-in SvelteKit static assets onto an API router.
 pub struct WebAssets;
 
 impl WebAssets {
-    /// Returns `true` when compiled GPUI WebAssembly assets were embedded into this binary.
+    /// Returns `true` when compiled SvelteKit assets were embedded into this binary.
     pub fn has_embedded() -> bool {
         !EMBEDDED_WEB_ASSETS.is_empty()
     }
 
-    /// Attaches compiled-in GPUI WebAssembly assets onto `router` when present, returning the
+    /// Attaches compiled-in SvelteKit assets onto `router` when present, returning the
     /// unmodified router if the binary was built without a web bundle.
     pub fn attach(router: Router) -> Router {
         if EMBEDDED_WEB_ASSETS.is_empty() {

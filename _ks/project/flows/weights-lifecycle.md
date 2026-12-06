@@ -1,6 +1,6 @@
 # Weights Lifecycle and Startup Restore Flow
 
-Covers weight discovery, downloads, cancellation, deletion, loading, and startup auto-restore across `crates/ui`, `crates/api`, `crates/weights`, `crates/inference`, `crates/storage`, and `crates/backend`.
+Covers weight discovery, downloads, cancellation, deletion, loading, and startup auto-restore across `web/`, `crates/api`, `crates/weights`, `crates/inference`, `crates/storage`, and `crates/backend`.
 
 ## 1. Catalog, Cache Discovery, and Hugging Face Search
 - `GET /api/weights` queries `WeightStore` (`crates/weights`), which checks the shared Hugging Face Hub cache (`HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`) without making network calls for already-cached GGUF snapshots and auto-discovers cached custom GGUF checkpoints outside the built-in catalog.
@@ -10,7 +10,7 @@ Covers weight discovery, downloads, cancellation, deletion, loading, and startup
 
 ## 2. Download, Progress Polling, Pause, Resume, and Cancel
 1. Clicking **Download** (or **Resume** on a paused row) on a starter card calls `POST /api/weights/{id}/download`; clicking **Download** or **Resume** on a searched Hugging Face precision calls `POST /api/weights/download` with a `garde`-validated `DownloadHubWeightRequest`, registering the dynamic entry (or reusing a matching built-in ID) and starting or resuming an async Xet/HTTP download job in `WeightStore`.
-2. While any weight has an active download state, `crates/ui` polls `GET /api/weights` every `400 ms`, renders smooth packet-level byte progress, percentage, transfer speed, and ETA (`format_eta`), syncs live statuses into cached search precision tiles, and shows a subtle indicator dot on the `Weights` tab.
+2. While any weight has an active download state, `web/` polls `GET /api/weights` every `400 ms`, renders smooth packet-level byte progress, percentage, transfer speed, and ETA (`format_eta`), syncs live statuses into cached search precision tiles, and shows a subtle indicator dot on the `Weights` tab.
 3. Clicking **Pause** calls `POST /api/weights/{id}/pause`, stopping the active job's owned `XetRuntime` sockets immediately while keeping `.incomplete` + `.incomplete.resume` blobs on disk so `GET /api/weights` reports `Paused { downloaded_bytes, total_bytes }` across pauses and server restarts.
 4. Clicking **Cancel** calls `POST /api/weights/{id}/cancel`, aborting any active transfer, deleting `.incomplete*` files to free disk space, and dropping uncached custom entries from the dynamic list.
 

@@ -1,0 +1,17 @@
+.weights {max-width:1000px;margin:auto;padding:28px 20px;color:var(--text);font-size:13px}
+.weights h1,.weights h2,.weights h3,.weights p {margin:0}
+.weights h1 {font-size:18px;margin-bottom:22px}
+.weights h2 {margin:22px 0 12px;font-size:15px}
+.weights h3 {font-size:15px}
+.weights p,.weights .model span {color:var(--muted);overflow-wrap:anywhere}
+.weights article,.weights .split {background:var(--surface);border:1px solid var(--border);border-radius:var(--card-radius)}
+.weights article {padding:16px;margin-bottom:12px}
+.weights .model {display:flex;align-items:baseline;flex-wrap:wrap;gap:10px}
+.weights article p {margin-top:5px;margin-bottom:12px}
+.weights .variant {margin-top:5px}
+.weights button {border:1px solid var(--border-strong);background:var(--surface);color:var(--text);padding:5px 10px;border-radius:var(--control-radius);font-weight:600}
+.weights button:hover {background:var(--elevated)}
+.weights button.primary {background:var(--text);color:var(--canvas);border-color:var(--text)}
+.weights button:disabled {opacity:.65;cursor:wait}
+.weights [role=alert] {padding:10px;background:var(--elevated);color:var(--text);border-radius:var(--card-radius)}
+@media (width < 760px){.weights{padding:20px 14px}.weights article{padding:12px}}

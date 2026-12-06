@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
+use futures::StreamExt;
 use inference::{FormattedPrompt, InferenceEngine, LlamaCppEngine, WeightsTarget};
-use protocol::{ChatMessage, EngineStatus, GenerationParams, Role, WeightsFormat};
+use protocol::{
+    ChatMessage, EngineStatus, GenerationParams, ParsedMessage, Role, StreamEvent, WeightsFormat,
+};
 
 fn gguf_target(name: &str, path: impl Into<PathBuf>) -> WeightsTarget {
     WeightsTarget {
@@ -9,6 +12,46 @@ fn gguf_target(name: &str, path: impl Into<PathBuf>) -> WeightsTarget {
         format: WeightsFormat::Gguf,
         path: path.into(),
     }
+}
+
+/// Checks the thinking boundary in a complete reply from local Qwen4 weights.
+#[tokio::test]
+#[ignore = "requires LCHAT_TEST_QWEN4_GGUF pointing to the first Qwen4 GGUF shard"]
+async fn qwen4_stream_separates_thinking_from_answer() {
+    let engine = LlamaCppEngine::new();
+    let path = std::env::var_os("LCHAT_TEST_QWEN4_GGUF").unwrap();
+    engine
+        .load_weights(gguf_target("Qwen4", path))
+        .await
+        .unwrap();
+    let mut events = engine
+        .stream_chat(
+            vec![ChatMessage {
+                role: Role::User,
+                content: "Say hello.".to_string(),
+            }],
+            GenerationParams {
+                temperature: 0.0,
+                ..GenerationParams::default()
+            },
+        )
+        .unwrap();
+
+    let mut reply = String::new();
+    loop {
+        match events.next().await.expect("stream ended before Done") {
+            StreamEvent::Token(text) => reply.push_str(&text),
+            StreamEvent::Done => break,
+            StreamEvent::Error(error) => panic!("{error}"),
+        }
+    }
+    let parsed = ParsedMessage::parse(&reply);
+    assert!(parsed.thinking.is_some());
+    assert!(
+        !parsed.thinking_open,
+        "completed reply lost its closing tag"
+    );
+    assert!(!parsed.answer.trim().is_empty());
 }
 
 #[tokio::test]

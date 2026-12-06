@@ -10,7 +10,10 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
-use protocol::{ChatMessage, GenerationParams, StreamEvent, WeightHealthResponse};
+use protocol::{
+    ChatMessage, GenerationParams, StreamEvent, THINK_CLOSE_TAG, THINK_OPEN_TAG,
+    WeightHealthResponse,
+};
 
 use crate::{
     BoxFuture, InferenceEngine, WeightsTarget,
@@ -259,12 +262,17 @@ fn run_generation(
             break;
         }
 
-        let bytes = vocab.token_to_piece(token, false, None);
+        // Qwen4 stores thinking tags as control tokens. Keep these delimiters in the reply.
+        let render_tag = vocab.is_control(token)
+            && matches!(
+                vocab.text(token).and_then(|text| text.to_str().ok()),
+                Some(THINK_OPEN_TAG | THINK_CLOSE_TAG)
+            );
+        let bytes = vocab.token_to_piece(token, render_tag, None);
         if let Some(text) = utf8.push(&bytes)
             && !text.is_empty()
         {
-            // Mirror any prompt-prefilled `<think>` opener into the stream before the first chunk
-            // so callers and persisted messages see balanced `<think>...</think>` blocks.
+            // The prefilled opening tag belongs before the first generated text.
             if let Some(prefix) = formatted.thinking_open_prefix
                 && !emitted_think_open
             {

@@ -1,6 +1,6 @@
 # Quiet UI Preference
 
-- **Scope**: `crates/ui` (shared native macOS desktop and browser WebAssembly GPUI views)
+- **Scope**: `web/` (desktop and narrow browser views)
 - **Source**: User request and Option A approval in `lch-17` ("no unnecessary labels on the ui (explanatory), like model loaded on the top right or 0 chats in the bottom left, etc... or same-origin, etc... check the whole ui and make it a ui guideline.")
 - **Preference**:
   - Keep the interface quiet and self-evident. Every visible label must serve one of four purposes: real content, a direct action, live progress, or an unexpected error.

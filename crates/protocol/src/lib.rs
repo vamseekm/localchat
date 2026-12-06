@@ -1,5 +1,5 @@
 //! Target-agnostic wire contract shared between the `lchat` server (`api`, `storage`, `weights`,
-//! `inference`) and the GPUI frontend (`ui` on native macOS and `wasm32-unknown-unknown`).
+//! `inference`) and its browser client.
 //!
 //! Exports JSON DTOs for chat, health, weights, settings, and conversation endpoints, plus the
 //! [`sse`] line-parsing module.

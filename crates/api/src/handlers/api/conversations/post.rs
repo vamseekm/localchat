@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+};
 use protocol::{Conversation, CreateConversationRequest};
 
 use crate::{http_error::ApiError, state::AppState, validated_json::ValidatedJson};
@@ -9,6 +13,7 @@ use crate::{http_error::ApiError, state::AppState, validated_json::ValidatedJson
 /// and returning `201 Created` with the created [`Conversation`].
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     body: Option<ValidatedJson<CreateConversationRequest>>,
 ) -> Result<(StatusCode, Json<Conversation>), ApiError> {
     // Use default title options when the request omits a body, and tag with current active weights.
@@ -21,9 +26,14 @@ pub(crate) async fn handle(
         .and_then(|settings| settings.active_weight_id);
 
     // Insert the new conversation row and return 201 Created.
+    let key = headers
+        .get("Idempotency-Key")
+        .map(|value| value.to_str())
+        .transpose()
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid creation key"))?;
     let conversation = state
         .storage
-        .create_conversation(req.title.as_deref(), active_weight_id.as_deref())
+        .create_conversation_with_key(req.title.as_deref(), active_weight_id.as_deref(), key)
         .await?;
     Ok((StatusCode::CREATED, Json(conversation)))
 }

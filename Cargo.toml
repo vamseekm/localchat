@@ -7,14 +7,12 @@ members = [
     "crates/inference",
     "crates/api",
     "crates/backend",
-    "crates/ui",
     "tests/protocol",
     "tests/storage",
     "tests/weights",
     "tests/inference",
     "tests/api",
     "tests/backend",
-    "tests/ui",
 ]
 exclude = ["third_party/llama-cpp-sys-2"]
 
@@ -28,8 +26,6 @@ futures = "0.3"
 garde = { version = "0.23", default-features = false, features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-gpui = { git = "https://github.com/zed-industries/zed", rev = "11e4141daab052916566e2f617f128b15b5b7d1c", default-features = false }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "11e4141daab052916566e2f617f128b15b5b7d1c", default-features = false }
 
 # Optimize third-party crates (hf-xet decompression/hashing, TLS) in dev builds while
 # keeping workspace crates unoptimized for fast incremental rebuilds.

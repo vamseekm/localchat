@@ -695,6 +695,28 @@ async fn load_weights_activates_in_process_engine_and_streams_chat() {
     );
 }
 
+/// Retrying after the client drops the response recovers the same saved conversation.
+#[tokio::test]
+async fn keyed_conversation_creation_survives_a_lost_response() {
+    let api = TestApi::spawn(ApiConfig::new()).await;
+    let path = "/api/conversations";
+    let create = || {
+        api.client
+            .post(api.url(path))
+            .header("Idempotency-Key", "1c8eea11599f4609bc60fe8db40d45fb")
+    };
+    let original = create().send().await.unwrap();
+    assert_eq!(original.status(), StatusCode::CREATED);
+    drop(original);
+
+    let retry: Conversation = create().send().await.unwrap().json().await.unwrap();
+    let list: Vec<ConversationSummary> = get_json!(api, path);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, retry.id);
+    let independent: Conversation = api.post(path).await.json().await.unwrap();
+    assert_ne!(independent.id, retry.id);
+}
+
 #[tokio::test]
 async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_replies() {
     let data_dir = tempfile::tempdir().unwrap();

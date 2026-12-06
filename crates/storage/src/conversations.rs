@@ -74,8 +74,30 @@ impl Storage {
         title: Option<&str>,
         weight_id: Option<&str>,
     ) -> Result<Conversation, StorageError> {
+        self.create_conversation_with_key(title, weight_id, None)
+            .await
+    }
+
+    /// Replays a keyed creation using its original conversation. Unkeyed calls create a new row.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid UUID, a deleted conversation, or a database failure.
+    pub async fn create_conversation_with_key(
+        &self,
+        title: Option<&str>,
+        weight_id: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Conversation, StorageError> {
+        // Separate client keys from server-generated conversation IDs.
+        let id = match key {
+            Some(key) => format!(
+                "chat-{}",
+                Uuid::parse_str(key)
+                    .map_err(|_| StorageError::InvalidInput("Invalid creation key".into()))?
+            ),
+            None => Uuid::new_v4().to_string(),
+        };
         // Normalize optional title and weight_id, falling back to "New chat" when blank.
-        let id = Uuid::new_v4().to_string();
         let title = normalize_optional_text(title)
             .unwrap_or_else(|| DEFAULT_CONVERSATION_TITLE.to_string());
         let weight_id = normalize_optional_text(weight_id);
@@ -90,11 +112,17 @@ impl Storage {
             updated_at: now,
         };
         let mut conn = self.conn.lock().await;
-        diesel::insert_into(conversations::table)
+        let inserted = diesel::insert_into(conversations::table)
             .values(&new_row)
+            .on_conflict(conversations::id)
+            .do_nothing()
             .execute(&mut *conn)
             .await
             .map_err(StorageError::db_err("failed to create conversation"))?;
+
+        if inserted == 0 {
+            return load_conversation(&mut conn, &id).await;
+        }
 
         Ok(Conversation {
             id,

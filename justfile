@@ -1,15 +1,21 @@
 # Clear inherited parent-runner toolchain/target/makeflags overrides so rust-toolchain.toml (1.100.0),
 # this repo's target directory, and CMake builds work cleanly under managed app instances.
-set shell := ["env", "-u", "RUSTUP_TOOLCHAIN", "-u", "CARGO", "-u", "RUSTC", "-u", "CARGO_TARGET_DIR", "-u", "MAKEFLAGS", "-u", "MFLAGS", "-u", "CARGO_MAKEFLAGS", "sh", "-eu", "-c"]
+set shell := ["env", "-u", "RUSTUP_TOOLCHAIN", "-u", "CARGO", "-u", "RUSTC", "-u", "MAKEFLAGS", "-u", "MFLAGS", "-u", "CARGO_MAKEFLAGS", "sh", "-eu", "-c"]
 export PATH := env("HOME") + "/.cargo/bin:/opt/homebrew/opt/rustup/bin:/usr/local/opt/rustup/bin:/opt/homebrew/bin:" + env("PATH")
+export CARGO_TARGET_DIR := absolute_path(env("KODSWARM_CARGO_TARGET_DIR", justfile_directory() / "target"))
 
 # List available tasks.
 default:
     @just --list
 
+# Build the backend and add its compiled dependencies to the shared seed.
+warm-rust-cache:
+    python3 scripts/build-cache.py cargo build -p backend
+
 # Run all workspace unit and integration tests.
-test:
-    cargo test --workspace
+test: web-test
+    python3 scripts/build-cache.py cargo test --workspace
+    python3 tests/build_cache.py
 
 # Check Rust formatting without modifying files.
 fmt-check:
@@ -17,8 +23,7 @@ fmt-check:
 
 # Detect dead code, unused items, and unused dependencies.
 dead-code:
-    cargo clippy --workspace --all-targets -- -D warnings -D dead_code -D unused -D unreachable_code
-    cargo clippy -p ui --target wasm32-unknown-unknown -- -D warnings -D dead_code -D unused -D unreachable_code
+    python3 scripts/build-cache.py cargo clippy --workspace --all-targets -- -D warnings -D dead_code -D unused -D unreachable_code
     cargo machete
 
 # Check formatting, Clippy lints, dead code, and unused dependencies.
@@ -29,10 +34,9 @@ install-hooks:
     chmod +x .githooks/pre-commit
     git config core.hooksPath .githooks
 
-# Type-check native workspace crates and the browser WASM UI target.
-check:
-    cargo check --workspace
-    cargo check -p ui --target wasm32-unknown-unknown
+# Type-check the Rust workspace and SvelteKit app.
+check: web-check
+    python3 scripts/build-cache.py cargo check --workspace
 
 # Audit Cargo.lock licenses against deny.toml.
 licenses:
@@ -44,42 +48,54 @@ check-all: lint check licenses test
 # Alias for check-all.
 verify: check-all
 
-# Build the GPUI WebAssembly bundle into crates/ui/dist/.
-web-build:
-    cd crates/ui && trunk build --no-sri --public-url /
+# Install the exact dependencies in the web lockfile.
+web-install:
+    cd web && npm ci --no-audit --no-fund
 
-# Build an optimized release GPUI WebAssembly bundle into crates/ui/dist/.
-web-build-release:
-    cd crates/ui && trunk build --release --no-sri --public-url /
+web-check: web-install
+    cd web && npm run check
 
-# Build the self-contained release server binary (embeds the GPUI WASM bundle and GGUF inference).
-build-release: web-build-release
-    cargo build -p backend --release
+web-test: web-install
+    cd web && npm test
 
-# Build the release GPUI web bundle and start the self-contained server using LCHAT_PORT (default 8080) and LCHAT_HOST (default 0.0.0.0).
-dev: web-build-release
-    LCHAT_HOST="${LCHAT_HOST:-0.0.0.0}" cargo run -p backend
+# Build the browser app for embedding in the Rust executable.
+web-build: web-install
+    cd web && npm run build
+    test -s web/build/index.html
+
+alias web-build-release := web-build
+
+build-release: web-build
+    python3 scripts/build-cache.py cargo build -p backend --release
+
+dev: web-build
+    python3 scripts/build-cache.py cargo build -p backend
+    LCHAT_HOST="${LCHAT_HOST:-0.0.0.0}" "$CARGO_TARGET_DIR/debug/backend"
 
 # Start the self-contained local Rust server on 127.0.0.1:<port>.
-backend port="8080":
-    cargo run -p backend -- --port "{{port}}"
+[positional-arguments]
+backend port=env("LCHAT_PORT", "8080"):
+    python3 scripts/build-cache.py cargo build -p backend
+    "$CARGO_TARGET_DIR/debug/backend" --port "$1"
 
-# Build the GPUI web bundle, embed it into the server binary, and serve on 127.0.0.1:<port>.
-web port="8080": web-build
-    cargo run -p backend -- --port "{{port}}"
+# Build the web bundle, embed it into the server binary, and serve on 127.0.0.1:<port>.
+[positional-arguments]
+web port=env("LCHAT_PORT", "8080"): web-build
+    just backend "$1"
 
-# Start the native GPUI desktop window, auto-starting a local backend if none is running.
-desktop backend_url="http://127.0.0.1:8080":
+# Open the web app and supervise a local server when needed.
+[positional-arguments]
+desktop backend_url="":
     #!/usr/bin/env sh
     set -eu
-    unset RUSTUP_TOOLCHAIN CARGO RUSTC CARGO_TARGET_DIR MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
-    url="{{backend_url}}"
+    unset RUSTUP_TOOLCHAIN CARGO RUSTC MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
+    url="${1:-http://127.0.0.1:${LCHAT_PORT:-8080}}"
     base="${url%/}"
     backend_pid=""
 
     cleanup() {
         if [ -n "$backend_pid" ] && kill -0 "$backend_pid" 2>/dev/null; then
-            kill "$backend_pid" 2>/dev/null || true
+            kill -INT "$backend_pid" 2>/dev/null || true
             i=0
             while [ "$i" -lt 20 ] && kill -0 "$backend_pid" 2>/dev/null; do
                 sleep 0.1
@@ -89,7 +105,9 @@ desktop backend_url="http://127.0.0.1:8080":
             wait "$backend_pid" 2>/dev/null || true
         fi
     }
-    trap cleanup EXIT INT TERM
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     if ! curl -fsS --max-time 1 "$base/api/health" >/dev/null 2>&1; then
         case "$base" in
@@ -98,8 +116,9 @@ desktop backend_url="http://127.0.0.1:8080":
                 if [ ! -f third_party/llama-cpp-sys-2/llama.cpp/include/llama.h ]; then
                     git submodule update --init --depth 1 third_party/llama-cpp-sys-2/llama.cpp
                 fi
-                cargo build -p backend
-                ./target/debug/backend --host 127.0.0.1 --port "$port" &
+                just web-build
+                python3 scripts/build-cache.py cargo build -p backend
+                "$CARGO_TARGET_DIR/debug/backend" --host 127.0.0.1 --port "$port" &
                 backend_pid=$!
                 i=0
                 while ! curl -fsS --max-time 1 "$base/api/health" >/dev/null 2>&1; do
@@ -115,7 +134,18 @@ desktop backend_url="http://127.0.0.1:8080":
                     i=$((i + 1))
                 done
                 ;;
+            *) echo "Cannot reach the server at $base" >&2; exit 1 ;;
         esac
     fi
 
-    cargo run -p ui -- --backend "$url"
+    if ! curl -fsS --max-time 5 "$base/" -o /dev/null; then
+        echo "Cannot open the web app at $base. Start the server with just web." >&2
+        exit 1
+    fi
+    case "$(uname -s)" in
+        Darwin) open "$url" ;;
+        *) xdg-open "$url" ;;
+    esac
+    if [ -n "$backend_pid" ]; then
+        wait "$backend_pid"
+    fi

@@ -1,0 +1,38 @@
+@font-face {
+  font-family: 'IBM Plex Sans';
+  src: url('/fonts/IBMPlexSans-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'IBM Plex Sans';
+  src: url('/fonts/IBMPlexSans-SemiBold.ttf') format('truetype');
+  font-weight: 600 700;
+  font-display: swap;
+}
+:root {
+  color-scheme: dark;
+  --canvas: #111;
+  --surface: #181818;
+  --elevated: #222;
+  --selected: #2b2b2b;
+  --border: #2e2e2e;
+  --border-strong: #404040;
+  --text: #ececec;
+  --muted: #aaa;
+  --live: #6ee7b7;
+  --topbar-height: 52px;
+  --card-radius: 6px;
+  --composer-radius: 6px;
+  --control-radius: 4px;
+  --switch-radius: 6px;
+  --round-radius: 50%;
+  font-family: 'IBM Plex Sans', sans-serif;
+  background: var(--canvas);
+  color: var(--text);
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; }
+button, input, textarea, select { font: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }

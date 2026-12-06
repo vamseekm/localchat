@@ -9,7 +9,7 @@ Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/mo
 - `crates/inference`: Embedded in-process GGUF inference crate (`llama-cpp-2`) exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, and `LlamaCppEngine`.
 - `crates/api`: Pure HTTP/SSE adapter crate wiring Axum handlers (`crates/api/src/handlers/api/.../<verb>.rs`) to `storage`, `weights`, and `inference`, exporting `ApiConfig`, `ApiServer`, and `StartupTask` (no `reqwest`, `dirs`, `anyhow`, or `tokio` dependencies).
 - `crates/backend`: Thin self-contained server binary owning CLI flags, embedded static web asset serving (`WebAssets`), TCP listener setup, and graceful shutdown.
-- `crates/ui`: Shared GPUI desktop and browser frontend (`client/`, `state/`, `input/`, `components/`, `screens/`, `theme.rs`) exporting `LchatApp` plus `client`, `input`, and `state`.
+- `web/`: SvelteKit application using the HTTP and streaming contracts of the Rust API.
 
 ## Dependency Direction
 - `protocol`: no runtime or UI dependencies.
@@ -18,7 +18,7 @@ Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/mo
 - `inference`: depends on `protocol` (never `storage`, `weights`, `api`, `backend`, or `ui`).
 - `api`: depends on `protocol`, `storage`, `weights`, and `inference` (never `backend` or `ui`).
 - `backend`: depends on `api` (never duplicates domain or API logic).
-- `ui`: depends on `protocol` (never `storage`, `weights`, `inference`, `api`, or `backend`).
+- The browser calls the API on the same origin. Rust crates have no build dependency on a frontend framework.
 
 ## Mirror Test Crates
 - `tests/protocol` (`protocol-tests`)
@@ -27,7 +27,7 @@ Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/mo
 - `tests/inference` (`inference-tests`)
 - `tests/api` (`api-tests`)
 - `tests/backend` (`backend-tests`)
-- `tests/ui` (`ui-tests`)
+- Browser tests live in `web/tests/`.
 
 ## Documentation Alignment
 - Keep `README.md` aligned with [`_ks/project/architecture/workspace.md`](../architecture/workspace.md) and [`_ks/project/references/ui-guide.md`](../references/ui-guide.md) whenever crates, CLI flags, environment variables, `just` recipes, or major UI workflows change.

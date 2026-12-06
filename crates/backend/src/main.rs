@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 #[derive(Debug, Parser)]
 #[command(
     name = "lchat-backend",
-    about = "Self-contained local LLM server with embedded GGUF inference and GPUI web UI"
+    about = "Self-contained local LLM server with embedded GGUF inference and SvelteKit web UI"
 )]
 struct Args {
     /// Interface IP address for the server and web UI (defaults to loopback 127.0.0.1).
@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
         .context("failed to initialize local backend storage")?;
     tokio::spawn(restore_task);
 
-    // Mount compiled-in GPUI WebAssembly assets onto the API router and bind the TCP listener.
+    // Mount compiled-in SvelteKit assets onto the API router and bind the TCP listener.
     let router = WebAssets::attach(api_router);
 
     let addr = SocketAddr::new(args.host, args.port);
@@ -58,9 +58,9 @@ async fn main() -> Result<()> {
 
     println!("lchat server listening on http://{addr}");
     if WebAssets::has_embedded() {
-        println!("serving embedded GPUI web app from binary");
+        println!("serving embedded SvelteKit web app from binary");
     } else {
-        println!("no web bundle found (run `just web-build` to embed the GPUI web app)");
+        println!("no web bundle found (run `just web` to build and serve the web app)");
     }
 
     // Serve HTTP traffic until Ctrl-C triggers graceful shutdown.

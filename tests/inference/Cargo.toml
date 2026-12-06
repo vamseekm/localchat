@@ -10,6 +10,7 @@ name = "inference"
 path = "tests/inference.rs"
 
 [dev-dependencies]
+futures.workspace = true
 inference = { path = "../../crates/inference" }
 protocol = { path = "../../crates/protocol" }
 tempfile = "3"
