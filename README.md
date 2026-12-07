@@ -63,6 +63,19 @@ just web-build       # web app into web/build/
 just web-build-release
 ```
 
+### Browser route tests
+
+Run `just web-install`, then run `npx playwright install chromium` from `web/`.
+On Linux, use `npx playwright install --with-deps chromium` to install the system libraries too.
+To use an installed Google Chrome instead, set `LCHAT_TEST_BROWSER=chrome`.
+
+Run `just web-routes` for the route tests or `just verify-browser` for the full checks with a browser.
+The route tests start a local web server and use controlled API responses.
+To test the assets from a running embedded server, set `LCHAT_TEST_URL` to its URL.
+Run `just web-routes-embedded` for the route tests against a temporary local server and SQLite database.
+It also checks that the desktop launcher opens and stops its server. `just verify-browser` includes this run.
+The regular `just check-all` command does not require a browser.
+
 ## Configuration
 - `HF_HUB_CACHE` / `HF_HOME` / `HF_TOKEN` / `HF_ENDPOINT`: Standard Hugging Face Hub environment variables honored directly by `hf-hub` for cache location, authentication, and Hub endpoint.
 - `LCHAT_DATA_DIR` / `--data-dir`: Directory for the local SQLite database (`lchat.db`; defaults to the platform local app data folder, such as `~/Library/Application Support/lchat`).

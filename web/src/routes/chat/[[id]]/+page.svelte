@@ -2,7 +2,7 @@
 <script lang="ts">
   import { afterNavigate, beforeNavigate, goto, replaceState } from '$app/navigation';
   import { onMount, tick } from 'svelte';
-  import { requestJson } from '$lib/shared/api.js';
+  import { HttpError, requestJson } from '$lib/shared/api.js';
   import { sidebarOpen } from '$lib/shared/shell';
   import { readReply } from '$lib/chat/protocol.js';
   import { ordered } from '$lib/settings/editor.js';
@@ -19,6 +19,7 @@
   let messages = $state<Message[]>([]);
   let id = $state('');
   let savedSelection: string | null = null;
+  let selectionTicket: number | undefined;
   let draft = $state('');
   let rename = $state<string | null>(null);
   let error = $state('');
@@ -32,6 +33,7 @@
   let stream: AbortController | undefined;
   let creation: { action: 'new' | 'send'; key: string } | undefined;
   let narrow = $state(false);
+  let canChangeConversation = $derived(phase === 'idle' || phase === 'streaming');
   let activeTitle = $derived(rows.find(row => row.id === id)?.title ?? 'New chat');
 
   /** Fail clearly when the server omits a required JSON response. */
@@ -52,13 +54,28 @@
     if (!signal.aborted) rows = list;
   }
 
-  /** Confirm selection before dispatch. Failed or cancelled writes remain eligible for retry. */
-  async function select(key: string, signal: AbortSignal) {
-    if (savedSelection === key) return;
-    await ordered(() => requestJson('/api/settings', {
-      method: 'PATCH', body: { active_conversation_id: key }, signal
-    }));
-    if (!signal.aborted) savedSelection = key;
+  /** Reuse the ticket after an uncertain outcome. A conflict needs a fresh user action. */
+  function select(key: string, signal: AbortSignal, intent: 'navigate' | 'send') {
+    return ordered(async () => {
+      if (signal.aborted || (intent === 'send' && savedSelection === key)) return;
+      if (selectionTicket === undefined) {
+        const ticket = await json<number>('/api/settings/selection-tickets', { method: 'POST', signal });
+        if (signal.aborted) return;
+        selectionTicket = ticket;
+      }
+      const ticket = selectionTicket;
+      try {
+        await requestJson('/api/settings', {
+          method: 'PATCH', body: { active_conversation_id: key, selection_ticket: ticket }
+        });
+        if (selectionTicket === ticket) savedSelection = key;
+      } catch (error) {
+        if (selectionTicket === ticket && error instanceof HttpError && error.status === 409) {
+          selectionTicket = undefined;
+        }
+        throw error;
+      }
+    });
   }
 
   /** Cancel old callbacks before loading another route. */
@@ -68,31 +85,40 @@
     stream = undefined;
   }
   beforeNavigate(leave);
-  afterNavigate(({ to }) => { void load(to?.params?.id ?? ''); });
+  afterNavigate(({ to }) => {
+    draft = '';
+    id = to?.params?.id ?? '';
+    void load(id);
+  });
 
   /** Restore the requested thread, the saved selection, or the latest thread. */
-  async function load(requested: string) {
+  async function load(requested: string, retryDestination?: string) {
     leave();
     creation = undefined;
+    selectionTicket = undefined;
     session = new AbortController();
     const { signal } = session;
     phase = 'loading';
-    id = ''; draft = ''; error = ''; messages = []; rename = null;
+    error = ''; messages = []; rename = null;
     savingThink = false;
     try {
       const [settings] = await Promise.all([ordered(() => json<Settings>('/api/settings', { signal })), refresh(signal)]);
       if (signal.aborted) return;
       think = settings.enable_thinking;
       savedSelection = settings.active_conversation_id;
-      const saved = rows.find(row => row.id === settings.active_conversation_id);
-      const key = requested || saved?.id || rows[0]?.id;
-      if (key && rows.some(row => row.id === key)) {
-        const detail = await json<Conversation>(path(key), { signal });
-        if (signal.aborted) return;
-        id = key;
+      const match = rows.find(row => row.id === (requested || settings.active_conversation_id));
+      const row = match ?? (requested ? undefined : rows[0]);
+      const detail = row ? await json<Conversation>(path(row.id), { signal }) : undefined;
+      if (signal.aborted) return;
+
+      // Keep the live draft until the destination is known, including across failed retries.
+      const key = detail?.id ?? '';
+      if (retryDestination !== undefined && key !== retryDestination) draft = '';
+      id = key;
+      if (detail) {
         messages = detail.messages;
         if (!requested) replaceState('/chat/' + encodeURIComponent(key), {});
-        await select(key, signal);
+        if (requested || settings.active_conversation_id !== key) await select(key, signal, 'navigate');
       } else if (requested) {
         replaceState('/chat', {});
         error = 'Conversation not found.';
@@ -154,7 +180,7 @@
 
   /** Create, rename, or delete one thread and restore the corresponding route. */
   async function change(action: 'new' | 'rename' | 'delete') {
-    if (phase !== 'idle' && phase !== 'streaming') return;
+    if (!canChangeConversation) return;
     const { signal } = session;
     if (action === 'rename' && !rename?.trim()) { rename = null; return; }
     stream?.abort();
@@ -217,7 +243,7 @@
         rows = [conv, ...rows.filter(row => row.id !== conv.id)];
         replaceState('/chat/' + encodeURIComponent(id), {});
       }
-      await select(id, reply.signal);
+      await select(id, reply.signal, 'send');
       if (reply.signal.aborted) return;
       // Commit the draft to the visible thread only when dispatch starts.
       phase = 'streaming'; draft = '';
@@ -268,7 +294,7 @@
               onclick={closeDrawer}>{row.title}</a>
             {#if id === row.id}
               <button disabled={phase !== 'idle'} onclick={async () => { rename = row.title; await tick(); renameInput?.select(); }}>Edit</button>
-              <button disabled={phase === 'saving'} aria-label="Delete conversation" onclick={() => change('delete')}>Del</button>
+              <button class="delete" disabled={!canChangeConversation} aria-label="Delete conversation" onclick={() => change('delete')}>Del</button>
             {/if}
           {/if}
         </div>
@@ -287,7 +313,7 @@
         {#if phase === 'loading'}<div role="status">Loading...</div>{/if}
         {#if health?.error}<div role="alert">{health.error}</div>{/if}
         {#if error}<div role="alert">{error}</div>{/if}
-        {#if phase === 'failed'}<button onclick={() => load(decodeURIComponent(location.pathname.split('/')[2] ?? ''))}>Retry</button>{/if}
+        {#if phase === 'failed'}<button onclick={() => load(decodeURIComponent(location.pathname.split('/')[2] ?? ''), id)}>Retry</button>{/if}
         {#if !messages.length && health?.status === 'unloaded'}<a class="open" href="/weights">Open Weights</a>{/if}
         {#each messages as message, i (message)}
           {#if message.role === 'user'}<div class="user">{message.content}</div>
@@ -334,6 +360,7 @@
   .row a,.strip button:first-child { flex:1; min-width:0; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
   .row a { padding:5px 2px; }
   .row button { padding:2px 5px; font-size:12px; }
+  .delete:disabled { background:var(--surface); opacity:.55; }
   .row form,.row input { min-width:0; width:100%; }
   .strip { gap:10px; padding:8px 14px; border-bottom:1px solid var(--border); }
   .strip button { min-height:30px; font-weight:bold; white-space:nowrap; }

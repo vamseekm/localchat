@@ -19,6 +19,8 @@ pub(crate) struct SettingsRow {
     pub(crate) top_p: f32,
     pub(crate) updated_at: i64,
     pub(crate) enable_thinking: bool,
+    pub(crate) applied_selection_ticket: i64,
+    pub(crate) issued_selection_ticket: i64,
 }
 
 /// Database row for the `conversations` table.

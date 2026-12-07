@@ -115,6 +115,77 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
     );
 }
 
+/// Check both write orders, a lost response, and a legacy selection after reopening SQLite.
+#[tokio::test]
+async fn selection_tickets_survive_reopen_and_reject_stale_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lchat.db");
+    let store = Storage::open(&path).await.unwrap();
+    let first = store.create_conversation(None, None).await.unwrap().id;
+    let other = store.create_conversation(None, None).await.unwrap().id;
+    let earlier = store.issue_selection_ticket().await.unwrap();
+    let later = store.issue_selection_ticket().await.unwrap();
+    let selection = |id: &str, ticket| SettingsPatch {
+        active_conversation_id: Some(Some(id.to_string())),
+        selection_ticket: ticket,
+        ..Default::default()
+    };
+
+    // Reserving the later ticket leaves the older write eligible until the later choice commits.
+    store
+        .patch_settings(selection(&first, Some(earlier)))
+        .await
+        .unwrap();
+    store
+        .patch_settings(selection(&other, Some(later)))
+        .await
+        .unwrap();
+    drop(store);
+    let store = Storage::open(&path).await.unwrap();
+    assert!(matches!(
+        store.patch_settings(selection(&first, Some(earlier))).await,
+        Err(StorageError::SelectionChanged)
+    ));
+    assert!(matches!(
+        store.patch_settings(selection(&first, Some(later))).await,
+        Err(StorageError::SelectionChanged)
+    ));
+    let replay = store
+        .patch_settings(selection(&other, Some(later)))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.active_conversation_id.as_deref(),
+        Some(other.as_str())
+    );
+
+    // A client without a ticket takes precedence over all tickets already issued.
+    let pending = store.issue_selection_ticket().await.unwrap();
+    store.patch_settings(selection(&first, None)).await.unwrap();
+    assert!(matches!(
+        store.patch_settings(selection(&other, Some(pending))).await,
+        Err(StorageError::SelectionChanged)
+    ));
+    let fresh = store.issue_selection_ticket().await.unwrap();
+    store
+        .patch_settings(selection(&other, Some(fresh)))
+        .await
+        .unwrap();
+    store.delete_conversation(&other).await.unwrap();
+    assert!(matches!(
+        store.patch_settings(selection(&other, Some(fresh))).await,
+        Err(StorageError::SelectionChanged)
+    ));
+    assert!(
+        store
+            .get_settings()
+            .await
+            .unwrap()
+            .active_conversation_id
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn conversations_crud_auto_title_ordering_and_soft_delete() {
     let store = Storage::in_memory().await.unwrap();

@@ -48,6 +48,17 @@ check-all: lint check licenses test
 # Alias for check-all.
 verify: check-all
 
+# Run the full checks and the browser route tests.
+verify-browser: check-all web-routes web-routes-embedded
+
+# Run the route tests with a disposable database and the embedded server.
+web-routes-embedded:
+    LCHAT_TEST_ISOLATED_BACKEND=1 python3 tests/backend/tests/desktop.py
+
+# Run the route tests with Playwright.
+web-routes: web-install
+    cd web && npm run test:routes
+
 # Install the exact dependencies in the web lockfile.
 web-install:
     cd web && npm ci --no-audit --no-fund

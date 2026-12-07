@@ -16,6 +16,7 @@ Mirror tests: `tests/storage/tests/storage.rs`.
   - `2026-11-28-000001_initial_schema`
   - `2026-11-28-000002_soft_deletes`
   - `2026-11-28-000003_enable_thinking`
+  - `2026-12-07-000001_selection_tickets` adds the last issued and applied ticket to the settings row. Both start at zero for existing databases.
 
 ## Persisted Data and Domain Rules
 - **Singleton `settings` row**: stores `active_weight_id`, `auto_load_last_weights`, `active_conversation_id`, `system_prompt`, `temperature`, `top_p`, and `enable_thinking` (defaults to `true`). `patch_settings` reads the row, validates `active_conversation_id`, updates the row, and reads counts inside one atomic SQLite transaction.

@@ -2,3 +2,4 @@
 
 pub(crate) mod get;
 pub(crate) mod patch;
+pub(crate) mod selection_tickets;

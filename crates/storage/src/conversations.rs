@@ -236,6 +236,8 @@ impl Storage {
             )
             .set((
                 settings::active_conversation_id.eq(None::<String>),
+                settings::applied_selection_ticket.eq(settings::issued_selection_ticket + 1),
+                settings::issued_selection_ticket.eq(settings::issued_selection_ticket + 1),
                 settings::updated_at.eq(now),
             ))
             .execute(tx)

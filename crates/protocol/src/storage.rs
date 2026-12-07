@@ -106,6 +106,10 @@ pub struct SettingsPatch {
     )]
     #[garde(skip)]
     pub active_conversation_id: Option<Option<String>>,
+    /// Optional server-issued order for this conversation selection and its retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(range(min = 1))]
+    pub selection_ticket: Option<i64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

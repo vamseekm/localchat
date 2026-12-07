@@ -85,6 +85,8 @@ pub(crate) async fn open_and_initialize(db_url: String) -> Result<AsyncSqliteCon
         top_p: DEFAULT_TOP_P,
         updated_at: now_millis(),
         enable_thinking: DEFAULT_ENABLE_THINKING,
+        applied_selection_ticket: 0,
+        issued_selection_ticket: 0,
     };
     diesel::insert_into(settings::table)
         .values(&defaults)

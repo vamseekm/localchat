@@ -23,7 +23,8 @@ Pure HTTP/SSE adapter crate exporting `ApiConfig`, `ApiServer`, and `StartupTask
 - Route handler tree (`crates/api/src/handlers/`, mirroring HTTP path and verb 1:1):
   - `api/health/get.rs`: `GET /api/health` (server liveness `{"status": "ok"}`)
   - `api/chat/post.rs`: `POST /api/chat` (stateless SSE streaming using persisted generation defaults)
-  - `api/settings/{get,patch}.rs`: `GET /api/settings`, `PATCH /api/settings`
+  - `api/settings/{get,patch}.rs`: `GET /api/settings`, `PATCH /api/settings`. Selection writes accept an optional `selection_ticket`. Old clients can still select or clear a chat without a ticket.
+  - `api/settings/selection_tickets/post.rs`: `POST /api/settings/selection-tickets` returns the next integer ticket. An older ticket cannot replace a newer saved choice. The server returns HTTP 409 on conflict.
   - `api/conversations/{get,post}.rs`: `GET /api/conversations`, `POST /api/conversations`
   - `api/conversations/_id/{get,patch,delete}.rs`: `GET`, `PATCH`, `DELETE /api/conversations/{id}`
   - `api/conversations/_id/messages/post.rs`: `POST /api/conversations/{id}/messages` (uses a `PersistState` enum for at-most-once reply persistence)

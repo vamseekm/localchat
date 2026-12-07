@@ -5,6 +5,7 @@ use std::fmt;
 /// Pure domain error returned by [`crate::Storage`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {
+    SelectionChanged,
     NotFound(String),
     InvalidInput(String),
     Internal(String),
@@ -27,6 +28,9 @@ impl fmt::Display for StorageError {
     /// Formats the human-readable storage error message.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SelectionChanged => {
+                f.write_str("The selected conversation changed. Open the chat again.")
+            }
             Self::NotFound(msg) | Self::InvalidInput(msg) | Self::Internal(msg) => f.write_str(msg),
         }
     }

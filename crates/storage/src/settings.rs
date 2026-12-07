@@ -23,12 +23,27 @@ impl Storage {
         read_settings(&mut conn, &self.storage_path).await
     }
 
+    /// Reserves the order of a conversation choice without changing the active chat.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Internal`] if SQLite cannot allocate a ticket.
+    pub async fn issue_selection_ticket(&self) -> Result<i64, StorageError> {
+        let mut conn = self.conn.lock().await;
+        diesel::update(settings::table.find(SETTINGS_ROW_ID))
+            .set(settings::issued_selection_ticket.eq(settings::issued_selection_ticket + 1))
+            .returning(settings::issued_selection_ticket)
+            .get_result(&mut *conn)
+            .await
+            .map_err(StorageError::db_err("failed to issue selection ticket"))
+    }
+
     /// Validates and applies a partial [`SettingsPatch`] atomically, returning the updated
     /// [`Settings`].
     ///
     /// # Errors
     /// Returns [`StorageError::InvalidInput`] if `temperature` is outside `0.0..=2.0`, `top_p` is
-    /// outside `(0.0, 1.0]`, or `active_conversation_id` references a non-existent conversation, or
+    /// outside `(0.0, 1.0]`, or the conversation or ticket is invalid. Returns
+    /// [`StorageError::SelectionChanged`] if a newer selection has already been saved, or
     /// [`StorageError::Internal`] if updating SQLite fails.
     pub async fn patch_settings(&self, patch: SettingsPatch) -> Result<Settings, StorageError> {
         // Enforce declarative garde rules before opening a SQLite transaction.
@@ -41,7 +56,13 @@ impl Storage {
         let storage_path = &self.storage_path;
         conn.transaction(async |tx| {
             let current = load_settings_row(tx).await?;
+            let ticket = selection_order(&current, &patch)?;
+            if patch.selection_ticket == Some(current.applied_selection_ticket) {
+                return read_settings(tx, storage_path).await;
+            }
             let updated = SettingsRow {
+                applied_selection_ticket: ticket,
+                issued_selection_ticket: current.issued_selection_ticket.max(ticket),
                 id: SETTINGS_ROW_ID,
                 active_weight_id: apply_nullable_patch(
                     patch.active_weight_id,
@@ -134,6 +155,37 @@ impl Storage {
         .map_err(StorageError::db_err("failed to clear active weight"))?;
         Ok(())
     }
+}
+
+/// Finds the ticket to save with this patch. Legacy selection writes take the next ticket.
+///
+/// # Errors
+/// Returns an input error for an unissued or misplaced ticket, or a conflict for a stale choice.
+fn selection_order(current: &SettingsRow, patch: &SettingsPatch) -> Result<i64, StorageError> {
+    let Some(ticket) = patch.selection_ticket else {
+        return Ok(if patch.active_conversation_id.is_some() {
+            current.issued_selection_ticket + 1
+        } else {
+            current.applied_selection_ticket
+        });
+    };
+    let Some(choice) = &patch.active_conversation_id else {
+        return Err(StorageError::InvalidInput(
+            "A selection ticket needs a conversation selection".into(),
+        ));
+    };
+    if ticket > current.issued_selection_ticket {
+        return Err(StorageError::InvalidInput(
+            "Unknown selection ticket".into(),
+        ));
+    }
+    if ticket < current.applied_selection_ticket
+        || (ticket == current.applied_selection_ticket
+            && normalize_optional_text(choice.as_deref()) != current.active_conversation_id)
+    {
+        return Err(StorageError::SelectionChanged);
+    }
+    Ok(ticket)
 }
 
 /// Loads the singleton `settings` row (`id = 1`) without running history count queries.

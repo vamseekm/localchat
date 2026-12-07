@@ -34,6 +34,8 @@ diesel::table! {
         top_p -> Float,
         updated_at -> BigInt,
         enable_thinking -> Bool,
+        applied_selection_ticket -> BigInt,
+        issued_selection_ticket -> BigInt,
     }
 }
 

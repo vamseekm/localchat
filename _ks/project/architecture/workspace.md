@@ -36,6 +36,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 - Git commit hooks: `just install-hooks` (sets `core.hooksPath` to `.githooks`; `.githooks/pre-commit` runs `just check-all`)
 - Lint and dead-code checks: `just lint` (`cargo fmt --all -- --check`, workspace Clippy with `-D warnings -D dead_code -D unused -D unreachable_code`, and `cargo machete`), `just dead-code` (Clippy/dead-code checks + `cargo machete`)
 - All check tasks: `just check-all` (`lint` + `dead-code` + `check` + `licenses` + `test`; aliased by `just verify`)
+- Browser-enabled checks: `just verify-browser` runs the full checks, `just web-routes`, and `just web-routes-embedded`. See the [browser setup](../../../README.md#browser-route-tests).
 - Mirror tests:
   - `cargo test -p protocol-tests`
   - `cargo test -p storage-tests`

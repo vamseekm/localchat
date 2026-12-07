@@ -104,6 +104,10 @@ impl ApiServer {
                 get(api::settings::get::handle).patch(api::settings::patch::handle),
             )
             .route(
+                "/api/settings/selection-tickets",
+                post(api::settings::selection_tickets::post::handle),
+            )
+            .route(
                 "/api/conversations",
                 get(api::conversations::get::handle).post(api::conversations::post::handle),
             )

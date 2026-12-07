@@ -44,9 +44,10 @@ impl From<WeightError> for ApiError {
 }
 
 impl From<StorageError> for ApiError {
-    /// Maps a domain [`StorageError`] into a plain-text HTTP `400`, `404`, or `500` response.
+    /// Maps a domain [`StorageError`] into a plain-text HTTP `400`, `404`, `409`, or `500` response.
     fn from(err: StorageError) -> Self {
         let (status, msg) = match err {
+            StorageError::SelectionChanged => (StatusCode::CONFLICT, err.to_string()),
             StorageError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
             StorageError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             StorageError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),

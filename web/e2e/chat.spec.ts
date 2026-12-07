@@ -2,7 +2,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 /** Model committed creates, selection writes and message dispatch at the HTTP boundary. */
-async function chatApi(page: Page, hold: 'create' | 'select' | 'reject') {
+async function chatApi(page: Page, hold: 'create' | 'select' | 'late' | 'reject') {
   const held = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const finished = Promise.withResolvers<void>();
@@ -11,7 +11,10 @@ async function chatApi(page: Page, hold: 'create' | 'select' | 'reject') {
   const messages: string[] = [];
   const chat = { id: 'first', title: 'New chat', updated_at: 1, messages: [] };
   const other = { ...chat, id: 'other', title: 'Other chat' };
+  const initialRows = hold === 'late' || hold === 'select' ? [other] : [];
   let active: string | null = null;
+  let issued = 0;
+  const settings = () => ({ active_conversation_id: active, enable_thinking: true });
 
   await page.route('**/api/**', async route => {
     const request = route.request();
@@ -26,14 +29,21 @@ async function chatApi(page: Page, hold: 'create' | 'select' | 'reject') {
         return;
       }
       await route.fulfill({ json: chat });
+    } else if (path === '/api/settings/selection-tickets') {
+      await route.fulfill({ json: ++issued });
     } else if (path === '/api/settings') {
       if (request.method() === 'PATCH') {
         const key = request.postDataJSON().active_conversation_id;
         selections.push(key);
-        if (hold === 'select' && selections.length === 1) {
+        if ((hold === 'select' || hold === 'late') && selections.length === 1) {
           held.resolve();
           await release.promise;
-          await route.fulfill({ status: 503, body: 'Late selection error' });
+          if (hold === 'select') {
+            await route.fulfill({ status: 503, body: 'Late selection error' });
+          } else {
+            active = key;
+            await route.fulfill({ json: settings() });
+          }
           finished.resolve();
           return;
         }
@@ -46,12 +56,12 @@ async function chatApi(page: Page, hold: 'create' | 'select' | 'reject') {
         }
         active = key;
       }
-      await route.fulfill({ json: { active_conversation_id: active, enable_thinking: true } });
+      await route.fulfill({ json: settings() });
     } else if (path.endsWith('/messages')) {
       messages.push(request.postDataJSON().content);
       await route.fulfill({ contentType: 'text/event-stream', body: 'data: {"type":"done"}\n\n' });
     } else if (path === '/api/conversations') {
-      await route.fulfill({ json: keys.length ? [chat, other] : [] });
+      await route.fulfill({ json: keys.length ? [chat, other] : initialRows });
     } else if (path === '/api/conversations/other') {
       await route.fulfill({ json: other });
     } else if (path === '/api/weights/status') {
@@ -63,10 +73,20 @@ async function chatApi(page: Page, hold: 'create' | 'select' | 'reject') {
   return { held, release, finished, keys, selections, messages };
 }
 
-for (const hold of ['create', 'select'] as const) {
+/** Check the settings response, saved route and active link after reload. */
+async function expectSavedOtherChat(page: Page) {
+  const settings = await page.evaluate(async () => (await fetch('/api/settings')).json());
+  expect(settings.active_conversation_id).toBe('other');
+  await page.goto('/chat');
+  await expect(page).toHaveURL(/\/chat\/other$/);
+  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+  await expect(page.getByRole('link', { name: 'Other chat' })).toHaveAttribute('aria-current', 'page');
+}
+
+for (const hold of ['create', 'select', 'late'] as const) {
   test(`Stop unlocks the composer while ${hold} is pending`, async ({ page }) => {
     const api = await chatApi(page, hold);
-    await page.goto('/chat');
+    await page.goto(hold === 'create' ? '/chat' : '/chat/missing');
     const draft = page.getByRole('textbox', { name: 'Message' });
     const send = page.getByRole('button', { name: 'Send', exact: true });
     try {
@@ -80,10 +100,11 @@ for (const hold of ['create', 'select'] as const) {
 
       await draft.fill('Edited');
       await send.click();
+      if (hold !== 'create') api.release.resolve();
       await expect(page.locator('.thread .user')).toHaveText('Edited');
       await expect(send).toBeVisible();
       expect(api.messages).toEqual(['Edited']);
-      expect(api.selections).toEqual(hold === 'create' ? ['first'] : ['first', 'first']);
+      expect(api.selections).toEqual(hold === 'select' ? ['first', 'first'] : ['first']);
       expect(api.keys).toHaveLength(hold === 'create' ? 2 : 1);
       expect(api.keys[0]).toBeTruthy();
       expect(new Set(api.keys).size).toBe(1);
@@ -96,8 +117,38 @@ for (const hold of ['create', 'select'] as const) {
       await expect(page).toHaveURL(/\/chat\/other$/);
       await expect(draft).toHaveValue('Next draft');
       await expect(page.getByRole('alert')).toHaveCount(0);
-      expect(api.selections.at(-1)).toBe('other');
+      await expectSavedOtherChat(page);
       expect(api.messages).toEqual(['Edited']);
+    } finally {
+      api.release.resolve();
+    }
+  });
+}
+
+for (const hold of ['late', 'select'] as const) {
+  test(`Navigation after a held ${hold} write skips the canceled retry`, async ({ page }) => {
+    const api = await chatApi(page, hold);
+    const draft = page.getByRole('textbox', { name: 'Message' });
+    const send = page.getByRole('button', { name: 'Send', exact: true });
+    try {
+      // Start a first send on an empty thread with another chat in the sidebar.
+      await page.goto('/chat/missing');
+      await draft.fill('Original');
+      await send.click();
+      await api.held.promise;
+      await page.getByRole('button', { name: /Stop/ }).click();
+      await expect(draft).toHaveValue('Original');
+      await draft.fill('Edited');
+      await send.click();
+      await page.getByRole('link', { name: 'Other chat' }).click();
+      await expect(page).toHaveURL(/\/chat\/other$/);
+      api.release.resolve();
+      await api.finished.promise;
+      await expect(draft).toBeFocused();
+      await expectSavedOtherChat(page);
+      expect(api.selections).toEqual(['first', 'other']);
+      expect(api.messages).toEqual([]);
+      expect(api.keys).toHaveLength(1);
     } finally {
       api.release.resolve();
     }
@@ -129,3 +180,50 @@ test('Retry saves the rejected selection before sending the message', async ({ p
     api.release.resolve();
   }
 });
+
+for (const destination of ['empty', 'existing'] as const) {
+  test(`Retry resolves an empty composer to ${destination} after read failures`, async ({ page }) => {
+    await chatApi(page, 'create');
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let reads = 0;
+    await page.route('**/api/settings', async route => {
+      if (route.request().method() !== 'GET') return route.fallback();
+      if (++reads <= 2) return route.fulfill({ status: 503, body: 'Settings unavailable' });
+      held.resolve();
+      await release.promise;
+      return route.fallback();
+    });
+    const draft = page.getByRole('textbox', { name: 'Message' });
+    const retry = page.getByRole('button', { name: 'Retry' });
+    try {
+      await page.goto('/chat');
+      await expect(retry).toBeVisible();
+      await draft.fill('  Unsent\ntext  ');
+      await retry.click();
+      await expect(retry).toBeVisible();
+      await expect(draft).toHaveValue('  Unsent\ntext  ');
+      if (destination === 'existing') {
+        await page.route('**/api/conversations', route =>
+          route.fulfill({ json: [{ id: 'other', title: 'Other chat', updated_at: 1 }] }));
+        await page.route('**/api/conversations/other', route =>
+          route.fulfill({ status: 503, body: 'Conversation unavailable' }), { times: 1 });
+      }
+      await retry.click();
+      await held.promise;
+      await expect(draft).toHaveValue('  Unsent\ntext  ');
+      await draft.fill('  Edited\nwhile waiting  ');
+      release.resolve();
+      if (destination === 'existing') {
+        await expect(retry).toBeVisible();
+        await expect(draft).toHaveValue('  Edited\nwhile waiting  ');
+        await retry.click();
+      }
+      await expect(page.getByRole('button', { name: 'Think' })).toBeEnabled();
+      await expect(page).toHaveURL(destination === 'empty' ? /\/chat$/ : /\/chat\/other$/);
+      await expect(draft).toHaveValue(destination === 'empty' ? '  Edited\nwhile waiting  ' : '');
+    } finally {
+      release.resolve();
+    }
+  });
+}

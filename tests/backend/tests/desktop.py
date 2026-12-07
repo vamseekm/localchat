@@ -62,6 +62,11 @@ class DesktopTest(unittest.TestCase):
                     self.assertIsNone(response.headers.get("Content-Encoding"))
                     self.assertIn(b"data:", response.read())
 
+                # Only the disposable server may receive the browser suite's database writes.
+                if env.get("LCHAT_TEST_ISOLATED_BACKEND") == "1":
+                    subprocess.run(["npm", "run", "test:routes"], cwd=root / "web", check=True,
+                                   env=dict(env, LCHAT_TEST_URL=url))
+
                 subprocess.run(["just", "desktop", url], cwd=root, env=env, check=True, timeout=10)
                 self.assertEqual(record.read_text().splitlines(), [url, url])
                 # An accepted settings request must finish while the owned server shuts down.
