@@ -14,11 +14,18 @@
 
 <svelte:head><title>lchat</title></svelte:head>
 <header>
-  {#if section === 'chat'}
-    <button class="sidebar" aria-label="Toggle chat sidebar" aria-expanded={$sidebarOpen}
-      onclick={() => sidebarOpen.update((open) => !open)}><span></span></button>
-  {/if}
-  <strong>lchat</strong>
+  <div class="brand">
+    {#if section === 'chat'}
+      <button class="sidebar" aria-label="Toggle chat sidebar" aria-expanded={$sidebarOpen}
+        onclick={() => sidebarOpen.update((open) => !open)}>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="2" />
+          <line x1="6" y1="2.5" x2="6" y2="13.5" />
+        </svg>
+      </button>
+    {/if}
+    <strong>lchat</strong>
+  </div>
   <nav aria-label="Main navigation">
     {#each tabs as tab}
       <a href={'/' + tab.toLowerCase()} aria-current={section === tab.toLowerCase() ? 'page' : undefined}>
@@ -30,23 +37,42 @@
 <main>{@render children()}</main>
 
 <style>
-  header, nav, a, .sidebar { display: flex; align-items: center; }
+  header, .brand, nav, a, .sidebar { display: flex; align-items: center; }
   header {
-    height: var(--topbar-height); padding: 0 20px; gap: 12px;
-    background: var(--surface); border-bottom: 1px solid var(--border);
+    height: var(--topbar-height);
+    padding: 0 18px;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--canvas);
   }
-  strong { font-size: 15px; }
-  nav { background: var(--canvas); border: 1px solid var(--border); border-radius: var(--control-radius); padding: 2px; }
-  a { gap: 5px; padding: 5px 11px; border-radius: var(--control-radius); font-size: 13px; text-decoration: none; color: var(--muted); }
+  .brand { gap: 10px; }
+  strong { font-size: var(--text-heading); font-weight: 700; letter-spacing: -0.015em; }
+  nav { gap: 4px; }
+  a {
+    gap: 6px;
+    padding: 6px 14px;
+    border-radius: var(--control-radius);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    text-decoration: none;
+    color: var(--muted);
+  }
   a:hover, .sidebar:hover { background: var(--elevated); color: var(--text); }
-  a[aria-current], .sidebar[aria-expanded=true] { background: var(--selected); color: var(--text); }
-  i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-  .sidebar { justify-content: center; width: 30px; height: 30px; padding: 0; background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: var(--control-radius); }
-  .sidebar span { display: block; width: 14px; height: 11px; padding-left: 3px; border: 1px solid; border-radius: 2px; }
-  .sidebar span::before { content: ''; display: block; height: 100%; border-left: 1px solid; }
+  a[aria-current], .sidebar[aria-expanded=true] { background: var(--elevated); color: var(--text); }
+  i { width: 6px; height: 6px; border-radius: var(--round-radius); background: var(--live); }
+  .sidebar {
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    background: transparent;
+    color: var(--muted);
+    border: 0;
+    border-radius: var(--control-radius);
+  }
   main { height: calc(100dvh - var(--topbar-height)); overflow: auto; }
   @media (width < 760px) {
     header { padding: 0 12px; gap: 8px; }
-    a { padding-inline: 9px; }
+    a { padding: 6px 10px; }
   }
 </style>

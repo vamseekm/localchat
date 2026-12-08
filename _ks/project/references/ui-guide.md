@@ -18,29 +18,29 @@ Do not add:
 
 ## Theme: Neutral Dark Charcoal
 Owned by `web/src/app.css` and user preference [`../preferences/theme.md`](../preferences/theme.md):
-- Cards, the composer, and switch tracks use a 6 px corner radius. Controls use 4 px and progress bars use 2 px. Switch knobs and status dots are circular.
-- Font: bundled IBM Plex Sans (`web/static/fonts/`, Regular and SemiBold only).
-- Canvas background: `#111111` (`BG_CANVAS`)
-- Surface (top bar, sidebar rail, user card, weights/settings cards, composer): `#181818` (`BG_SURFACE`)
-- Elevated surface (active sidebar item, hover states, error banner): `#222222` (`BG_ELEVATED`)
-- Stop button / secondary control surface: `#2b2b2b` (`BG_STOP`)
-- Borders: `#2e2e2e` (`BORDER_SUBTLE`), `#404040` (`BORDER_STRONG`)
-- Text: `#ececec` (`TEXT_PRIMARY`), `#cfcfcf` (`TEXT_SECONDARY`), `#949494` (`TEXT_MUTED`)
-- Primary action (`Send`, `Save`, `Download`, `Use in chat`): `#ececec` background with `#111111` text
-- Live active / saved indicator dot: `#6ee7b7` (`STATUS_READY`); inactive dot: `#949494` (`STATUS_OFFLINE`)
+- Cards and the floating composer use a `12px` corner radius (`--card-radius`, `--composer-radius`). Controls, rows, and inputs use `8px` (`--control-radius`), switch tracks use `11px` (`--switch-radius`), and custom progress bars use `3px`. Switch knobs and status dots are circular (`50%`).
+- Font: bundled IBM Plex Sans (`web/static/fonts/`, Regular `400` and SemiBold/Bold `600-700` only) with four type scales (`22px` title, `15.5px` heading, `14px` body, `12.5px` metadata).
+- Canvas background: `#111111` (`--canvas`)
+- Surface (sidebar rail, user message card, weights/settings cards, composer, search field): `#181818` (`--surface`)
+- Elevated surface (active nav tab, active sidebar item, hover states, secondary controls, progress track): `#222222` (`--elevated`)
+- Selected/hover control surface: `#2b2b2b` (`--selected`)
+- Subtle focus/input hairlines (used only on text inputs and the floating composer, never as heavy boxed grids): `rgba(255, 255, 255, 0.07)` (`--hairline`), `rgba(255, 255, 255, 0.18)` (`--hairline-focus`)
+- Text: `#ececec` (`--text`), `#9a9a9a` (`--muted`)
+- Primary action (`Send`, `Save`, `Download`, `Resume`, `Use in chat`, `Open Weights`): `#ececec` background with `#111111` bold text
+- Live active / saved / thinking / download indicator dot: `#6ee7b7` (`--live`); inactive dot: `#9a9a9a` (`--muted`)
 
-## Pattern: Collapsible Conversation Sidebar + `Chat | Weights | Settings` (Option A)
+## Pattern: Open-Canvas Collapsible Sidebar + Borderless Top Navigation (Option A)
 Used by `web/src/routes/`:
-- **When to use**: Multi-conversation local LLM chat with persisted backend history, Hugging Face weights management, and local settings shared identically on native macOS desktop and WebAssembly browser panes.
+- **When to use**: Multi-conversation local LLM chat with persisted backend history, Hugging Face weights management, and local settings shared identically on desktop and narrow browser views.
 - **Structure**:
-  1. Fixed `52 px` top bar (`web/src/routes/+layout.svelte`): Chat sidebar toggle button (`30x30 px`), `lchat` title, and segmented `Chat | Weights | Settings` switcher (with subtle active-download dot on `Weights`). No top-right status pill.
+  1. Borderless `54px` top bar (`web/src/routes/+layout.svelte`) blending into the `#111111` canvas: left-aligned sidebar toggle icon button (`32x32px`) and `lchat` title, and right-aligned borderless `Chat | Weights | Settings` navigation links (`#222222` active surface, `#6ee7b7` download dot on `Weights`). No top-right status pill or bottom divider.
   2. **Chat page + Collapsible Sidebar** (`web/src/routes/chat/[[id]]/+page.svelte`):
-     - Desktop (`>= 760 px`): `248 px` collapsible left sidebar (`#181818`, `1 px` right border `#2e2e2e`, `12 px` padding) with `+ New chat`, date-grouped saved conversations (`Today`, `Yesterday`, `Earlier`), and inline rename (`Edit`) and delete (`Del`) controls on the active row. No sidebar footer or empty-list filler. Right pane holds the centered `max-width: 720 px` message thread (`20 px` horizontal inset, `20 px` gap) and bottom composer (the text input + `Think` + `Send` / `Stop`, plus one quiet clickable loaded-weights line directly below the input box while weights are ready or loading). User prompts render inside `#181818` cards; assistant replies render directly on `#111111` canvas without `You` / `Assistant` headers. Empty ready threads stay blank; unloaded empty threads show only `Open Weights`. Offline or load-failed states appear inline via `error_banner`.
-     - Narrow (`< 760 px`): Sidebar auto-collapses into a compact top title bar (`+ New` button + clickable title) and opens as a `268 px` left overlay drawer with backdrop dismiss so messages retain full width (`14 px` horizontal inset).
-  3. **Weights page** (`web/src/routes/weights/+page.svelte`): Scrollable view (`id("weights-scroll")`, centered `max-width: 960 px`, `20 px` horizontal inset, `28 px` vertical padding) with a plain `Weights` heading, Hugging Face search bar (the text input with inline `Clear` and `Search` button), sort bar (`Downloads`, `Trending`, `Likes`, `Recent`), Split View search panel (left model list, right Model Card + single merged precision list), and `Your weights` `#181818` model cards (`#2e2e2e` border, `6 px` radius, `16 px` padding) grouping quantizations as compact `#111111` variant rows inside one card per model (ordered with active downloads first, then paused downloads, then active/downloaded models, then remaining starter models). Each model header shows the model name, factual metadata (`format_weight_metadata`, omitting `GGUF`), and shared repo when all variants share one; each variant row shows quantization, size, optional repo, action controls (`Pause` + `Cancel` while downloading; `Resume` + `Cancel` while paused), and an active progress bar (`#ececec` fill, `downloaded / total · %` left, `speed · ETA` right), paused progress bar (`#949494` fill, `downloaded / total · %` left, `Paused` right), or error banner when applicable.
-  4. **Settings page** (`web/src/routes/settings/+page.svelte`): Single-column scrollable settings view (`id("settings-scroll")`, centered `max-width: 720 px`, matching the Weights card system) with a plain `Settings` heading and three `#181818` cards:
-     - **Startup**: `Auto-load last weights` toggle, plus a `Last active` inset row shown only when a weight is saved.
-     - **Generation**: `Enable thinking` toggle (default on, synced with the chat composer `Think` toggle), `System prompt` (the text input), wrapping `Temperature` (`0.0 - 2.0`, `±0.10` stepper) and `Top-p` (`0.1 - 1.0`, `±0.05` stepper) controls, `Save`, `Reset`, and transient `Saved` / `Unsaved` / `Saving...` indicator.
+     - Desktop (`>= 760px`): `260px` collapsible `#181818` left sidebar (`12px` top-right corner radius, tonal separation without a hard border) with tonal `New chat` button, date-grouped saved conversations (`Today`, `Yesterday`, `Earlier`), and inline icon-only rename (`aria-label="Rename conversation"`) and delete (`aria-label="Delete conversation"`) actions on the active row. No sidebar footer or empty-list filler. Right pane holds the centered `max-width: 740px` message thread (`28px` vertical gap) and floating two-row bottom composer (`textarea` on top, `Think` toggle and `Send` / `Stop` on the bottom bar, with no full-width footer divider) plus one quiet clickable loaded-weights link directly below the composer while weights are ready or loading. User prompts render as compact right-aligned borderless `#181818` cards (`max-width: 76%` desktop, `86%` narrow); assistant replies render directly on the `#111111` canvas without `You` / `Assistant` headers. Empty ready threads stay blank; unloaded empty threads center a primary `Open Weights` action. Offline or load-failed states appear inline via `[role=alert]`.
+     - Narrow (`< 760px`): Sidebar auto-collapses behind a borderless top strip (clickable conversation title + `+ New`) and opens as a left overlay drawer (`min(276px, 85%)`) with backdrop and `Escape` dismiss so messages retain full width (`14px` horizontal inset).
+  3. **Weights page** (`web/src/routes/weights/+page.svelte`): Scrollable view (centered `max-width: 920px`) with a `22px` bold `Weights` heading, borderless `#181818` Hugging Face search bar (with search icon, inline `Clear`, and primary `Search` button), borderless sort tabs (`Downloads`, `Trending`, `Likes`, `Recent`), Split View search panel (left model list, right Model Card + single merged precision list), and `Your weights` borderless `#181818` model cards (`12px` radius) grouping quantizations as `#111111` inset rows (`8px` radius, ordered with active downloads first, then paused downloads, then active/downloaded models, then remaining starter models). Each variant row shows tabular quantization and size, optional repo, live `Active` dot or direct actions (`Pause` + `Cancel`, `Resume` + `Cancel`, `Use in chat` + `Delete`, or `Download`), and a custom accessible `role="progressbar"` track (`4px` height, `#222222` track, `#ececec` active fill or `#9a9a9a` paused fill).
+  4. **Settings page** (`web/src/routes/settings/+page.svelte`): Single-column scrollable settings view (centered `max-width: 720px`, matching the Weights card system) with a `22px` bold `Settings` heading and three borderless `#181818` cards:
+     - **Startup**: `Auto-load last weights` smooth switch (`38x22px`), plus a `#111111` `Last active` inset row shown only when a weight is saved.
+     - **Generation**: `Enable thinking` switch (default on, synced with the chat composer `Think` toggle), `System prompt` input, wrapping `Temperature` (`0.0 - 2.0`, `±0.10` stepper) and `Top-p` (`0.1 - 1.0`, `±0.05` stepper) inset rows, `Save`, `Reset`, and transient `Saved` / `Unsaved` / `Saving...` indicator.
      - **Storage**: Read-only `Database` SQLite file path.
 
 ## Pattern: Minimal Left-Rail Thinking Disclosure + Composer `Think` Toggle
@@ -48,9 +48,9 @@ Used by `web/src/routes/chat/[[id]]/+page.svelte` and `web/src/lib/chat/Reply.sv
 - **When to use**: Displaying optional model reasoning (`<think>...</think>`) on assistant replies without adding heavy boxed chrome to the chat thread, while allowing one-click per-turn thinking control.
 - **How it works**:
   - `protocol::ParsedMessage::parse` separates thinking text from the final answer and hides empty `<think></think>` blocks completely (including legacy saved turns).
-  - Non-empty thinking blocks (both live streaming and saved) show only the last 3 visual lines by default (`web/src/lib/chat/Reply.svelte`) beside a `2 px` left rail (`#2e2e2e`, or `#404040` while live streaming, `12 px` left padding, `12.5 px` `#949494` text).
-  - When earlier lines are omitted, clicking the header (`+ Thinking`) or the truncated preview expands to the full thinking text (`− Thinking`); clicking again returns to the compact 3-line tail view.
-  - A compact `Think` toggle (`30 px` height, `#6ee7b7` dot when active) sits left of `Send` / `Stop` in the composer and persists immediately via `PATCH /api/settings` without overwriting unsaved Settings form edits.
+  - Non-empty thinking blocks (both live streaming and saved) show only the last 3 visual lines by default (`web/src/lib/chat/Reply.svelte`) beside a `2px` left rail (`#222222`, or `#2b2b2b` while live streaming, `14px` left padding, `12.5px` `#9a9a9a` text).
+  - When earlier lines are omitted, clicking the chevron `Thinking` header or the truncated preview expands to the full thinking text; clicking again returns to the compact 3-line tail view.
+  - A compact `Think` toggle (`32px` height, `#6ee7b7` dot when active) sits on the left of the composer action bar opposite `Send` / `Stop` and persists immediately via `PATCH /api/settings` without overwriting unsaved Settings form edits.
 - **Keyboard, async state, and interaction**:
   - Initial fetches track loading, ready, and error states so first-load failures show clear unavailable/error text instead of infinite `Loading...` indicators.
   - Read refreshes and user mutations use separate task slots with request generation checks and double-submit guards so switching tabs never cancels in-flight weight loads or settings saves.

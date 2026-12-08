@@ -277,7 +277,12 @@
   {#if $sidebarOpen}
     {#if narrow}<button class="backdrop" aria-label="Close conversations" onclick={closeDrawer}></button>{/if}
     <aside aria-label="Conversations">
-      <button class="new" disabled={phase === 'saving' || phase === 'preparing' || phase === 'loading'} onclick={() => change('new')}>+ New chat</button>
+      <button class="new" disabled={phase === 'saving' || phase === 'preparing' || phase === 'loading'} onclick={() => change('new')}>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <line x1="8" y1="3" x2="8" y2="13" /><line x1="3" y1="8" x2="13" y2="8" />
+        </svg>
+        New chat
+      </button>
       {#each rows as row, index (row.id)}
         {#if index === 0 || bucket(rows[index - 1].updated_at) !== bucket(row.updated_at)}
           <h2>{bucket(row.updated_at)}</h2>
@@ -287,14 +292,25 @@
             <form onsubmit={e => { e.preventDefault(); void change('rename'); }}>
               <input aria-label="Conversation title" bind:this={renameInput} bind:value={rename}
                 onkeydown={e => { if (e.key === 'Escape') { e.stopPropagation(); rename = null; prompt.focus(); } }} />
-              <button disabled={phase === 'saving'}>Save</button>
+              <button class="save" disabled={phase === 'saving'}>Save</button>
             </form>
           {:else}
             <a href={'/chat/' + encodeURIComponent(row.id)} aria-current={id === row.id ? 'page' : undefined}
               onclick={closeDrawer}>{row.title}</a>
             {#if id === row.id}
-              <button disabled={phase !== 'idle'} onclick={async () => { rename = row.title; await tick(); renameInput?.select(); }}>Edit</button>
-              <button class="delete" disabled={!canChangeConversation} aria-label="Delete conversation" onclick={() => change('delete')}>Del</button>
+              <div class="row-actions">
+                <button class="row-icon" disabled={phase !== 'idle'} aria-label="Rename conversation"
+                  onclick={async () => { rename = row.title; await tick(); renameInput?.select(); }}>
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M11.5 2.5l2 2-8 8H3.5v-2l8-8z" />
+                  </svg>
+                </button>
+                <button class="row-icon delete" disabled={!canChangeConversation} aria-label="Delete conversation" onclick={() => change('delete')}>
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" />
+                  </svg>
+                </button>
+              </div>
             {/if}
           {/if}
         </div>
@@ -314,7 +330,9 @@
         {#if health?.error}<div role="alert">{health.error}</div>{/if}
         {#if error}<div role="alert">{error}</div>{/if}
         {#if phase === 'failed'}<button onclick={() => load(decodeURIComponent(location.pathname.split('/')[2] ?? ''), id)}>Retry</button>{/if}
-        {#if !messages.length && health?.status === 'unloaded'}<a class="open" href="/weights">Open Weights</a>{/if}
+        {#if !messages.length && health?.status === 'unloaded'}
+          <div class="empty"><a class="open" href="/weights">Open Weights</a></div>
+        {/if}
         {#each messages as message, i (message)}
           {#if message.role === 'user'}<div class="user">{message.content}</div>
           {:else}<Reply content={message.content} live={phase === 'streaming' && i === messages.length - 1} />{/if}
@@ -327,13 +345,18 @@
           onkeydown={e => {
             if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
           }}></textarea>
-        <button aria-pressed={think} disabled={savingThink || phase === 'loading' || phase === 'failed'}
-          onclick={toggleThink}><i class:live={think}></i>Think</button>
-        {#if phase === 'preparing' || phase === 'streaming'}
-          <button onclick={stop}>■ Stop</button>
-        {:else}
-          <button class="send" disabled={!draft.trim() || phase !== 'idle' || savingThink} onclick={send}>Send</button>
-        {/if}
+        <div class="composer-bar">
+          <button class="think" aria-pressed={think} disabled={savingThink || phase === 'loading' || phase === 'failed'}
+            onclick={toggleThink}><i class:live={think}></i>Think</button>
+          {#if phase === 'preparing' || phase === 'streaming'}
+            <button class="stop" onclick={stop}>
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5" /></svg>
+              Stop
+            </button>
+          {:else}
+            <button class="send" disabled={!draft.trim() || phase !== 'idle' || savingThink} onclick={send}>Send</button>
+          {/if}
+        </div>
       </div>
       {#if health?.weights_name.trim() && ['ready','loading'].includes(health.status)}
         <a class="weights" href="/weights"><i class:live={health.status === 'ready'}></i>{health.status === 'ready' ? health.weights_name : 'Loading ' + health.weights_name + '...'}</a>
@@ -343,50 +366,164 @@
 </div>
 
 <style>
-  .layout,section,aside { height:100%; min-height:0; }
-  .layout { position:relative; display:flex; font-size:14px; }
-  section { flex:1; min-width:0; display:flex; flex-direction:column; }
-  aside { width:248px; padding:12px; background:var(--surface); border-right:1px solid var(--border); overflow:auto; }
-  button,.open,input { background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:var(--control-radius); padding:5px 9px; font-size:13px; }
-  button:hover,a:hover { background:var(--elevated); }
-  button:disabled { cursor:default; }
-  a { color:inherit; text-decoration:none; }
-  .new,.strip button:first-child { width:100%; text-align:left; }
-  h2,.weights { color:var(--muted); font-size:12px; }
-  h2 { margin:20px 6px 6px; }
-  .row,.row form,.strip,.composer { display:flex; align-items:center; gap:6px; }
-  .row { border-radius:var(--control-radius); padding:4px; }
-  .row.selected { background:var(--elevated); }
-  .row a,.strip button:first-child { flex:1; min-width:0; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
-  .row a { padding:5px 2px; }
-  .row button { padding:2px 5px; font-size:12px; }
-  .delete:disabled { background:var(--surface); opacity:.55; }
-  .row form,.row input { min-width:0; width:100%; }
-  .strip { gap:10px; padding:8px 14px; border-bottom:1px solid var(--border); }
-  .strip button { min-height:30px; font-weight:bold; white-space:nowrap; }
-  .thread { flex:1; overflow:auto; padding:24px 20px; }
-  .column { max-width:720px; margin:auto; }
-  .thread .column { display:flex; align-items:flex-start; flex-direction:column; gap:20px; }
-  .user,[role=alert] { background:var(--surface); border:1px solid var(--border); border-radius:var(--card-radius); padding:12px 14px; }
-  .user { width:100%; line-height:22px; white-space:pre-wrap; overflow-wrap:anywhere; max-width:100%; }
-  footer { border-top:1px solid var(--border); padding:14px 20px; }
-  .composer { padding:8px 12px; gap:8px; border:1px solid var(--border-strong); border-radius:var(--composer-radius); background:var(--surface); }
-  textarea { flex:1; min-width:0; resize:none; field-sizing:content; max-height:140px; padding:5px 4px; color:inherit; background:transparent; border:none; }
-  textarea:focus-visible { outline:none; }
-  .composer:has(textarea:focus-visible) { border-color:#565656; }
-  .composer button { display:inline-flex; align-items:center; gap:6px; font-weight:bold; min-height:30px; }
-  .composer [aria-pressed=true] { background:var(--elevated); }
-  .composer .send { min-height:34px; padding-inline:14px; }
-  .send:hover { background:white; }
-  .send { background:var(--text); color:var(--canvas); }
-  .weights { display:block; width:fit-content; max-width:100%; margin:7px 4px 0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  i { display:inline-block; background:var(--muted); width:6px; height:6px; border-radius:50%; }
-  .weights i { margin-right:6px; }
-  i.live { background:var(--live); }
+  .layout, section, aside { height: 100%; min-height: 0; }
+  .layout { position: relative; display: flex; font-size: var(--text-body); }
+  section { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); }
+  aside {
+    width: 260px;
+    flex: none;
+    padding: 14px 12px;
+    background: var(--surface);
+    border-top-right-radius: var(--card-radius);
+    overflow: auto;
+  }
+  button, .open, input {
+    background: var(--elevated);
+    color: var(--text);
+    border: 0;
+    border-radius: var(--control-radius);
+    padding: 6px 12px;
+    font-size: var(--text-meta);
+  }
+  button:hover:enabled, .open:hover { background: var(--selected); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  a { color: inherit; text-decoration: none; }
+  .new {
+    width: 100%;
+    height: 38px;
+    padding: 0 12px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  h2, .weights { color: var(--muted); font-size: var(--text-meta); }
+  h2 { font-weight: 600; margin: 16px 10px 6px; }
+  h2:first-of-type { margin-top: 2px; }
+  .row, .row form, .row-actions, .strip, .composer-bar { display: flex; align-items: center; }
+  .row {
+    height: 36px;
+    border-radius: var(--control-radius);
+    padding: 0 6px 0 10px;
+    gap: 4px;
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+  .row:hover { background: var(--elevated); color: var(--text); }
+  .row.selected { background: var(--elevated); color: var(--text); }
+  .row a {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 0;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .row.selected a { font-weight: 600; }
+  .row-actions { gap: 2px; flex: none; }
+  .row-icon {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .row-icon:hover:enabled { background: var(--surface); color: var(--text); }
+  .delete:disabled { background: transparent; opacity: 0.4; }
+  .row form { gap: 6px; min-width: 0; width: 100%; }
+  .row input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; background: var(--canvas); box-shadow: inset 0 0 0 1px var(--hairline-focus); }
+  .row .save { height: 28px; padding: 0 10px; font-weight: 600; background: var(--text); color: var(--canvas); }
+  .strip { gap: 10px; padding: 4px 14px 10px; }
+  .strip button { min-height: 32px; font-weight: 600; white-space: nowrap; }
+  .strip button:first-child {
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+    background: var(--surface);
+    color: var(--muted);
+    text-overflow: ellipsis;
+    overflow: hidden;
+  }
+  .thread { flex: 1; overflow: auto; padding: 24px 28px 16px; }
+  .column { max-width: 740px; margin: 0 auto; width: 100%; }
+  .thread .column { display: flex; align-items: flex-start; flex-direction: column; gap: 28px; }
+  .empty { width: 100%; padding-top: 48px; display: flex; justify-content: center; }
+  .open { background: var(--text); color: var(--canvas); font-weight: 700; padding: 9px 18px; }
+  .open:hover { background: #ffffff; }
+  [role=alert] { width: 100%; background: var(--surface); border-radius: var(--card-radius); padding: 12px 16px; }
+  .user {
+    align-self: flex-end;
+    max-width: 76%;
+    background: var(--surface);
+    border-radius: var(--card-radius);
+    padding: 12px 16px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  footer { padding: 8px 28px 16px; }
+  .composer {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 14px 10px 16px;
+    border-radius: var(--composer-radius);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--hairline);
+  }
+  .composer:has(textarea:focus-visible) { box-shadow: inset 0 0 0 1px var(--hairline-focus); }
+  textarea {
+    width: 100%;
+    min-height: 24px;
+    resize: none;
+    field-sizing: content;
+    max-height: 160px;
+    padding: 0;
+    line-height: 1.5;
+    color: inherit;
+    background: transparent;
+    border: 0;
+  }
+  textarea::placeholder { color: var(--muted); }
+  textarea:focus-visible { outline: none; }
+  .composer-bar { justify-content: space-between; gap: 10px; }
+  .think, .stop, .send {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    font-weight: 600;
+  }
+  .think { height: 32px; padding: 0 12px; background: transparent; color: var(--muted); }
+  .think:hover:enabled { background: var(--elevated); color: var(--text); }
+  .think[aria-pressed=true] { background: var(--elevated); color: var(--text); }
+  .stop { height: 34px; padding: 0 14px; background: var(--elevated); color: var(--text); }
+  .send { height: 34px; padding: 0 16px; background: var(--text); color: var(--canvas); font-weight: 700; }
+  .send:hover:enabled { background: #ffffff; }
+  .send:disabled { background: var(--elevated); color: var(--muted); opacity: 1; }
+  .weights {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 100%;
+    margin: 9px 0 0 6px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .weights:hover { color: var(--text); }
+  i { display: inline-block; background: var(--muted); width: 6px; height: 6px; border-radius: var(--round-radius); flex: none; }
+  i.live { background: var(--live); }
   @media (width < 760px) {
-    aside { position:absolute; z-index:2; width:min(268px,85%); }
-    .backdrop { position:absolute; inset:0; z-index:1; background:#0009; border:0; }
-    .thread { padding:18px 14px; }
-    footer { padding:12px 14px 14px; }
+    aside { position: absolute; z-index: 2; width: min(276px, 85%); border-top-right-radius: var(--card-radius); }
+    .backdrop { position: absolute; inset: 0; z-index: 1; background: rgba(0, 0, 0, 0.65); border-radius: 0; padding: 0; }
+    .thread { padding: 14px 14px 12px; }
+    .user { max-width: 86%; padding: 10px 14px; }
+    footer { padding: 6px 14px 14px; }
   }
 </style>

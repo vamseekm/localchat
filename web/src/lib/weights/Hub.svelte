@@ -100,8 +100,11 @@
 
 <form onsubmit={(e) => {e.preventDefault();void search();}}>
   <div class="field">
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <circle cx="7" cy="7" r="4.5" /><line x1="10.5" y1="10.5" x2="14" y2="14" />
+    </svg>
     <input bind:this={input} bind:value={query} aria-label="Search Hugging Face" placeholder="Search Hugging Face..." onkeydown={(e) => {if (e.key === 'Escape') clear()}}/>
-    {#if query || submitted}<button type="button" onclick={clear}>Clear</button>{/if}
+    {#if query || submitted}<button class="clear" type="button" onclick={clear}>Clear</button>{/if}
   </div>
   <button class="primary">Search</button>
 </form>
@@ -156,26 +159,73 @@
 {/if}
 
 <style>
-  form,.field,.sort {display:flex;align-items:center}
-  form {gap:8px}
-  .field {flex:1;min-width:0;padding:0 8px;background:var(--surface);border:1px solid var(--border-strong);border-radius:var(--control-radius)}
-  input {background:transparent;border:0;color:var(--text);height:40px;padding:0 6px;min-width:0;flex:1}
-  input:focus-visible {outline:none}
-  .field:focus-within {border-color:var(--muted)}
-  form>.primary {min-height:36px}
-  .sort {width:fit-content;margin:9px 0 16px;padding:2px;border:1px solid var(--border);border-radius:var(--control-radius);background:var(--surface)}
-  .sort button,.list button {border:0;color:var(--muted)}
-  .sort button {text-transform:capitalize}
-  button[aria-pressed=true] {background:var(--selected);color:var(--text)}
-  .split {display:grid;grid-template-columns:minmax(170px,28%) minmax(0,1fr)}
-  .list {padding:8px;max-height:600px;overflow:auto;border-right:1px solid var(--border)}
-  .list button {display:block;text-align:left;width:100%;overflow-wrap:anywhere}
-  .list span,.list strong {display:block}
-  .detail {padding:16px;min-width:0;overflow-wrap:anywhere}
-  .detail p {margin:6px 0}
-  .card {margin:14px 0;background:var(--canvas);padding:12px;border-radius:var(--card-radius)}
-  .summary {white-space:pre-line}
-  a {color:var(--muted);margin-left:6px}
-  .back {display:none}
-  @media (width < 760px){.split{display:block}.chosen .list{display:none}.list{border:0}.back{display:inline-block;margin-bottom:10px}}
+  form, .field, .sort { display: flex; align-items: center; }
+  form { gap: 10px; }
+  .field {
+    flex: 1;
+    min-width: 0;
+    height: 42px;
+    padding: 0 10px 0 14px;
+    gap: 10px;
+    background: var(--surface);
+    color: var(--muted);
+    border-radius: var(--control-radius);
+    box-shadow: inset 0 0 0 1px var(--hairline);
+  }
+  .field:focus-within { box-shadow: inset 0 0 0 1px var(--hairline-focus); }
+  input {
+    background: transparent;
+    border: 0;
+    color: var(--text);
+    height: 100%;
+    padding: 0;
+    min-width: 0;
+    flex: 1;
+    font-size: var(--text-body);
+  }
+  input::placeholder { color: var(--muted); }
+  input:focus-visible { outline: none; }
+  .clear { height: 28px; padding: 0 10px; }
+  form > .primary { height: 42px; padding: 0 18px; }
+  .sort { gap: 6px; margin: 12px 0 18px; flex-wrap: wrap; }
+  .sort button {
+    height: 30px;
+    padding: 0 12px;
+    background: transparent;
+    color: var(--muted);
+    text-transform: capitalize;
+  }
+  .sort button:hover:enabled { background: var(--surface); color: var(--text); }
+  .sort button[aria-pressed=true] { background: var(--elevated); color: var(--text); }
+  .split { display: grid; grid-template-columns: minmax(190px, 29%) minmax(0, 1fr); margin-bottom: 16px; overflow: hidden; }
+  .list { padding: 10px; max-height: 600px; overflow: auto; display: flex; flex-direction: column; gap: 4px; background: var(--surface); }
+  .list button {
+    height: auto;
+    padding: 10px 12px;
+    display: block;
+    text-align: left;
+    width: 100%;
+    background: transparent;
+    color: var(--muted);
+    font-weight: 400;
+    overflow-wrap: anywhere;
+  }
+  .list button:hover:enabled { background: var(--elevated); color: var(--text); }
+  .list button[aria-pressed=true] { background: var(--elevated); color: var(--text); }
+  .list strong { display: block; color: var(--text); font-weight: 600; margin-bottom: 2px; }
+  .list span { display: block; font-size: var(--text-meta); line-height: 1.45; }
+  .detail { padding: 18px 20px; min-width: 0; overflow-wrap: anywhere; background: var(--surface); }
+  .detail p { margin: 6px 0; }
+  .card { margin: 14px 0 18px; background: var(--canvas); padding: 14px 16px; border-radius: var(--control-radius); }
+  .summary { white-space: pre-line; line-height: 1.55; }
+  .card button { margin-top: 8px; height: 30px; }
+  a { color: var(--muted); margin-left: 8px; font-size: var(--text-meta); }
+  a:hover { color: var(--text); }
+  .back { display: none; }
+  @media (width < 760px) {
+    .split { display: block; }
+    .chosen .list { display: none; }
+    .detail { padding: 14px; }
+    .back { display: inline-flex; margin-bottom: 12px; }
+  }
 </style>

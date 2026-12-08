@@ -421,6 +421,13 @@ fn main() {
     let target_dir = get_cargo_target_dir().unwrap();
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("Failed to get CARGO_MANIFEST_DIR");
     let llama_src = Path::new(&manifest_dir).join("llama.cpp");
+    let llama_header = llama_src.join("include/llama.h");
+    println!("cargo:rerun-if-changed={}", llama_header.display());
+    assert!(
+        llama_header.is_file(),
+        "Missing llama.cpp submodule at {}. Run `git submodule update --init --depth 1 third_party/llama-cpp-sys-2/llama.cpp` or build through `just`.",
+        llama_src.display()
+    );
     let build_shared_libs = cfg!(feature = "dynamic-link");
 
     let build_shared_libs = std::env::var("LLAMA_BUILD_SHARED_LIBS")

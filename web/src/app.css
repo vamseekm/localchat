@@ -12,27 +12,34 @@
 }
 :root {
   color-scheme: dark;
-  --canvas: #111;
+  --canvas: #111111;
   --surface: #181818;
-  --elevated: #222;
+  --elevated: #222222;
   --selected: #2b2b2b;
-  --border: #2e2e2e;
-  --border-strong: #404040;
+  --hairline: rgba(255, 255, 255, 0.07);
+  --hairline-focus: rgba(255, 255, 255, 0.18);
   --text: #ececec;
-  --muted: #aaa;
+  --muted: #9a9a9a;
   --live: #6ee7b7;
-  --topbar-height: 52px;
-  --card-radius: 6px;
-  --composer-radius: 6px;
-  --control-radius: 4px;
-  --switch-radius: 6px;
+  --topbar-height: 54px;
+  --card-radius: 12px;
+  --composer-radius: 12px;
+  --control-radius: 8px;
+  --switch-radius: 11px;
   --round-radius: 50%;
+  --text-title: 22px;
+  --text-heading: 15.5px;
+  --text-body: 14px;
+  --text-meta: 12.5px;
   font-family: 'IBM Plex Sans', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
   background: var(--canvas);
   color: var(--text);
 }
 *, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; }
-button, input, textarea, select { font: inherit; }
+body { margin: 0; font-size: var(--text-body); }
+button, input, textarea, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }

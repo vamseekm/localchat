@@ -53,6 +53,46 @@ def publish(target, seed, root):
                     staged.rename(destination)
 
 
+def clean_git_env(root, env):
+    """Drop hook-local Git variables so submodule commands always target this worktree."""
+    local_vars = subprocess.check_output(
+        ["git", "rev-parse", "--local-env-vars"], cwd=root, text=True
+    ).splitlines()
+    return {key: value for key, value in env.items() if key not in local_vars}
+
+
+def ensure_submodules(root, target, env):
+    """Initialize uninitialized Git submodules before running Cargo in fresh clones or worktrees."""
+    if not (root / ".gitmodules").is_file():
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    git_env = clean_git_env(root, env)
+    with locked(target / ".lchat-submodule-lock"):
+        status = subprocess.check_output(
+            ["git", "submodule", "status", "--"], cwd=root, env=git_env, text=True
+        )
+        missing = [
+            line[1:].split(" ", 1)[1]
+            for line in status.splitlines()
+            if line.startswith("-")
+        ]
+        if not missing:
+            return
+        # Prefer a fast shallow fetch, falling back to full fetch if the remote rejects shallow SHAs.
+        shallow = subprocess.run(
+            ["git", "submodule", "update", "--init", "--depth", "1", "--", *missing],
+            cwd=root,
+            env=git_env,
+        )
+        if shallow.returncode != 0:
+            subprocess.run(
+                ["git", "submodule", "update", "--init", "--", *missing],
+                cwd=root,
+                env=git_env,
+                check=True,
+            )
+
+
 def main():
     """Restore a cold target, run the command, and publish after a successful build."""
     root = Path(__file__).resolve().parents[1]
@@ -64,6 +104,8 @@ def main():
         env.update(RUSTC_WRAPPER=wrapper, CARGO_INCREMENTAL="0", SCCACHE_BASEDIRS=str(root))
     elif env.get("KODSWARM_USE_SCCACHE") == "0":
         env.pop("RUSTC_WRAPPER", None)
+
+    ensure_submodules(root, target, env)
 
     if env.get("KODSWARM_SKIP_CARGO_TARGET_SEED") == "1":
         os.execvpe(sys.argv[1], sys.argv[1:], env)

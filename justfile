@@ -124,9 +124,6 @@ desktop backend_url="":
         case "$base" in
             http://127.0.0.1:*|http://localhost:*)
                 port="${base##*:}"
-                if [ ! -f third_party/llama-cpp-sys-2/llama.cpp/include/llama.h ]; then
-                    git submodule update --init --depth 1 third_party/llama-cpp-sys-2/llama.cpp
-                fi
                 just web-build
                 python3 scripts/build-cache.py cargo build -p backend
                 "$CARGO_TARGET_DIR/debug/backend" --host 127.0.0.1 --port "$port" &

@@ -129,27 +129,94 @@
 </div>
 
 <style>
-  .page { max-width: 768px; margin: auto; padding: 24px; display: grid; gap: 20px; font-size: 14px; }
+  .page {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 18px 24px 44px;
+    display: grid;
+    gap: 16px;
+    font-size: var(--text-body);
+  }
   h1, h2 { margin: 0; }
-  h1 { font-size: 18px; }
-  h2 { font-size: 16px; }
-  section, form { min-width: 0; display: grid; gap: 14px; background: var(--surface); border: 1px solid var(--border); padding: 16px; border-radius: var(--card-radius); }
-  .row, .steps { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  h1 { font-size: var(--text-title); font-weight: 700; letter-spacing: -0.02em; margin-bottom: 2px; }
+  h2 { font-size: var(--text-heading); font-weight: 700; letter-spacing: -0.01em; }
+  section, form {
+    min-width: 0;
+    display: grid;
+    gap: 16px;
+    background: var(--surface);
+    padding: 18px 20px;
+    border-radius: var(--card-radius);
+  }
+  [role=alert] {
+    background: var(--surface);
+    border-radius: var(--card-radius);
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .row, .steps { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
   .row { flex-wrap: wrap; overflow-wrap: anywhere; }
-  .inset { padding: 8px 10px; border-radius: var(--card-radius); background: var(--elevated); }
-  .ranges { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
-  label { display: grid; gap: 6px; font-weight: bold; }
-  button, input { border: 1px solid var(--border-strong); border-radius: var(--control-radius); color: var(--text); background: var(--surface); padding: 5px 10px; }
-  input { width: 100%; background: var(--canvas); border-radius: var(--composer-radius); font-weight: normal; }
-  button:hover:enabled { border-color: var(--muted); }
-  button:disabled { opacity: .55; cursor: default; }
-  .primary { background: var(--text); color: var(--canvas); font-weight: bold; }
-  output { font-variant-numeric: tabular-nums; }
-  [role=switch] { width: 36px; height: 22px; border-radius: var(--switch-radius); padding: 3px; background: var(--selected); }
-  [role=switch] span { display: block; border-radius: 50%; width: 14px; height: 14px; background: var(--muted); }
+  .inset { padding: 12px 14px; border-radius: var(--control-radius); background: var(--canvas); }
+  .ranges { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
+  label { display: grid; gap: 8px; font-weight: 600; font-size: var(--text-meta); color: var(--muted); }
+  button, input {
+    border: 0;
+    border-radius: var(--control-radius);
+    color: var(--text);
+    background: var(--elevated);
+    font-size: var(--text-meta);
+  }
+  button { height: 34px; padding: 0 14px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
+  .ranges .steps button { width: 30px; height: 30px; padding: 0; }
+  input {
+    width: 100%;
+    height: 40px;
+    padding: 0 12px;
+    background: var(--canvas);
+    font-size: var(--text-body);
+    font-weight: 400;
+    box-shadow: inset 0 0 0 1px var(--hairline);
+  }
+  input::placeholder { color: var(--muted); }
+  input:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--hairline-focus); }
+  button:hover:enabled { background: var(--selected); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  .primary { background: var(--text); color: var(--canvas); font-weight: 700; }
+  .primary:hover:enabled { background: #ffffff; }
+  output { min-width: 38px; text-align: center; font-variant-numeric: tabular-nums; font-size: var(--text-body); font-weight: 600; }
+  [role=switch] {
+    width: 38px;
+    height: 22px;
+    border-radius: var(--switch-radius);
+    padding: 3px;
+    background: var(--elevated);
+    justify-content: flex-start;
+  }
+  [role=switch] span {
+    display: block;
+    border-radius: var(--round-radius);
+    width: 16px;
+    height: 16px;
+    background: var(--muted);
+  }
   [aria-checked=true] { background: var(--text); }
+  [aria-checked=true]:hover:enabled { background: #ffffff; }
   [aria-checked=true] span { margin-left: auto; background: var(--canvas); }
-  .storage, [role=status] { color: var(--muted); }
-  .saved::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--live); }
-  @media (width < 760px) { .page { padding: 16px 12px; } }
+  .storage, [role=status] { font-size: var(--text-meta); color: var(--muted); }
+  .saved::before {
+    content: '';
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    margin-right: 7px;
+    border-radius: var(--round-radius);
+    background: var(--live);
+  }
+  @media (width < 760px) {
+    .page { padding: 14px 14px 32px; }
+    section, form { padding: 14px; }
+  }
 </style>

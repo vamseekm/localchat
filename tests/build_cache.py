@@ -71,6 +71,72 @@ class BuildCacheTest(unittest.TestCase):
                 self.assertEqual(subprocess.check_output([binary], text=True).strip(), expected)
             self.assertFalse((base / "inherited").exists())
 
+    def test_uninitialized_worktree_submodule_is_initialized_before_command(self):
+        """Check automatic submodule initialization in fresh worktrees, including seed-skip mode."""
+        root = Path(__file__).resolve().parents[1]
+        local_names = subprocess.check_output(
+            ["git", "rev-parse", "--local-env-vars"], cwd=root, text=True,
+        ).splitlines()
+        repo_env = {key: value for key, value in os.environ.items() if key not in local_names}
+        repo_env.update(
+            GIT_AUTHOR_NAME="Test",
+            GIT_AUTHOR_EMAIL="test@example.com",
+            GIT_COMMITTER_NAME="Test",
+            GIT_COMMITTER_EMAIL="test@example.com",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            gitconfig = base / "gitconfig"
+            gitconfig.write_text('[protocol "file"]\n\tallow = always\n')
+            repo_env["GIT_CONFIG_GLOBAL"] = str(gitconfig)
+            upstream, main_tree, worktree = base / "upstream", base / "main", base / "wt"
+            subprocess.run(["git", "init", "-q", upstream], check=True, env=repo_env)
+            (upstream / "header.h").write_text("#define SUB_OK 1\n")
+            subprocess.run(["git", "-C", upstream, "add", "header.h"], check=True, env=repo_env)
+            subprocess.run(
+                ["git", "-C", upstream, "commit", "-qm", "init"], check=True, env=repo_env,
+            )
+
+            subprocess.run(["git", "init", "-q", main_tree], check=True, env=repo_env)
+            (main_tree / "scripts").mkdir()
+            shutil.copy2(root / "scripts/build-cache.py", main_tree / "scripts/build-cache.py")
+            subprocess.run(
+                ["git", "-C", main_tree, "submodule", "add", "-q", str(upstream), "deps/sub"],
+                check=True, env=repo_env,
+            )
+            subprocess.run(["git", "-C", main_tree, "add", "."], check=True, env=repo_env)
+            subprocess.run(
+                ["git", "-C", main_tree, "commit", "-qm", "add submodule"], check=True, env=repo_env,
+            )
+            subprocess.run(
+                ["git", "-C", main_tree, "worktree", "add", "-q", "-b", "wt", str(worktree)],
+                check=True, env=repo_env,
+            )
+
+            header = worktree / "deps/sub/header.h"
+            self.assertFalse(header.is_file())
+            env = dict(
+                repo_env,
+                CARGO_TARGET_DIR=str(worktree / "target"),
+                KODSWARM_SKIP_CARGO_TARGET_SEED="1",
+                KODSWARM_USE_SCCACHE="0",
+            )
+            check_cmd = [
+                "python3", str(worktree / "scripts/build-cache.py"),
+                "python3", "-c", "from pathlib import Path; assert Path('deps/sub/header.h').is_file()",
+            ]
+            run = subprocess.run(check_cmd, cwd=worktree, env=env, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(header.is_file())
+
+            # Re-running with local edits in an initialized submodule must preserve those edits.
+            header.write_text("#define SUB_OK 2\n")
+            run_again = subprocess.run(
+                check_cmd, cwd=worktree, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(run_again.returncode, 0, run_again.stderr)
+            self.assertEqual(header.read_text(), "#define SUB_OK 2\n")
+
 
 if __name__ == "__main__":
     unittest.main()
