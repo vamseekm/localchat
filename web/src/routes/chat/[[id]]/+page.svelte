@@ -1,11 +1,18 @@
-<!-- Chat owns the current conversation, its draft, and its active reply stream. -->
+<!-- Chat owns the current conversation, its draft, weights switcher, and active reply stream. -->
 <script lang="ts">
   import { afterNavigate, beforeNavigate, goto, replaceState } from '$app/navigation';
-  import { onMount, tick } from 'svelte';
+  import { getContext, onDestroy, onMount, tick } from 'svelte';
   import { HttpError, requestJson } from '$lib/shared/api.js';
-  import { sidebarOpen } from '$lib/shared/shell';
+  import {
+    SHELL_CONTEXT,
+    closeNarrowDrawer,
+    type ShellSlots
+  } from '$lib/shared/shell';
   import { readReply } from '$lib/chat/protocol.js';
   import { ordered } from '$lib/settings/editor.js';
+  import { act, catalog, pending as weightPending } from '$lib/weights/monitor';
+  import { bytes } from '$lib/weights/format.js';
+  import type { Variant } from '$lib/weights/types';
   import Reply from '$lib/chat/Reply.svelte';
 
   type Summary = { id: string; title: string; updated_at: number };
@@ -14,6 +21,9 @@
   type Settings = { active_conversation_id: string | null; enable_thinking: boolean };
   type Health = { status: string; weights_name: string; error?: string };
   type Phase = 'loading' | 'idle' | 'saving' | 'preparing' | 'streaming' | 'failed';
+
+  const shell = getContext<ShellSlots>(SHELL_CONTEXT);
+
   let phase = $state<Phase>('loading');
   let rows = $state<Summary[]>([]);
   let messages = $state<Message[]>([]);
@@ -21,20 +31,65 @@
   let savedSelection: string | null = null;
   let selectionTicket: number | undefined;
   let draft = $state('');
+  let filter = $state('');
+  let hoveredId = $state('');
   let rename = $state<string | null>(null);
+  let renameTargetId = $state('');
   let error = $state('');
   let health = $state<Health>();
   let think = $state(true);
   let savingThink = $state(false);
-  let prompt: HTMLTextAreaElement;
-  let thread: HTMLElement;
+  let awayFromBottom = $state(false);
+  let weightsMenuOpen = $state(false);
+
+  let prompt = $state<HTMLTextAreaElement>();
+  let thread = $state<HTMLElement>();
   let renameInput = $state<HTMLInputElement>();
+  let weightsMenuRef = $state<HTMLElement>();
   let session = new AbortController();
   let stream: AbortController | undefined;
   let creation: { action: 'new' | 'send'; key: string } | undefined;
-  let narrow = $state(false);
+
   let canChangeConversation = $derived(phase === 'idle' || phase === 'streaming');
   let activeTitle = $derived(rows.find(row => row.id === id)?.title ?? 'New chat');
+  let filteredRows = $derived.by(() => {
+    const query = filter.trim().toLowerCase();
+    return query ? rows.filter(row => row.title.toLowerCase().includes(query)) : rows;
+  });
+  let downloadedWeights = $derived.by(() => {
+    const items: { id: string; label: string; size: string; active: boolean; variant: Variant }[] = [];
+    for (const model of $catalog ?? []) {
+      for (const variant of model.variants) {
+        if (variant.download.state !== 'downloaded') continue;
+        const sizeBytes = variant.download.size_bytes || variant.size_bytes;
+        const label = [model.name, variant.quantization.trim()].filter(Boolean).join(' · ');
+        items.push({ id: variant.id, label, size: bytes(sizeBytes), active: variant.active, variant });
+      }
+    }
+    return items;
+  });
+  let weightsLabel = $derived.by(() => {
+    const loaded = health?.weights_name.trim() ?? '';
+    if (loaded && health && ['ready', 'loading'].includes(health.status)) {
+      return health.status === 'ready' ? loaded : 'Loading ' + loaded + '...';
+    }
+    return downloadedWeights.length ? 'Select weights' : '';
+  });
+  let emptyCanvas = $derived(
+    !messages.length && phase !== 'loading' && phase !== 'failed' && !error && !health?.error
+  );
+
+  $effect(() => {
+    shell.railBody = railBody;
+    shell.mobileAction = mobileAction;
+    shell.mobileTitle = activeTitle;
+  });
+
+  onDestroy(() => {
+    shell.railBody = null;
+    shell.mobileAction = null;
+    shell.mobileTitle = '';
+  });
 
   /** Fail clearly when the server omits a required JSON response. */
   async function json<T>(path: `/api/${string}`, options: Parameters<typeof requestJson>[1] = {}): Promise<T> {
@@ -69,11 +124,11 @@
           method: 'PATCH', body: { active_conversation_id: key, selection_ticket: ticket }
         });
         if (selectionTicket === ticket) savedSelection = key;
-      } catch (error) {
-        if (selectionTicket === ticket && error instanceof HttpError && error.status === 409) {
+      } catch (err) {
+        if (selectionTicket === ticket && err instanceof HttpError && err.status === 409) {
           selectionTicket = undefined;
         }
-        throw error;
+        throw err;
       }
     });
   }
@@ -83,6 +138,7 @@
     session.abort();
     stream?.abort();
     stream = undefined;
+    weightsMenuOpen = false;
   }
   beforeNavigate(leave);
   afterNavigate(({ to }) => {
@@ -99,10 +155,17 @@
     session = new AbortController();
     const { signal } = session;
     phase = 'loading';
-    error = ''; messages = []; rename = null;
+    error = '';
+    messages = [];
+    rename = null;
+    renameTargetId = '';
     savingThink = false;
+    awayFromBottom = false;
     try {
-      const [settings] = await Promise.all([ordered(() => json<Settings>('/api/settings', { signal })), refresh(signal)]);
+      const [settings] = await Promise.all([
+        ordered(() => json<Settings>('/api/settings', { signal })),
+        refresh(signal)
+      ]);
       if (signal.aborted) return;
       think = settings.enable_thinking;
       savedSelection = settings.active_conversation_id;
@@ -125,6 +188,7 @@
       }
       if (!signal.aborted) {
         phase = 'idle';
+        await tick();
         prompt?.focus();
         await scrollDown();
       }
@@ -133,15 +197,14 @@
     }
   }
 
-  /** Observe responsive layout and weights readiness until the screen closes. */
+  /** Poll active weights readiness until the chat screen closes. */
+  let pollNow: (() => void) | undefined;
+  let switchTimer: ReturnType<typeof setTimeout> | undefined;
   onMount(() => {
-    const media = matchMedia('(width < 760px)');
-    const resize = () => { narrow = media.matches; };
-    resize();
-    media.addEventListener('change', resize);
     const control = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
+      clearTimeout(timer);
       try {
         const value = await json<Health>('/api/weights/status', { signal: control.signal });
         if (!control.signal.aborted) health = value;
@@ -150,16 +213,21 @@
       }
       if (!control.signal.aborted) timer = setTimeout(poll, 2000);
     }
+    pollNow = () => void poll();
     void poll();
-    return () => { leave(); control.abort(); clearTimeout(timer); media.removeEventListener('change', resize); };
+    return () => {
+      leave();
+      control.abort();
+      clearTimeout(timer);
+      clearTimeout(switchTimer);
+      pollNow = undefined;
+    };
   });
-
-  /** Close the drawer when a thread is selected. */
-  function closeDrawer() { if (narrow) sidebarOpen.set(false); }
 
   /** Group saved threads by local calendar date. */
   function bucket(time: number) {
-    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
     if (time >= +today) return 'Today';
     today.setDate(today.getDate() - 1);
     return time >= +today ? 'Yesterday' : 'Earlier';
@@ -168,8 +236,8 @@
   /** Keep the same key when the server commits a creation but its response is lost. */
   async function create(action: 'new' | 'send', signal: AbortSignal) {
     if (creation?.action !== action) {
-      const bytes = crypto.getRandomValues(new Uint8Array(16));
-      creation = { action, key: Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('') };
+      const bytesBuf = crypto.getRandomValues(new Uint8Array(16));
+      creation = { action, key: Array.from(bytesBuf, b => b.toString(16).padStart(2, '0')).join('') };
     }
     const conv = await json<Conversation>('/api/conversations', {
       method: 'POST', headers: { 'Idempotency-Key': creation.key }, body: {}, signal
@@ -178,25 +246,32 @@
     return conv;
   }
 
-  /** Create, rename, or delete one thread and restore the corresponding route. */
-  async function change(action: 'new' | 'rename' | 'delete') {
+  /** Create, rename, or delete a thread and restore the corresponding route. */
+  async function change(action: 'new' | 'rename' | 'delete', targetId = id) {
     if (!canChangeConversation) return;
     const { signal } = session;
-    if (action === 'rename' && !rename?.trim()) { rename = null; return; }
-    stream?.abort();
-    stream = undefined;
-    phase = 'saving'; error = '';
+    if (action === 'rename' && !rename?.trim()) { rename = null; renameTargetId = ''; return; }
+    const affectsActive = action === 'new' || targetId === id;
+    if (affectsActive) {
+      stream?.abort();
+      stream = undefined;
+    }
+    phase = 'saving';
+    error = '';
     try {
       if (action === 'new') {
         const conv = await create('new', signal);
-        if (!signal.aborted) { closeDrawer(); await goto('/chat/' + encodeURIComponent(conv.id)); }
+        if (!signal.aborted) { closeNarrowDrawer(); await goto('/chat/' + encodeURIComponent(conv.id)); }
       } else if (action === 'delete') {
-        await requestJson(path(), { method: 'DELETE', signal });
-        if (!signal.aborted) { closeDrawer(); await goto('/chat'); }
+        await requestJson(path(targetId), { method: 'DELETE', signal });
+        if (!signal.aborted) {
+          if (targetId === id) { closeNarrowDrawer(); await goto('/chat'); }
+          else await refresh(signal);
+        }
       } else {
-        await requestJson(path(), { method: 'PATCH', body: { title: rename!.trim() }, signal });
+        await requestJson(path(targetId), { method: 'PATCH', body: { title: rename!.trim() }, signal });
         await refresh(signal);
-        if (!signal.aborted) { rename = null; prompt.focus(); }
+        if (!signal.aborted) { rename = null; renameTargetId = ''; prompt?.focus(); }
       }
     } catch (e) { if (!signal.aborted) error = String(e); }
     finally { if (!signal.aborted) phase = 'idle'; }
@@ -209,14 +284,38 @@
     savingThink = true;
     try {
       const enabled = !think;
-      const saved = await ordered(() => json<Settings>('/api/settings', { method: 'PATCH', body: { enable_thinking: enabled } }));
+      const saved = await ordered(() => json<Settings>('/api/settings', {
+        method: 'PATCH', body: { enable_thinking: enabled }
+      }));
       if (!signal.aborted) think = saved.enable_thinking;
     } catch (e) { if (!signal.aborted) error = String(e); }
     finally { if (!signal.aborted) savingThink = false; }
   }
 
+  /** Switch active weights in-place via the shared catalog queue and refresh status. */
+  function switchWeight(variant: Variant) {
+    weightsMenuOpen = false;
+    if (!variant.active) {
+      act('load', variant);
+      clearTimeout(switchTimer);
+      switchTimer = setTimeout(() => pollNow?.(), 250);
+    }
+    prompt?.focus();
+  }
+
+  /** Track whether the reader scrolled up from the latest message. */
+  function handleThreadScroll() {
+    if (!thread) return;
+    awayFromBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight > 120;
+  }
+
   /** Follow the newest turn after Svelte updates the thread. */
-  async function scrollDown() { await tick(); if (thread) thread.scrollTop = thread.scrollHeight; }
+  async function scrollDown() {
+    await tick();
+    if (!thread) return;
+    thread.scrollTop = thread.scrollHeight;
+    awayFromBottom = false;
+  }
 
   /** Release a pending send immediately. Dispatched turns finish through stream cleanup. */
   function stop() {
@@ -224,7 +323,7 @@
     if (phase !== 'preparing') return;
     stream = undefined;
     phase = 'idle';
-    prompt.focus();
+    prompt?.focus();
   }
 
   /** Show the user turn immediately and accept tokens only for this session. */
@@ -234,7 +333,9 @@
     const { signal } = session;
     const reply = new AbortController();
     stream = reply;
-    phase = 'preparing'; error = '';
+    phase = 'preparing';
+    error = '';
+    weightsMenuOpen = false;
     try {
       if (!id) {
         const conv = await create('send', reply.signal);
@@ -246,7 +347,8 @@
       await select(id, reply.signal, 'send');
       if (reply.signal.aborted) return;
       // Commit the draft to the visible thread only when dispatch starts.
-      phase = 'streaming'; draft = '';
+      phase = 'streaming';
+      draft = '';
       messages.push({ role: 'user', content }, { role: 'assistant', content: '' });
       void scrollDown();
       const response = await fetch(path() + '/messages', {
@@ -255,7 +357,7 @@
       });
       await readReply(response, token => {
         if (reply.signal.aborted || signal.aborted) return;
-        const follow = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
+        const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
         messages[messages.length - 1].content += token;
         if (follow) void scrollDown();
       });
@@ -266,156 +368,406 @@
           if (!messages.at(-1)?.content) messages.pop();
           try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
         }
-        if (!signal.aborted && stream === reply) { stream = undefined; phase = 'idle'; prompt.focus(); }
+        if (!signal.aborted && stream === reply) { stream = undefined; phase = 'idle'; prompt?.focus(); }
       }
+    }
+  }
+
+  /** Close the weights switcher on Escape or outside clicks without blocking other keys. */
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape' && weightsMenuOpen) {
+      event.preventDefault();
+      weightsMenuOpen = false;
+      prompt?.focus();
+    }
+  }
+
+  function handleWindowClick(event: MouseEvent) {
+    if (weightsMenuOpen && weightsMenuRef && !weightsMenuRef.contains(event.target as Node)) {
+      weightsMenuOpen = false;
     }
   }
 </script>
 
-<svelte:window onkeydown={e => { if (e.key === 'Escape' && rename === null) closeDrawer(); }} />
-<div class="layout">
-  {#if $sidebarOpen}
-    {#if narrow}<button class="backdrop" aria-label="Close conversations" onclick={closeDrawer}></button>{/if}
-    <aside aria-label="Conversations">
-      <button class="new" disabled={phase === 'saving' || phase === 'preparing' || phase === 'loading'} onclick={() => change('new')}>
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-          <line x1="8" y1="3" x2="8" y2="13" /><line x1="3" y1="8" x2="13" y2="8" />
+<svelte:window onkeydown={handleWindowKeydown} onclick={handleWindowClick} />
+
+{#snippet mobileAction()}
+  <button
+    class="mobile-new"
+    aria-label="New chat"
+    disabled={phase === 'saving' || phase === 'preparing' || phase === 'loading'}
+    onclick={() => change('new')}
+  >
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+      <line x1="8" y1="3" x2="8" y2="13" /><line x1="3" y1="8" x2="13" y2="8" />
+    </svg>
+  </button>
+{/snippet}
+
+{#snippet railBody()}
+  <div class="rail-controls">
+    <button
+      class="new"
+      disabled={phase === 'saving' || phase === 'preparing' || phase === 'loading'}
+      onclick={() => change('new')}
+    >
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <line x1="8" y1="3" x2="8" y2="13" /><line x1="3" y1="8" x2="13" y2="8" />
+      </svg>
+      New chat
+    </button>
+    {#if rows.length > 0}
+      <div class="filter">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5" /><line x1="10.5" y1="10.5" x2="14" y2="14" />
         </svg>
-        New chat
-      </button>
-      {#each rows as row, index (row.id)}
-        {#if index === 0 || bucket(rows[index - 1].updated_at) !== bucket(row.updated_at)}
-          <h2>{bucket(row.updated_at)}</h2>
-        {/if}
-        <div class:selected={row.id === id} class="row">
-          {#if row.id === id && rename !== null}
-            <form onsubmit={e => { e.preventDefault(); void change('rename'); }}>
-              <input aria-label="Conversation title" bind:this={renameInput} bind:value={rename}
-                onkeydown={e => { if (e.key === 'Escape') { e.stopPropagation(); rename = null; prompt.focus(); } }} />
-              <button class="save" disabled={phase === 'saving'}>Save</button>
-            </form>
-          {:else}
-            <a href={'/chat/' + encodeURIComponent(row.id)} aria-current={id === row.id ? 'page' : undefined}
-              onclick={closeDrawer}>{row.title}</a>
-            {#if id === row.id}
-              <div class="row-actions">
-                <button class="row-icon" disabled={phase !== 'idle'} aria-label="Rename conversation"
-                  onclick={async () => { rename = row.title; await tick(); renameInput?.select(); }}>
-                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M11.5 2.5l2 2-8 8H3.5v-2l8-8z" />
-                  </svg>
-                </button>
-                <button class="row-icon delete" disabled={!canChangeConversation} aria-label="Delete conversation" onclick={() => change('delete')}>
-                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" />
-                  </svg>
-                </button>
-              </div>
-            {/if}
-          {/if}
-        </div>
-      {/each}
-    </aside>
-  {/if}
-  <section aria-label="Chat" inert={narrow && $sidebarOpen}>
-    {#if narrow}
-      <div class="strip">
-        <button onclick={() => sidebarOpen.set(true)}>{activeTitle}</button>
-        <button disabled={phase === 'saving' || phase === 'preparing' || phase === 'loading'} onclick={() => change('new')}>+ New</button>
+        <input
+          aria-label="Filter conversations"
+          placeholder="Filter chats..."
+          bind:value={filter}
+          onkeydown={e => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              filter = '';
+              prompt?.focus();
+            }
+          }}
+        />
       </div>
     {/if}
-    <div class="thread" bind:this={thread}>
+  </div>
+
+  <div class="conversations" role="region" aria-label="Conversations">
+    {#each filteredRows as row, index (row.id)}
+      {#if index === 0 || bucket(filteredRows[index - 1].updated_at) !== bucket(row.updated_at)}
+        <h2>{bucket(row.updated_at)}</h2>
+      {/if}
+      <div
+        class:selected={row.id === id}
+        class="row"
+        role="group"
+        onpointerenter={() => { hoveredId = row.id; }}
+        onpointerleave={() => { if (hoveredId === row.id) hoveredId = ''; }}
+      >
+        {#if row.id === renameTargetId && rename !== null}
+          <form onsubmit={e => { e.preventDefault(); void change('rename', row.id); }}>
+            <input
+              aria-label="Conversation title"
+              bind:this={renameInput}
+              bind:value={rename}
+              onkeydown={e => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  rename = null;
+                  renameTargetId = '';
+                  prompt?.focus();
+                }
+              }}
+            />
+            <button class="save" disabled={phase === 'saving'}>Save</button>
+          </form>
+        {:else}
+          <a
+            href={'/chat/' + encodeURIComponent(row.id)}
+            aria-current={id === row.id ? 'page' : undefined}
+            onclick={closeNarrowDrawer}
+          >{row.title}</a>
+          {#if id === row.id || hoveredId === row.id}
+            <div class="row-actions">
+              <button
+                class="row-icon"
+                disabled={phase !== 'idle'}
+                aria-label="Rename conversation"
+                onclick={async () => {
+                  renameTargetId = row.id;
+                  rename = row.title;
+                  await tick();
+                  renameInput?.select();
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M11.5 2.5l2 2-8 8H3.5v-2l8-8z" />
+                </svg>
+              </button>
+              <button
+                class="row-icon delete"
+                disabled={!canChangeConversation}
+                aria-label="Delete conversation"
+                onclick={() => change('delete', row.id)}
+              >
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" />
+                </svg>
+              </button>
+            </div>
+          {/if}
+        {/if}
+      </div>
+    {/each}
+  </div>
+{/snippet}
+
+{#snippet composerBlock()}
+  <div class="composer">
+    <textarea
+      aria-label="Message"
+      placeholder="Type a prompt..."
+      rows="1"
+      readonly={phase === 'preparing'}
+      bind:value={draft}
+      bind:this={prompt}
+      onkeydown={e => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
+      }}
+    ></textarea>
+    <div class="composer-bar">
+      <button
+        type="button"
+        class="think"
+        aria-pressed={think}
+        disabled={savingThink || phase === 'loading' || phase === 'failed'}
+        onclick={toggleThink}
+      >
+        <i class:live={think}></i>Think
+      </button>
+
+      <div class="composer-right">
+        {#if weightsLabel}
+          <div class="weights-menu" bind:this={weightsMenuRef}>
+            <button
+              type="button"
+              class="weights-trigger"
+              class:open={weightsMenuOpen}
+              aria-haspopup="menu"
+              aria-expanded={weightsMenuOpen}
+              onclick={e => { e.stopPropagation(); weightsMenuOpen = !weightsMenuOpen; }}
+            >
+              <i class:live={health?.status === 'ready'}></i>
+              <span>{weightsLabel}</span>
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 4.5 6 7.5 9 4.5" />
+              </svg>
+            </button>
+
+            {#if weightsMenuOpen}
+              <div class="weights-popover" role="menu" aria-label="Switch weights">
+                {#each downloadedWeights as item (item.id)}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="pop-item"
+                    class:active={item.active}
+                    disabled={!!$weightPending[item.id]}
+                    onclick={() => switchWeight(item.variant)}
+                  >
+                    <i class:live={item.active}></i>
+                    <span class="pop-name">{item.label}</span>
+                    <span class="pop-size">{item.size}</span>
+                  </button>
+                {/each}
+                <div class="pop-footer" class:spaced={downloadedWeights.length > 0}>
+                  <a class="pop-link" href="/weights" onclick={() => { weightsMenuOpen = false; }}>
+                    Manage weights
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M6 3.5 10.5 8 6 12.5" />
+                    </svg>
+                  </a>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        {#if phase === 'preparing' || phase === 'streaming'}
+          <button type="button" class="stop" onclick={stop}>
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5" /></svg>
+            Stop
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="send"
+            disabled={!draft.trim() || phase !== 'idle' || savingThink}
+            onclick={send}
+          >
+            Send
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 12.5V3.5M4 7.5l4-4 4 4" />
+            </svg>
+          </button>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/snippet}
+
+<section class="chat-pane" class:empty-stage={emptyCanvas} aria-label="Chat">
+  {#if emptyCanvas}
+    <div class="centered-stage">
+      <div class="column centered-col">
+        {#if health?.status === 'unloaded'}
+          <div class="empty-action"><a class="open" href="/weights">Open Weights</a></div>
+        {/if}
+        {@render composerBlock()}
+      </div>
+    </div>
+  {:else}
+    <div class="thread" bind:this={thread} onscroll={handleThreadScroll}>
       <div class="column">
         {#if phase === 'loading'}<div role="status">Loading...</div>{/if}
         {#if health?.error}<div role="alert">{health.error}</div>{/if}
         {#if error}<div role="alert">{error}</div>{/if}
-        {#if phase === 'failed'}<button onclick={() => load(decodeURIComponent(location.pathname.split('/')[2] ?? ''), id)}>Retry</button>{/if}
-        {#if !messages.length && health?.status === 'unloaded'}
-          <div class="empty"><a class="open" href="/weights">Open Weights</a></div>
+        {#if phase === 'failed'}
+          <button class="retry" onclick={() => load(decodeURIComponent(location.pathname.split('/')[2] ?? ''), id)}>Retry</button>
         {/if}
         {#each messages as message, i (message)}
-          {#if message.role === 'user'}<div class="user">{message.content}</div>
-          {:else}<Reply content={message.content} live={phase === 'streaming' && i === messages.length - 1} />{/if}
+          {#if message.role === 'user'}
+            <div class="user">{message.content}</div>
+          {:else}
+            <Reply content={message.content} live={phase === 'streaming' && i === messages.length - 1} />
+          {/if}
         {/each}
       </div>
     </div>
-    <footer><div class="column">
-      <div class="composer">
-        <textarea aria-label="Message" placeholder="Type a prompt..." rows="1" readonly={phase === 'preparing'} bind:value={draft} bind:this={prompt}
-          onkeydown={e => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
-          }}></textarea>
-        <div class="composer-bar">
-          <button class="think" aria-pressed={think} disabled={savingThink || phase === 'loading' || phase === 'failed'}
-            onclick={toggleThink}><i class:live={think}></i>Think</button>
-          {#if phase === 'preparing' || phase === 'streaming'}
-            <button class="stop" onclick={stop}>
-              <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5" /></svg>
-              Stop
-            </button>
-          {:else}
-            <button class="send" disabled={!draft.trim() || phase !== 'idle' || savingThink} onclick={send}>Send</button>
-          {/if}
-        </div>
+
+    <footer>
+      <div class="column footer-col">
+        {#if awayFromBottom}
+          <button type="button" class="jump" aria-label="Scroll to bottom" onclick={() => scrollDown()}>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 3.5v9M4 8.5l4 4 4-4" />
+            </svg>
+          </button>
+        {/if}
+        {@render composerBlock()}
       </div>
-      {#if health?.weights_name.trim() && ['ready','loading'].includes(health.status)}
-        <a class="weights" href="/weights"><i class:live={health.status === 'ready'}></i>{health.status === 'ready' ? health.weights_name : 'Loading ' + health.weights_name + '...'}</a>
-      {/if}
-    </div></footer>
-  </section>
-</div>
+    </footer>
+  {/if}
+</section>
 
 <style>
-  .layout, section, aside { height: 100%; min-height: 0; }
-  .layout { position: relative; display: flex; font-size: var(--text-body); }
-  section { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); }
-  aside {
-    width: 260px;
-    flex: none;
-    padding: 14px 12px;
-    background: var(--surface);
-    border-top-right-radius: var(--card-radius);
-    overflow: auto;
+  .chat-pane {
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--canvas);
+    font-size: var(--text-body);
   }
-  button, .open, input {
-    background: var(--elevated);
-    color: var(--text);
+  .centered-stage {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 28px;
+  }
+  .centered-col {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .empty-action {
+    display: flex;
+    justify-content: center;
+  }
+
+  /* Sidebar controls rendered inside the root workspace rail slot */
+  .rail-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: none;
+  }
+  .mobile-new {
+    width: 32px;
+    height: 32px;
+    padding: 0;
     border: 0;
     border-radius: var(--control-radius);
-    padding: 6px 12px;
-    font-size: var(--text-meta);
+    background: var(--elevated);
+    color: var(--text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
-  button:hover:enabled, .open:hover { background: var(--selected); }
-  button:disabled { opacity: 0.45; cursor: default; }
-  a { color: inherit; text-decoration: none; }
+  .mobile-new:hover:enabled { background: var(--selected); }
+  .mobile-new:disabled { opacity: 0.45; cursor: default; }
+
   .new {
     width: 100%;
-    height: 38px;
+    height: 36px;
     padding: 0 12px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--elevated);
+    color: var(--text);
+    font-size: var(--text-meta);
     font-weight: 600;
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-bottom: 16px;
   }
-  h2, .weights { color: var(--muted); font-size: var(--text-meta); }
-  h2 { font-weight: 600; margin: 16px 10px 6px; }
-  h2:first-of-type { margin-top: 2px; }
-  .row, .row form, .row-actions, .strip, .composer-bar { display: flex; align-items: center; }
+  .new:hover:enabled { background: var(--selected); }
+  .new:disabled { opacity: 0.45; cursor: default; }
+
+  .filter {
+    height: 34px;
+    padding: 0 10px;
+    border-radius: var(--control-radius);
+    background: var(--canvas);
+    box-shadow: inset 0 0 0 1px var(--hairline);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted);
+  }
+  .filter:focus-within { box-shadow: inset 0 0 0 1px var(--hairline-focus); }
+  .filter input {
+    width: 100%;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: var(--text-meta);
+    padding: 0;
+  }
+  .filter input::placeholder { color: var(--muted); }
+  .filter input:focus-visible { outline: none; }
+
+  .conversations {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .conversations h2 {
+    color: var(--muted);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    margin: 14px 10px 4px;
+  }
+  .conversations h2:first-of-type { margin-top: 2px; }
+  .row, .row form, .row-actions { display: flex; align-items: center; }
   .row {
     height: 36px;
+    flex: none;
     border-radius: var(--control-radius);
     padding: 0 6px 0 10px;
     gap: 4px;
     font-size: var(--text-meta);
     color: var(--muted);
   }
-  .row:hover { background: var(--elevated); color: var(--text); }
-  .row.selected { background: var(--elevated); color: var(--text); }
+  .row:hover, .row.selected { background: var(--elevated); color: var(--text); }
   .row a {
     flex: 1;
     min-width: 0;
     padding: 6px 0;
+    color: inherit;
+    text-decoration: none;
     text-overflow: ellipsis;
     white-space: nowrap;
     overflow: hidden;
@@ -423,9 +775,10 @@
   .row.selected a { font-weight: 600; }
   .row-actions { gap: 2px; flex: none; }
   .row-icon {
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     padding: 0;
+    border: 0;
     border-radius: 6px;
     background: transparent;
     color: var(--muted);
@@ -434,27 +787,48 @@
     justify-content: center;
   }
   .row-icon:hover:enabled { background: var(--surface); color: var(--text); }
-  .delete:disabled { background: transparent; opacity: 0.4; }
+  .row-icon:disabled { opacity: 0.4; cursor: default; }
   .row form { gap: 6px; min-width: 0; width: 100%; }
-  .row input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; background: var(--canvas); box-shadow: inset 0 0 0 1px var(--hairline-focus); }
-  .row .save { height: 28px; padding: 0 10px; font-weight: 600; background: var(--text); color: var(--canvas); }
-  .strip { gap: 10px; padding: 4px 14px 10px; }
-  .strip button { min-height: 32px; font-weight: 600; white-space: nowrap; }
-  .strip button:first-child {
+  .row input {
     flex: 1;
     min-width: 0;
-    text-align: left;
-    background: var(--surface);
-    color: var(--muted);
-    text-overflow: ellipsis;
-    overflow: hidden;
+    height: 28px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--canvas);
+    color: var(--text);
+    font-size: var(--text-meta);
+    box-shadow: inset 0 0 0 1px var(--hairline-focus);
   }
-  .thread { flex: 1; overflow: auto; padding: 24px 28px 16px; }
+  .row .save {
+    height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--control-radius);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    background: var(--text);
+    color: var(--canvas);
+  }
+
+  /* Thread and messages */
+  .thread { flex: 1; min-height: 0; overflow: auto; padding: 28px 28px 20px; }
   .column { max-width: 740px; margin: 0 auto; width: 100%; }
-  .thread .column { display: flex; align-items: flex-start; flex-direction: column; gap: 28px; }
-  .empty { width: 100%; padding-top: 48px; display: flex; justify-content: center; }
+  .thread .column { display: flex; align-items: flex-start; flex-direction: column; gap: 24px; }
+  .open, .retry {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: var(--control-radius);
+    font-size: var(--text-meta);
+    text-decoration: none;
+  }
   .open { background: var(--text); color: var(--canvas); font-weight: 700; padding: 9px 18px; }
   .open:hover { background: #ffffff; }
+  .retry { background: var(--elevated); color: var(--text); font-weight: 600; padding: 7px 14px; }
+  .retry:hover { background: var(--selected); }
   [role=alert] { width: 100%; background: var(--surface); border-radius: var(--card-radius); padding: 12px 16px; }
   .user {
     align-self: flex-end;
@@ -466,8 +840,35 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-  footer { padding: 8px 28px 16px; }
+
+  /* Docked composer, jump button, and inline weights switcher */
+  footer {
+    flex: none;
+    padding: 8px 28px 18px;
+    background: linear-gradient(to top, var(--canvas) 78%, transparent);
+  }
+  .footer-col { position: relative; }
+  .jump {
+    position: absolute;
+    left: 50%;
+    top: -42px;
+    transform: translateX(-50%);
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--hairline-focus);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .jump:hover { background: var(--elevated); }
+
   .composer {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -491,39 +892,97 @@
   }
   textarea::placeholder { color: var(--muted); }
   textarea:focus-visible { outline: none; }
-  .composer-bar { justify-content: space-between; gap: 10px; }
-  .think, .stop, .send {
+
+  .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .composer-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .think, .stop, .send, .weights-trigger {
+    border: 0;
+    border-radius: var(--control-radius);
+    font-size: var(--text-meta);
+    font-weight: 600;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 7px;
-    font-weight: 600;
-  }
-  .think { height: 32px; padding: 0 12px; background: transparent; color: var(--muted); }
-  .think:hover:enabled { background: var(--elevated); color: var(--text); }
-  .think[aria-pressed=true] { background: var(--elevated); color: var(--text); }
-  .stop { height: 34px; padding: 0 14px; background: var(--elevated); color: var(--text); }
-  .send { height: 34px; padding: 0 16px; background: var(--text); color: var(--canvas); font-weight: 700; }
-  .send:hover:enabled { background: #ffffff; }
-  .send:disabled { background: var(--elevated); color: var(--muted); opacity: 1; }
-  .weights {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    max-width: 100%;
-    margin: 9px 0 0 6px;
-    overflow: hidden;
-    text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .weights:hover { color: var(--text); }
+  .think { height: 32px; padding: 0 11px; background: transparent; color: var(--muted); }
+  .think:hover:enabled, .think[aria-pressed=true] { background: var(--elevated); color: var(--text); }
+  .think:disabled { opacity: 0.45; cursor: default; }
+
+  .weights-menu { min-width: 0; }
+  .weights-trigger {
+    height: 32px;
+    padding: 0 10px;
+    background: transparent;
+    color: var(--muted);
+    max-width: 260px;
+  }
+  .weights-trigger span { overflow: hidden; text-overflow: ellipsis; }
+  .weights-trigger:hover, .weights-trigger.open { background: var(--elevated); color: var(--text); }
+
+  .weights-popover {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 8px);
+    width: 296px;
+    max-width: calc(100vw - 32px);
+    background: var(--surface);
+    border-radius: var(--card-radius);
+    box-shadow: inset 0 0 0 1px var(--hairline-focus), 0 16px 40px rgba(0, 0, 0, 0.65);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    z-index: 15;
+  }
+  .pop-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: transparent;
+    color: var(--muted);
+    font-size: var(--text-meta);
+    text-align: left;
+  }
+  .pop-item:hover:enabled, .pop-item.active { background: var(--elevated); color: var(--text); }
+  .pop-item.active { font-weight: 600; }
+  .pop-item:disabled { opacity: 0.5; cursor: wait; }
+  .pop-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+  .pop-size { font-variant-numeric: tabular-nums; color: var(--muted); flex: none; }
+  .pop-footer.spaced { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--hairline); }
+  .pop-link {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-radius: var(--control-radius);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    color: var(--muted);
+    text-decoration: none;
+  }
+  .pop-link:hover { background: var(--elevated); color: var(--text); }
+
+  .stop { height: 34px; padding: 0 14px; background: var(--elevated); color: var(--text); }
+  .stop:hover { background: var(--selected); }
+  .send { height: 34px; padding: 0 14px; background: var(--text); color: var(--canvas); font-weight: 700; }
+  .send:hover:enabled { background: #ffffff; }
+  .send:disabled { background: var(--elevated); color: var(--muted); opacity: 1; cursor: default; }
+
   i { display: inline-block; background: var(--muted); width: 6px; height: 6px; border-radius: var(--round-radius); flex: none; }
   i.live { background: var(--live); }
+
   @media (width < 760px) {
-    aside { position: absolute; z-index: 2; width: min(276px, 85%); border-top-right-radius: var(--card-radius); }
-    .backdrop { position: absolute; inset: 0; z-index: 1; background: rgba(0, 0, 0, 0.65); border-radius: 0; padding: 0; }
-    .thread { padding: 14px 14px 12px; }
+    .centered-stage { padding: 14px; }
+    .thread { padding: 12px 14px 14px; }
+    .thread .column { gap: 18px; }
     .user { max-width: 86%; padding: 10px 14px; }
     footer { padding: 6px 14px 14px; }
+    .weights-trigger { max-width: 170px; }
   }
 </style>

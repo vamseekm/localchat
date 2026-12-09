@@ -1,34 +1,55 @@
+<!-- Settings manages startup auto-load, generation defaults, and read-only storage info. -->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { requestJson } from '$lib/shared/api.js';
+  import { copyText } from '$lib/shared/clipboard';
   import { defaults, ordered, step } from '$lib/settings/editor.js';
   import type { Settings } from '$lib/settings/types';
 
   type Toggle = 'auto_load_last_weights' | 'enable_thinking';
-  type Weight = {name: string, variants: {id: string, quantization: string, download: {state: string}}[]};
-  const ranges = [{field: 'temperature', label: 'Temperature'}, {field: 'top_p', label: 'Top-p'}] as const;
-  let draft = $state({...defaults});
+  type Weight = { name: string; variants: { id: string; quantization: string; download: { state: string } }[] };
+  const ranges = [
+    { field: 'temperature', label: 'Temperature', min: 0, max: 2, inc: 0.1 },
+    { field: 'top_p', label: 'Top-p', min: 0.1, max: 1, inc: 0.05 }
+  ] as const;
+
+  let draft = $state({ ...defaults });
   let stored = $state<Settings>();
   let catalog = $state<Weight[]>([]);
   let status = $state<'loading' | 'failed' | 'clean' | 'saving' | 'saved' | 'dirty'>('loading');
   let revision = 0;
   let error = $state('');
+  let copiedPath = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+
   let busy = $derived(!stored || status === 'saving');
   let active = $derived.by(() => {
     const id = stored?.active_weight_id;
     if (!id) return '';
     for (const weights of catalog) {
       const variant = weights.variants.find(v => v.id === id);
-      if (variant) return [weights.name, variant.quantization.trim(), variant.download.state === 'downloaded' ? '' : 'Not downloaded'].filter(Boolean).join(' · ');
+      if (variant) {
+        return [
+          weights.name,
+          variant.quantization.trim(),
+          variant.download.state === 'downloaded' ? '' : 'Not downloaded'
+        ].filter(Boolean).join(' · ');
+      }
     }
     return id;
   });
 
   function fields(s: Settings) {
-    return {auto_load_last_weights: s.auto_load_last_weights, enable_thinking: s.enable_thinking,
-      temperature: s.temperature, top_p: s.top_p, system_prompt: s.system_prompt ?? ''};
+    return {
+      auto_load_last_weights: s.auto_load_last_weights,
+      enable_thinking: s.enable_thinking,
+      temperature: s.temperature,
+      top_p: s.top_p,
+      system_prompt: s.system_prompt ?? ''
+    };
   }
 
+  /** Fetch persisted settings through the shared serialization queue. */
   async function read() {
     status = 'loading';
     error = '';
@@ -47,28 +68,35 @@
   onMount(() => {
     const controller = new AbortController();
     read();
-    requestJson<{weights: Weight[]}>('/api/weights', {signal: controller.signal})
+    requestJson<{ weights: Weight[] }>('/api/weights', { signal: controller.signal })
       .then(response => { catalog = response?.weights ?? []; })
       .catch(() => {}); // Use the saved ID when the catalog is unavailable.
     return () => controller.abort();
   });
+
+  onDestroy(() => clearTimeout(copyTimer));
 
   function edit() {
     revision++;
     if (status !== 'saving') status = 'dirty';
   }
 
+  /** Persist a single switch change or the full generation form cleanly. */
   async function persist(toggle?: Toggle, reset = false) {
     if (busy || !stored) return;
     const wasDirty = status === 'dirty';
     const submitted = revision;
-    if (reset) draft = {...defaults};
+    if (reset) draft = { ...defaults };
     if (toggle) draft[toggle] = !draft[toggle];
-    const patch = toggle ? {[toggle]: draft[toggle]} : {...draft, system_prompt: draft.system_prompt.trim() || null};
+    const patch = toggle
+      ? { [toggle]: draft[toggle] }
+      : { ...draft, system_prompt: draft.system_prompt.trim() || null };
     status = 'saving';
     error = '';
     try {
-      const response: Settings | undefined = await ordered(() => requestJson('/api/settings', {method: 'PATCH', body: patch}));
+      const response: Settings | undefined = await ordered(() =>
+        requestJson('/api/settings', { method: 'PATCH', body: patch })
+      );
       if (!response) throw new Error('Empty settings response');
       stored = response;
       if (toggle) draft[toggle] = response[toggle];
@@ -80,66 +108,152 @@
       status = !toggle || wasDirty || revision !== submitted ? 'dirty' : 'clean';
     }
   }
+
+  /** Compute percentage fill along a range track for visual progress alignment. */
+  function fillPercent(value: number, min: number, max: number) {
+    return `${Math.round(((value - min) / (max - min)) * 100)}%`;
+  }
+
+  /** Copy the read-only SQLite database path with transient confirmation. */
+  async function copyStoragePath() {
+    const path = stored?.storage_path;
+    if (!path || !(await copyText(path))) return;
+    copiedPath = true;
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { copiedPath = false; }, 1500);
+  }
 </script>
 
 {#snippet toggle(field: Toggle, label: string)}
   <div class="row">
     <strong>{label}</strong>
-    <button type="button" role="switch" aria-label={label} aria-checked={draft[field]} disabled={busy}
-      onclick={() => persist(field)}><span></span></button>
+    <button
+      type="button"
+      role="switch"
+      aria-label={label}
+      aria-checked={draft[field]}
+      disabled={busy}
+      onclick={() => persist(field)}
+    ><span></span></button>
   </div>
 {/snippet}
 
 <div class="page">
   <h1>Settings</h1>
-  {#if error}<div role="alert">{error} {#if status === 'failed'}<button onclick={read}>Retry</button>{/if}</div>{/if}
+  {#if error}
+    <div role="alert">{error} {#if status === 'failed'}<button onclick={read}>Retry</button>{/if}</div>
+  {/if}
+
   <section aria-label="Startup">
+    <h2>Startup</h2>
     {@render toggle('auto_load_last_weights', 'Auto-load last weights')}
-    {#if active}<div class="row inset"><span>Last active</span><strong>{active}</strong></div>{/if}
+    {#if active}
+      <div class="row">
+        <span class="muted">Last active</span>
+        <strong class="meta-val">{active}</strong>
+      </div>
+    {/if}
   </section>
-  <form onsubmit={event => {event.preventDefault(); persist();}}>
+
+  <form onsubmit={event => { event.preventDefault(); persist(); }}>
     <h2>Generation</h2>
-    <div class="inset">{@render toggle('enable_thinking', 'Enable thinking')}</div>
-    <label>System prompt
-      <input placeholder="System prompt..." disabled={!stored} value={draft.system_prompt}
-        oninput={event => {draft.system_prompt = event.currentTarget.value; edit();}} />
+    {@render toggle('enable_thinking', 'Enable thinking')}
+
+    <label class="prompt-field">
+      System prompt
+      <textarea
+        placeholder="System prompt..."
+        rows="3"
+        disabled={!stored}
+        value={draft.system_prompt}
+        oninput={event => { draft.system_prompt = event.currentTarget.value; edit(); }}
+        onkeydown={event => {
+          if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+            event.preventDefault();
+            void persist();
+          }
+        }}
+      ></textarea>
     </label>
+
     <div class="ranges">
-      {#each ranges as {field, label}}
-        <div class="row inset">
-          <strong>{label}</strong>
-          <div class="steps">
-            <button type="button" aria-label={'Decrease ' + label} disabled={!stored}
-              onclick={() => {draft[field] = step(field, draft[field], -1); edit();}}>−</button>
+      {#each ranges as { field, label, min, max, inc }}
+        <div class="slider-box">
+          <div class="row">
+            <strong>{label}</strong>
             <output aria-label={label}>{draft[field].toFixed(2)}</output>
-            <button type="button" aria-label={'Increase ' + label} disabled={!stored}
-              onclick={() => {draft[field] = step(field, draft[field], 1); edit();}}>+</button>
+          </div>
+          <div class="slider-controls">
+            <button
+              type="button"
+              class="step"
+              aria-label={'Decrease ' + label}
+              disabled={!stored}
+              onclick={() => { draft[field] = step(field, draft[field], -1); edit(); }}
+            >−</button>
+            <input
+              type="range"
+              aria-label={label + ' slider'}
+              min={min}
+              max={max}
+              step={inc}
+              disabled={!stored}
+              value={draft[field]}
+              style:--pct={fillPercent(draft[field], min, max)}
+              oninput={event => {
+                draft[field] = Number(event.currentTarget.value);
+                edit();
+              }}
+            />
+            <button
+              type="button"
+              class="step"
+              aria-label={'Increase ' + label}
+              disabled={!stored}
+              onclick={() => { draft[field] = step(field, draft[field], 1); edit(); }}
+            >+</button>
           </div>
         </div>
       {/each}
     </div>
+
     <div class="row">
-      <div class="steps"><button class="primary" disabled={busy}>Save</button>
-        <button type="button" disabled={busy} onclick={() => persist(undefined, true)}>Reset</button></div>
-      <span role="status" class:saved={status === 'saved'}>{status === 'dirty' ? 'Unsaved' : status === 'saving' ? 'Saving...' : status === 'saved' ? 'Saved' : ''}</span>
+      <div class="actions">
+        <button class="primary" disabled={busy}>Save</button>
+        <button type="button" disabled={busy} onclick={() => persist(undefined, true)}>Reset</button>
+      </div>
+      <span role="status" class:saved={status === 'saved'}>
+        {status === 'dirty' ? 'Unsaved' : status === 'saving' ? 'Saving...' : status === 'saved' ? 'Saved' : ''}
+      </span>
     </div>
   </form>
-  <section><h2>Storage</h2><div class="row storage"><span>Database</span>
-    <span>{stored?.storage_path ?? (status === 'failed' ? 'Unavailable' : 'Loading...')}</span></div></section>
+
+  <section aria-label="Storage">
+    <h2>Storage</h2>
+    <div class="row storage">
+      <span class="muted">Database</span>
+      <div class="storage-right">
+        <span class="storage-path">{stored?.storage_path ?? (status === 'failed' ? 'Unavailable' : 'Loading...')}</span>
+        {#if stored?.storage_path}
+          <button type="button" class="copy" onclick={copyStoragePath}>{copiedPath ? 'Copied' : 'Copy'}</button>
+        {/if}
+      </div>
+    </div>
+  </section>
 </div>
 
 <style>
   .page {
-    max-width: 720px;
+    max-width: 700px;
     margin: 0 auto;
-    padding: 18px 24px 44px;
+    padding: 28px 32px 44px;
     display: grid;
     gap: 16px;
     font-size: var(--text-body);
   }
   h1, h2 { margin: 0; }
-  h1 { font-size: var(--text-title); font-weight: 700; letter-spacing: -0.02em; margin-bottom: 2px; }
-  h2 { font-size: var(--text-heading); font-weight: 700; letter-spacing: -0.01em; }
+  h1 { font-size: var(--text-title); font-weight: 700; letter-spacing: -0.025em; margin-bottom: 2px; }
+  h2 { font-size: var(--text-heading); font-weight: 700; letter-spacing: -0.015em; }
   section, form {
     min-width: 0;
     display: grid;
@@ -157,36 +271,94 @@
     justify-content: space-between;
     gap: 12px;
   }
-  .row, .steps { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .row, .actions, .slider-controls { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
   .row { flex-wrap: wrap; overflow-wrap: anywhere; }
-  .inset { padding: 12px 14px; border-radius: var(--control-radius); background: var(--canvas); }
+  .muted { font-size: var(--text-meta); color: var(--muted); }
+  .meta-val { font-size: var(--text-meta); font-weight: 600; }
+
+  .prompt-field {
+    display: grid;
+    gap: 8px;
+    font-weight: 600;
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+  textarea {
+    width: 100%;
+    min-height: 84px;
+    max-height: 220px;
+    field-sizing: content;
+    resize: none;
+    padding: 11px 13px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--canvas);
+    color: var(--text);
+    font-size: var(--text-body);
+    font-weight: 400;
+    line-height: 1.55;
+    box-shadow: inset 0 0 0 1px var(--hairline);
+  }
+  textarea::placeholder { color: var(--muted); }
+  textarea:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--hairline-focus); }
+
   .ranges { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
-  label { display: grid; gap: 8px; font-weight: 600; font-size: var(--text-meta); color: var(--muted); }
-  button, input {
+  .slider-box {
+    background: var(--surface-deep);
+    border-radius: var(--control-radius);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  output { min-width: 38px; text-align: right; font-variant-numeric: tabular-nums; font-size: var(--text-body); font-weight: 700; }
+
+  button {
     border: 0;
     border-radius: var(--control-radius);
     color: var(--text);
     background: var(--elevated);
     font-size: var(--text-meta);
+    height: 34px;
+    padding: 0 14px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
-  button { height: 34px; padding: 0 14px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
-  .ranges .steps button { width: 30px; height: 30px; padding: 0; }
-  input {
-    width: 100%;
-    height: 40px;
-    padding: 0 12px;
-    background: var(--canvas);
-    font-size: var(--text-body);
-    font-weight: 400;
-    box-shadow: inset 0 0 0 1px var(--hairline);
-  }
-  input::placeholder { color: var(--muted); }
-  input:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--hairline-focus); }
   button:hover:enabled { background: var(--selected); }
   button:disabled { opacity: 0.45; cursor: default; }
+  .step { width: 28px; height: 28px; padding: 0; border-radius: 7px; flex: none; font-size: var(--text-body); }
+  .copy { height: 30px; padding: 0 11px; flex: none; }
   .primary { background: var(--text); color: var(--canvas); font-weight: 700; }
   .primary:hover:enabled { background: #ffffff; }
-  output { min-width: 38px; text-align: center; font-variant-numeric: tabular-nums; font-size: var(--text-body); font-weight: 600; }
+
+  input[type=range] {
+    appearance: none;
+    flex: 1;
+    min-width: 0;
+    height: 4px;
+    border-radius: 3px;
+    background: linear-gradient(to right, var(--text) 0%, var(--text) var(--pct), var(--elevated) var(--pct), var(--elevated) 100%);
+    cursor: pointer;
+  }
+  input[type=range]:disabled { opacity: 0.45; cursor: default; }
+  input[type=range]::-webkit-slider-thumb {
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: var(--round-radius);
+    background: var(--text);
+    border: 0;
+  }
+  input[type=range]::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: var(--round-radius);
+    background: var(--text);
+    border: 0;
+  }
+
   [role=switch] {
     width: 38px;
     height: 22px;
@@ -205,7 +377,10 @@
   [aria-checked=true] { background: var(--text); }
   [aria-checked=true]:hover:enabled { background: #ffffff; }
   [aria-checked=true] span { margin-left: auto; background: var(--canvas); }
-  .storage, [role=status] { font-size: var(--text-meta); color: var(--muted); }
+
+  .storage-right { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; }
+  .storage-path { font-size: var(--text-meta); color: var(--muted); overflow-wrap: anywhere; }
+  [role=status] { font-size: var(--text-meta); color: var(--muted); }
   .saved::before {
     content: '';
     display: inline-block;
@@ -215,6 +390,7 @@
     border-radius: var(--round-radius);
     background: var(--live);
   }
+
   @media (width < 760px) {
     .page { padding: 14px 14px 32px; }
     section, form { padding: 14px; }
