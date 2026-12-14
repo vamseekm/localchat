@@ -5,9 +5,31 @@
   import { parseReply } from './protocol.js';
   import { parseMarkdown, type InlineRun } from './markdown.js';
 
-  let { content, live }: { content: string; live: boolean } = $props();
+  type WebSource = { title: string; url: string; snippet?: string };
+  type ResearchStatus = { phase: string; detail: string };
+
+  let {
+    content,
+    live,
+    sources = [],
+    researchStatus = null
+  }: {
+    content: string;
+    live: boolean;
+    sources?: WebSource[];
+    researchStatus?: ResearchStatus | null;
+  } = $props();
   let parsed = $derived(parseReply(content));
   let blocks = $derived(parseMarkdown(parsed.answer));
+  let safeSources = $derived(
+    sources.filter(s => /^https?:\/\//i.test(s.url))
+  );
+  let statusText = $derived.by(() => {
+    if (!researchStatus) return '';
+    if (researchStatus.phase === 'searching') return `Searching: ${researchStatus.detail}`;
+    if (researchStatus.phase === 'reading') return `Reading: ${researchStatus.detail}`;
+    return researchStatus.detail;
+  });
   let expanded = $state(false);
   let height = $state(0);
   let clipped = $derived(height > 60);
@@ -56,6 +78,13 @@
 {/snippet}
 
 <div class="reply">
+  {#if live && statusText}
+    <div class="research-live" role="status">
+      <i class="live"></i>
+      <span>{statusText}</span>
+    </div>
+  {/if}
+
   {#if parsed.thinking || (live && parsed.open)}
     <div class="thought">
       <button
@@ -137,10 +166,26 @@
           <hr />
         {/if}
       {/each}
-    {:else if live && !parsed.thinking && !parsed.open}
+    {:else if live && !parsed.thinking && !parsed.open && !statusText}
       <p>...</p>
     {/if}
   </div>
+
+  {#if safeSources.length && (!live || parsed.answer)}
+    <div class="sources" aria-label="Sources">
+      <div class="sources-title">Sources</div>
+      <ol class="sources-list">
+        {#each safeSources as source, idx}
+          <li>
+            <a href={source.url} target="_blank" rel="noreferrer">
+              <span class="source-idx">{idx + 1}</span>
+              <span class="source-name">{source.title || source.url}</span>
+            </a>
+          </li>
+        {/each}
+      </ol>
+    </div>
+  {/if}
 
   {#if !live && parsed.answer}
     <div class="reply-actions">
@@ -154,6 +199,56 @@
 
 <style>
   .reply { width: 100%; display: flex; flex-direction: column; gap: 10px; }
+  .research-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 24px;
+    font-size: var(--text-meta);
+    font-weight: 600;
+    color: var(--muted);
+    max-width: 100%;
+  }
+  .research-live span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sources {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .sources-title {
+    font-size: var(--text-meta);
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .sources-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .sources-list a {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 260px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--control-radius);
+    background: var(--surface);
+    color: var(--text);
+    font-size: var(--text-meta);
+    text-decoration: none;
+  }
+  .sources-list a:hover { background: var(--elevated); }
+  .source-idx { color: var(--muted); font-weight: 600; flex: none; }
+  .source-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .thought { display: flex; flex-direction: column; gap: 4px; margin-bottom: 2px; font-size: var(--text-meta); color: var(--muted); }
   .heading {
     display: inline-flex;

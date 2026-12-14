@@ -11,7 +11,9 @@ All `lib.rs` and `mod.rs` files are pure facades exporting only types and module
 | `crates/storage` | Async SQLite (`diesel` + `diesel-async`) settings, conversations, soft deletes | `tests/storage` (`storage-tests`) |
 | `crates/weights` | Hugging Face catalog (`hf-hub 1.0` + Xet) and local GGUF cache manager | `tests/weights` (`weights-tests`) |
 | `crates/inference` | Embedded GGUF (`llama-cpp-2`) inference engine (`LlamaCppEngine`) | `tests/inference` (`inference-tests`) |
-| `crates/api` | Pure Axum HTTP/SSE adapter wiring routes to `storage`, `weights`, and `inference` | `tests/api` (`api-tests`) |
+| `crates/research` | DuckDuckGo web search and SSRF-guarded page reading | `tests/research` (`research-tests`) |
+| `crates/tools` | Reusable LLM `Tool` trait, `ToolRegistry`, `ToolPrompt`, and `WebSearchTool` | `tests/tools` (`tools-tests`) |
+| `crates/api` | Pure Axum HTTP/SSE adapter wiring routes to `storage`, `weights`, `inference`, and `tools` | `tests/api` (`api-tests`) |
 | `crates/backend` | Self-contained server binary + embedded static web assets (`WebAssets`) | `tests/backend` (`backend-tests`) |
 | `web/` | SvelteKit browser application | `web/tests/` |
 
@@ -42,6 +44,8 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
   - `cargo test -p storage-tests`
   - `cargo test -p weights-tests`
   - `cargo test -p inference-tests`
+  - `cargo test -p research-tests`
+  - `cargo test -p tools-tests`
   - `cargo test -p api-tests`
   - `cargo test -p backend-tests`
   - `just web-test`

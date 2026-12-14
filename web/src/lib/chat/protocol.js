@@ -25,9 +25,11 @@ export function parseReply(raw) {
   return { thinking: '', answer: open ? '' : raw, open };
 }
 
-/** Deliver token events until done. Reject malformed or interrupted replies.
- * @param {Response} response @param {(token: string) => void} append */
-export async function readReply(response, append) {
+/** Deliver token and optional research events until done. Reject malformed or interrupted replies.
+ * @param {Response} response
+ * @param {(token: string) => void} append
+ * @param {(event: { type: 'status', status: { phase: string, detail: string } } | { type: 'sources', sources: { title: string, url: string, snippet?: string }[] }) => void} [onResearch] */
+export async function readReply(response, append, onResearch) {
   if (!response.ok) throw new Error(await response.text() || response.statusText);
   if (!response.body) throw new Error('Missing reply stream.');
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -44,6 +46,14 @@ export async function readReply(response, append) {
         const event = JSON.parse(data);
         if (event.type === 'done') return;
         if (event.type === 'error') throw new Error(event.data);
+        if (event.type === 'research_status' && event.data && typeof event.data.phase === 'string') {
+          onResearch?.({ type: 'status', status: event.data });
+          continue;
+        }
+        if (event.type === 'sources' && Array.isArray(event.data)) {
+          onResearch?.({ type: 'sources', sources: event.data });
+          continue;
+        }
         if (event.type !== 'token' || typeof event.data !== 'string') throw new Error('Invalid stream event.');
         append(event.data);
       }

@@ -8,6 +8,7 @@ use axum::{
 };
 use inference::{InferenceEngine, LlamaCppEngine};
 use storage::Storage;
+use tools::ToolRegistry;
 use weights::WeightStore;
 
 use crate::{
@@ -50,11 +51,15 @@ impl ApiServer {
         let weights = config
             .weights
             .unwrap_or_else(|| Arc::new(WeightStore::default()));
+        let tools = config
+            .tools
+            .unwrap_or_else(|| Arc::new(ToolRegistry::with_default_web_research()));
 
         let state = Arc::new(AppState {
             engine,
             weights,
             storage,
+            tools,
         });
         let restore_state = Arc::clone(&state);
 

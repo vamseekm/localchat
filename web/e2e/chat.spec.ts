@@ -227,3 +227,64 @@ for (const destination of ['empty', 'existing'] as const) {
     }
   });
 }
+
+test('Web toggle defaults on, persists changes, and reply renders cited sources', async ({ page }) => {
+  let webEnabled = true;
+  const chat = { id: 'web-chat', title: 'New chat', updated_at: 1, messages: [] as unknown[] };
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/settings') {
+      if (request.method() === 'PATCH') {
+        const body = request.postDataJSON();
+        if (typeof body.enable_web_search === 'boolean') webEnabled = body.enable_web_search;
+      }
+      await route.fulfill({
+        json: { active_conversation_id: chat.id, enable_thinking: true, enable_web_search: webEnabled }
+      });
+    } else if (path === '/api/settings/selection-tickets') {
+      await route.fulfill({ json: 1 });
+    } else if (path === '/api/conversations') {
+      await route.fulfill({ json: [chat] });
+    } else if (path === `/api/conversations/${chat.id}`) {
+      await route.fulfill({ json: chat });
+    } else if (path === `/api/conversations/${chat.id}/messages`) {
+      const sources = [{ title: 'Rust Docs', url: 'https://doc.rust-lang.org' }];
+      chat.messages = [
+        { role: 'user', content: 'What is Rust?' },
+        { role: 'assistant', content: 'Rust is a systems language [1].', sources }
+      ];
+      await route.fulfill({
+        contentType: 'text/event-stream',
+        body: [
+          'data: {"type":"research_status","data":{"phase":"searching","detail":"what is rust"}}',
+          `data: ${JSON.stringify({ type: 'sources', data: sources })}`,
+          'data: {"type":"token","data":"Rust is a systems language [1]."}',
+          'data: {"type":"done"}'
+        ].join('\n\n') + '\n\n'
+      });
+    } else if (path === '/api/weights/status') {
+      await route.fulfill({ json: { status: 'ready', weights_name: 'Test Weights' } });
+    } else {
+      await route.fulfill({ json: { weights: [] } });
+    }
+  });
+
+  await page.goto(`/chat/${chat.id}`);
+  const webBtn = page.getByRole('button', { name: 'Web', exact: true });
+  await expect(webBtn).toHaveAttribute('aria-pressed', 'true');
+  await webBtn.click();
+  await expect(webBtn).toHaveAttribute('aria-pressed', 'false');
+  await webBtn.click();
+  await expect(webBtn).toHaveAttribute('aria-pressed', 'true');
+
+  await page.getByRole('textbox', { name: 'Message' }).fill('What is Rust?');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('Rust is a systems language [1].')).toBeVisible();
+  const sourceLink = page.getByRole('link', { name: /Rust Docs/ });
+  await expect(sourceLink).toHaveAttribute('href', 'https://doc.rust-lang.org');
+
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Web', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('link', { name: /Rust Docs/ })).toBeVisible();
+});

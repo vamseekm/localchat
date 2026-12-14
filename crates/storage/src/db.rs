@@ -9,7 +9,9 @@ use diesel::sqlite::SqliteConnection;
 use diesel_async::RunQueryDsl;
 use diesel_async::sync_connection_wrapper::SyncConnectionWrapper;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
-use protocol::{DEFAULT_ENABLE_THINKING, DEFAULT_TEMPERATURE, DEFAULT_TOP_P};
+use protocol::{
+    DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+};
 
 use crate::{error::StorageError, models::SettingsRow, schema::settings};
 
@@ -87,6 +89,7 @@ pub(crate) async fn open_and_initialize(db_url: String) -> Result<AsyncSqliteCon
         enable_thinking: DEFAULT_ENABLE_THINKING,
         applied_selection_ticket: 0,
         issued_selection_ticket: 0,
+        enable_web_search: DEFAULT_ENABLE_WEB_SEARCH,
     };
     diesel::insert_into(settings::table)
         .values(&defaults)

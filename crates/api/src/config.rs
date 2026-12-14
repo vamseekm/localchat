@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use inference::InferenceEngine;
 use storage::Storage;
+use tools::ToolRegistry;
 use weights::WeightStore;
 
 /// Storage backend selected for [`ApiConfig`].
@@ -21,6 +22,7 @@ pub(crate) enum StorageSource {
 pub struct ApiConfig {
     pub(crate) weights: Option<Arc<WeightStore>>,
     pub(crate) engine: Option<Arc<dyn InferenceEngine>>,
+    pub(crate) tools: Option<Arc<ToolRegistry>>,
     pub(crate) storage_source: StorageSource,
 }
 
@@ -45,7 +47,7 @@ impl ApiConfig {
         self
     }
 
-    /// Supplies a custom [`Storage`] instance directly (for tests or custom lifecycle management).
+    /// Supplies a custom [`Storage`] instance directly.
     pub fn with_storage(mut self, storage: Arc<Storage>) -> Self {
         self.storage_source = StorageSource::Custom(storage);
         self
@@ -61,6 +63,13 @@ impl ApiConfig {
     /// [`inference::LlamaCppEngine`].
     pub fn with_engine(mut self, engine: Arc<dyn InferenceEngine>) -> Self {
         self.engine = Some(engine);
+        self
+    }
+
+    /// Supplies a custom [`ToolRegistry`] instead of constructing
+    /// [`ToolRegistry::with_default_web_research`].
+    pub fn with_tools(mut self, tools: Arc<ToolRegistry>) -> Self {
+        self.tools = Some(tools);
         self
     }
 }

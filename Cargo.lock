@@ -94,6 +94,7 @@ dependencies = [
  "serde",
  "serde_json",
  "storage",
+ "tools",
  "weights",
 ]
 
@@ -108,10 +109,12 @@ dependencies = [
  "inference",
  "protocol",
  "reqwest 0.12.28",
+ "research",
  "serde_json",
  "storage",
  "tempfile",
  "tokio",
+ "tools",
  "weights",
 ]
 
@@ -2303,6 +2306,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "research"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "research-tests"
+version = "0.1.0"
+dependencies = [
+ "research",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2740,6 +2762,7 @@ dependencies = [
  "garde",
  "libsqlite3-sys",
  "protocol",
+ "serde_json",
  "tokio",
  "uuid",
 ]
@@ -3053,6 +3076,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
+]
+
+[[package]]
+name = "tools"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "protocol",
+ "research",
+ "tokio",
+]
+
+[[package]]
+name = "tools-tests"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "protocol",
+ "research",
+ "tokio",
+ "tools",
 ]
 
 [[package]]

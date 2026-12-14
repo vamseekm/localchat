@@ -35,3 +35,22 @@ test('reports stream errors and unexpected disconnects', async () => {
     await assert.rejects(readReply(new Response(wire), () => {}), error);
   }
 });
+
+test('delivers research status and cited sources before tokens', async () => {
+  const wire = [
+    'data: {"type":"research_status","data":{"phase":"searching","detail":"rust 2024"}}',
+    'data: {"type":"sources","data":[{"title":"Rust","url":"https://www.rust-lang.org"}]}',
+    'data: {"type":"token","data":"Rust [1]."}',
+    'data: {"type":"done"}'
+  ].join('\n\n') + '\n\n';
+  /** @type {string[]} */
+  const tokens = [];
+  /** @type {unknown[]} */
+  const research = [];
+  await readReply(new Response(wire), token => tokens.push(token), event => research.push(event));
+  assert.deepEqual(tokens, ['Rust [1].']);
+  assert.deepEqual(research, [
+    { type: 'status', status: { phase: 'searching', detail: 'rust 2024' } },
+    { type: 'sources', sources: [{ title: 'Rust', url: 'https://www.rust-lang.org' }] }
+  ]);
+});

@@ -20,6 +20,7 @@ diesel::table! {
         weights_name -> Nullable<Text>,
         created_at -> BigInt,
         deleted_at -> Nullable<BigInt>,
+        sources_json -> Nullable<Text>,
     }
 }
 
@@ -36,6 +37,7 @@ diesel::table! {
         enable_thinking -> Bool,
         applied_selection_ticket -> BigInt,
         issued_selection_ticket -> BigInt,
+        enable_web_search -> Bool,
     }
 }
 

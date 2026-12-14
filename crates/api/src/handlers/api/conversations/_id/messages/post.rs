@@ -10,7 +10,9 @@ use axum::{
 };
 use futures::Stream;
 use futures::channel::mpsc::UnboundedReceiver;
-use protocol::{ChatMessage, Role, SendConversationMessageRequest, StoredMessage, StreamEvent};
+use protocol::{
+    ChatMessage, Role, SendConversationMessageRequest, StoredMessage, StreamEvent, WebSource,
+};
 use storage::{Storage, StorageError};
 
 use crate::{
@@ -67,17 +69,21 @@ pub(crate) async fn handle(
     let weights_name = state
         .active_weights_name()
         .unwrap_or_else(|| state.engine.status().weights_name);
-    let response = match state
-        .engine
-        .stream_chat(messages, settings.generation_params())
-    {
+    let response = match state.start_chat_stream(
+        messages,
+        settings.generation_params(),
+        settings.enable_web_search,
+    ) {
         Ok(rx) => sse_response(PersistingStream {
             rx,
             storage: Arc::clone(&state.storage),
             conversation_id: id,
             weights_name,
             weight_id: settings.active_weight_id,
-            persist: PersistState::Buffering(String::new()),
+            persist: PersistState::Buffering {
+                text: String::new(),
+                sources: Vec::new(),
+            },
         }),
         Err(message) => single_error_sse(message),
     };
@@ -86,7 +92,10 @@ pub(crate) async fn handle(
 
 /// Discriminated persistence lifecycle for [`PersistingStream`] ensuring at-most-once writes.
 enum PersistState {
-    Buffering(String),
+    Buffering {
+        text: String,
+        sources: Vec<WebSource>,
+    },
     Flushing {
         pending_event: Option<StreamEvent>,
         save: SaveFuture,
@@ -109,8 +118,8 @@ impl PersistingStream {
     /// Transitions from [`PersistState::Buffering`] to [`PersistState::Flushing`] or
     /// [`PersistState::Done`], spawning one uncancellable async SQLite write when text is non-empty.
     fn begin_persist(&mut self, pending_event: Option<StreamEvent>) -> bool {
-        let buffered = match std::mem::replace(&mut self.persist, PersistState::Done) {
-            PersistState::Buffering(text) => text,
+        let (buffered, sources) = match std::mem::replace(&mut self.persist, PersistState::Done) {
+            PersistState::Buffering { text, sources } => (text, sources),
             other => {
                 self.persist = other;
                 return false;
@@ -125,6 +134,7 @@ impl PersistingStream {
             buffered,
             Some(self.weights_name.clone()),
             self.weight_id.clone(),
+            sources,
         );
         self.persist = PersistState::Flushing {
             pending_event,
@@ -184,10 +194,23 @@ impl Stream for PersistingStream {
 
         match Pin::new(&mut this.rx).poll_next(cx) {
             Poll::Ready(Some(StreamEvent::Token(chunk))) => {
-                if let PersistState::Buffering(acc) = &mut this.persist {
-                    acc.push_str(&chunk);
+                if let PersistState::Buffering { text, .. } = &mut this.persist {
+                    text.push_str(&chunk);
                 }
                 Poll::Ready(Some(Ok(to_axum_event(&StreamEvent::Token(chunk)))))
+            }
+            Poll::Ready(Some(StreamEvent::ResearchStatus(status))) => Poll::Ready(Some(Ok(
+                to_axum_event(&StreamEvent::ResearchStatus(status)),
+            ))),
+            Poll::Ready(Some(StreamEvent::Sources(sources))) => {
+                if let PersistState::Buffering {
+                    sources: saved_sources,
+                    ..
+                } = &mut this.persist
+                {
+                    *saved_sources = sources.clone();
+                }
+                Poll::Ready(Some(Ok(to_axum_event(&StreamEvent::Sources(sources)))))
             }
             Poll::Ready(Some(terminal)) => this.flush_or_emit(cx, Some(terminal)),
             Poll::Ready(None) => this.flush_or_emit(cx, None),

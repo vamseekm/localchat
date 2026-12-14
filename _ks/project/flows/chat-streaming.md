@@ -11,11 +11,12 @@ Covers end-to-end message submission, thinking control, SSE streaming, cancellat
 1. `ValidatedJson<SendConversationMessageRequest>` validates the payload with `garde` (`crates/api/src/handlers/api/conversations/_id/messages/post.rs`).
 2. `crates/storage` persists the user turn, auto-titles `"New chat"` threads from the first user message, and loads saved conversation history plus singleton `settings` (`system_prompt`, `temperature`, `top_p`, `enable_thinking`).
 
-## 3. Inference and Thinking Handling
-1. `LlamaCppEngine` runs generation for the active GGUF weights.
-2. `LlamaCppEngine` strips prior-turn `<think>...</think>` blocks from prompt history and honors `GenerationParams::enable_thinking` by prefilling or skipping `<think>`.
-3. `crates/inference/src/llama_cpp.rs` preserves Qwen4's `<think>` and `</think>` control tokens when it converts generated tokens to text. A reply that stops before the closing tag keeps its open thinking block.
-4. Tokens stream back as `StreamEvent` SSE frames (`crates/api/src/sse.rs`, `crates/protocol/src/sse.rs`). The Qwen4 stream test in `tests/inference/tests/inference.rs` uses local weights to check the boundary between thinking and the answer.
+## 3. Inference, Online Research, and Thinking Handling
+1. When `settings.enable_web_search` is enabled (on by default) and weights are ready, `crates/tools` (`ToolRegistry` with `WebSearchTool` backed by `crates/research`) exposes tools on demand: the model decides whether to emit `TOOL: <name> | <arg>` / `SEARCH: <query>` or answer directly (`NO_TOOL`). Only when invoked does `WebSearchTool` search DuckDuckGo HTML (with official DuckDuckGo Instant Answer and Wikipedia fallbacks on anti-bot challenges), fetch top pages with SSRF guards and HTML text extraction, check for one follow-up call, emit `StreamEvent::ResearchStatus` and `StreamEvent::Sources`, and stream the grounded reply.
+2. `LlamaCppEngine` runs generation for the active GGUF weights.
+3. `LlamaCppEngine` strips prior-turn `<think>...</think>` blocks from prompt history and honors `GenerationParams::enable_thinking` by prefilling or skipping `<think>`.
+4. `crates/inference/src/llama_cpp.rs` preserves Qwen4's `<think>` and `</think>` control tokens when it converts generated tokens to text. A reply that stops before the closing tag keeps its open thinking block.
+5. Tokens, live research status, and cited sources stream back as `StreamEvent` SSE frames (`crates/api/src/sse.rs`, `crates/protocol/src/sse.rs`). `PersistingStream` saves both reply text and cited `WebSource` items to SQLite. The Qwen4 stream test in `tests/inference/tests/inference.rs` uses local weights to check the boundary between thinking and the answer.
 
 ## 4. UI Rendering, Cancellation, and Completion
 1. The browser parser in `web/src/lib/chat/protocol.js` splits `<think>...</think>` text from the final answer and hides empty `<think></think>` blocks.

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use protocol::{
-    Conversation, ConversationSummary, DEFAULT_CONVERSATION_TITLE, Role, StoredMessage,
+    Conversation, ConversationSummary, DEFAULT_CONVERSATION_TITLE, Role, StoredMessage, WebSource,
 };
 use uuid::Uuid;
 
@@ -265,6 +265,34 @@ impl Storage {
         weights_name: Option<&str>,
         weight_id: Option<&str>,
     ) -> Result<StoredMessage, StorageError> {
+        self.append_message_with_sources(
+            conversation_id,
+            role,
+            content,
+            weights_name,
+            weight_id,
+            &[],
+        )
+        .await
+    }
+
+    /// Appends one message with optional cited [`WebSource`] entries to active conversation
+    /// `conversation_id`, auto-titling default `"New chat"` conversations from the first user
+    /// message, and updates `updated_at` and optional `weight_id`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidInput`] if `content` is empty/blank,
+    /// [`StorageError::NotFound`] if `conversation_id` does not exist or is soft-deleted, or
+    /// [`StorageError::Internal`] on SQLite or serialization failure.
+    pub async fn append_message_with_sources(
+        &self,
+        conversation_id: &str,
+        role: Role,
+        content: &str,
+        weights_name: Option<&str>,
+        weight_id: Option<&str>,
+        sources: &[WebSource],
+    ) -> Result<StoredMessage, StorageError> {
         // Trim user prompts while preserving generated assistant whitespace; reject blank messages.
         let stored_content = match role {
             Role::User => content.trim(),
@@ -275,6 +303,14 @@ impl Storage {
                 "message content must not be empty".to_string(),
             ));
         }
+
+        let sources_json = if sources.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(sources).map_err(|err| {
+                StorageError::Internal(format!("failed to encode sources: {err}"))
+            })?)
+        };
 
         // Wrap message insert and conversation metadata update in one atomic async Diesel transaction.
         let mut conn = self.conn.lock().await;
@@ -297,6 +333,7 @@ impl Storage {
                 role: role.as_str(),
                 content: stored_content,
                 weights_name,
+                sources_json: sources_json.as_deref(),
                 created_at: now,
             };
             let message_id: i64 = diesel::insert_into(messages::table)
@@ -335,14 +372,16 @@ impl Storage {
                 role,
                 content: stored_content.to_string(),
                 weights_name: weights_name.map(str::to_string),
+                sources: sources.to_vec(),
                 created_at: now,
             })
         })
         .await
     }
 
-    /// Spawns [`Storage::append_message`] onto the async runtime so callers can either await
-    /// completion or detach on stream drop without cancelling the in-flight SQLite write.
+    /// Spawns [`Storage::append_message_with_sources`] onto the async runtime so callers can
+    /// either await completion or detach on stream drop without cancelling the in-flight SQLite
+    /// write.
     pub fn spawn_append_message(
         self: &Arc<Self>,
         conversation_id: String,
@@ -350,16 +389,18 @@ impl Storage {
         content: String,
         weights_name: Option<String>,
         weight_id: Option<String>,
+        sources: Vec<WebSource>,
     ) -> Pin<Box<dyn Future<Output = Result<StoredMessage, StorageError>> + Send + 'static>> {
         let storage = Arc::clone(self);
         let handle = tokio::spawn(async move {
             storage
-                .append_message(
+                .append_message_with_sources(
                     &conversation_id,
                     role,
                     &content,
                     weights_name.as_deref(),
                     weight_id.as_deref(),
+                    &sources,
                 )
                 .await
         });
@@ -401,16 +442,25 @@ async fn load_conversation(
         .await
         .map_err(StorageError::db_err("failed to query messages"))?;
 
-    // Map persisted role strings back into domain Role variants.
+    // Map persisted role strings and optional source JSON back into domain types.
     let messages = rows
         .into_iter()
         .map(|row| {
             let role = row.role.parse::<Role>().map_err(StorageError::Internal)?;
+            let sources = match row.sources_json {
+                Some(raw) if !raw.trim().is_empty() => {
+                    serde_json::from_str(&raw).map_err(|err| {
+                        StorageError::Internal(format!("invalid sources JSON: {err}"))
+                    })?
+                }
+                _ => Vec::new(),
+            };
             Ok(StoredMessage {
                 id: row.id,
                 role,
                 content: row.content,
                 weights_name: row.weights_name,
+                sources,
                 created_at: row.created_at,
             })
         })

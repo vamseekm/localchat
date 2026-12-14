@@ -1,7 +1,7 @@
 use garde::Validate;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{chat::Role, validate};
+use crate::{chat::Role, research::WebSource, validate};
 
 /// Default title assigned to new untitled conversations.
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New chat";
@@ -27,8 +27,15 @@ pub const DEFAULT_TOP_P: f32 = 0.9;
 /// Default thinking mode applied to local inference when no custom value is saved.
 pub const DEFAULT_ENABLE_THINKING: bool = true;
 
+/// Default online research tool availability applied when no custom value is saved.
+pub const DEFAULT_ENABLE_WEB_SEARCH: bool = true;
+
 fn default_enable_thinking() -> bool {
     DEFAULT_ENABLE_THINKING
+}
+
+fn default_enable_web_search() -> bool {
+    DEFAULT_ENABLE_WEB_SEARCH
 }
 
 /// Generation parameters forwarded from persisted settings into local inference engines.
@@ -66,6 +73,8 @@ pub struct Settings {
     pub top_p: f32,
     #[serde(default = "default_enable_thinking")]
     pub enable_thinking: bool,
+    #[serde(default = "default_enable_web_search")]
+    pub enable_web_search: bool,
     pub storage_path: String,
     pub conversation_count: u64,
     pub message_count: u64,
@@ -126,6 +135,9 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub enable_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub enable_web_search: Option<bool>,
 }
 
 /// Deserializes a JSON key that is present as either `null` (`Some(None)`) or a string
@@ -157,6 +169,8 @@ pub struct StoredMessage {
     pub role: Role,
     pub content: String,
     pub weights_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<WebSource>,
     pub created_at: i64,
 }
 

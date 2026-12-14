@@ -317,3 +317,52 @@ async fn conversations_crud_auto_title_ordering_and_soft_delete() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, second.id);
 }
+
+#[tokio::test]
+async fn settings_web_search_toggle_and_message_sources_persist() {
+    let store = Storage::in_memory().await.unwrap();
+
+    // Web search tool defaults to enabled and persists when toggled off and back on.
+    let initial = store.get_settings().await.unwrap();
+    assert!(initial.enable_web_search);
+    let disabled = store
+        .patch_settings(SettingsPatch {
+            enable_web_search: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!disabled.enable_web_search);
+    let enabled = store
+        .patch_settings(SettingsPatch {
+            enable_web_search: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(enabled.enable_web_search);
+
+    // Cited web sources round-trip on assistant messages while omitting empty lists.
+    let conv = store.create_conversation(None, None).await.unwrap();
+    let sources = vec![protocol::WebSource {
+        title: "Rust Reference".to_string(),
+        url: "https://doc.rust-lang.org/reference/".to_string(),
+        snippet: Some("Language reference".to_string()),
+    }];
+    let saved = store
+        .append_message_with_sources(
+            &conv.id,
+            Role::Assistant,
+            "Rust guarantees memory safety [1].",
+            Some("Qwen3.5 0.8B"),
+            None,
+            &sources,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.sources, sources);
+
+    let reloaded = store.get_conversation(&conv.id).await.unwrap();
+    assert_eq!(reloaded.messages.len(), 1);
+    assert_eq!(reloaded.messages[0].sources, sources);
+}

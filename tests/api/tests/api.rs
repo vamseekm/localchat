@@ -20,12 +20,15 @@ use inference::{BoxFuture, InferenceEngine, WeightsTarget};
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
     DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse,
-    HubWeightFilesResponse, HubWeightSearchResponse, Role, SendConversationMessageRequest,
-    Settings, SettingsPatch, StreamEvent, UpdateConversationRequest, WeightDownloadState,
-    WeightHealthResponse, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    HubWeightFilesResponse, HubWeightSearchResponse, ResearchPhase, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
+    UpdateConversationRequest, WeightDownloadState, WeightHealthResponse, WeightsFormat,
+    WeightsResponse, sse::decode_sse_data_line,
 };
+use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
 use storage::Storage;
 use tokio::net::TcpListener;
+use tools::ToolRegistry;
 use weights::{CatalogVariant, CatalogWeight, WeightStore};
 
 const COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -837,7 +840,8 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
     let stream_api = TestApi::spawn(
         ApiConfig::new()
             .with_storage(Arc::clone(&stream_storage))
-            .with_engine(Arc::new(MockEngine::infinite_stream(cancelled))),
+            .with_engine(Arc::new(MockEngine::infinite_stream(cancelled)))
+            .with_tools(Arc::new(ToolRegistry::new())),
     )
     .await;
     let partial_conv = stream_storage
@@ -1233,4 +1237,127 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
     )
     .await;
     assert_eq!(restored.status, EngineStatus::Ready);
+}
+
+#[tokio::test]
+async fn conversation_messages_stream_web_research_and_persist_sources() {
+    struct MockWebTransport;
+    impl WebTransport for MockWebTransport {
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+            _accept: Option<&'a str>,
+            _max_bytes: Option<usize>,
+        ) -> TransportFuture<'a, Result<TransportResponse, ResearchError>> {
+            let url = url.to_string();
+            Box::pin(async move {
+                if url.starts_with("https://html.duckduckgo.com/html/") {
+                    return Ok(TransportResponse {
+                        status: 200,
+                        final_url: url,
+                        content_type: "text/html".to_string(),
+                        body: br#"<html><body><div class="result">
+                        <a class="result__a" href="https://example.com/rust">Rust Guide</a>
+                        <a class="result__snippet">Rust prevents data races.</a>
+                        </div></body></html>"#
+                            .to_vec(),
+                    });
+                }
+                if url == "https://example.com/rust" {
+                    return Ok(TransportResponse {
+                        status: 200,
+                        final_url: url,
+                        content_type: "text/html".to_string(),
+                        body: b"<html><head><title>Rust Guide</title></head><body><main><p>Rust prevents data races.</p></main></body></html>"
+                            .to_vec(),
+                    });
+                }
+                Ok(TransportResponse {
+                    status: 200,
+                    final_url: url,
+                    content_type: "application/json".to_string(),
+                    body: br#"{"query":{"search":[]}}"#.to_vec(),
+                })
+            })
+        }
+    }
+    let research = Arc::new(ResearchClient::with_transport(Arc::new(MockWebTransport)));
+
+    struct ToolCallingEngine {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl InferenceEngine for ToolCallingEngine {
+        fn status(&self) -> WeightHealthResponse {
+            WeightHealthResponse {
+                status: EngineStatus::Ready,
+                weights_name: "Test Weights".to_string(),
+                error: None,
+            }
+        }
+        fn load_weights(&self, _target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async { Ok("Test Weights".to_string()) })
+        }
+        fn stream_chat(
+            &self,
+            _messages: Vec<ChatMessage>,
+            _params: GenerationParams,
+        ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+            let step = self.calls.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::unbounded();
+            let text = match step {
+                0 => "SEARCH: rust data races",
+                1 => "DONE",
+                _ => "Rust prevents data races [1].",
+            };
+            let _ = tx.unbounded_send(StreamEvent::Token(text.to_string()));
+            let _ = tx.unbounded_send(StreamEvent::Done);
+            Ok(rx)
+        }
+    }
+
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    assert!(storage.get_settings().await.unwrap().enable_web_search);
+
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(Arc::new(ToolCallingEngine {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }))
+            .with_tools(Arc::new(ToolRegistry::with_web_research(research))),
+    )
+    .await;
+
+    let create_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest::default()
+    );
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let conv: Conversation = create_resp.json().await.unwrap();
+    let events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: "How does Rust prevent data races?".to_string(),
+        }
+    );
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StreamEvent::ResearchStatus(s) if s.phase == ResearchPhase::Searching
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StreamEvent::Sources(sources) if sources.iter().any(|s| s.url == "https://example.com/rust")
+    )));
+    assert!(matches!(events.last(), Some(StreamEvent::Done)));
+
+    let reloaded: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    assert_eq!(reloaded.messages.len(), 2);
+    assert_eq!(reloaded.messages[1].sources.len(), 1);
+    assert_eq!(
+        reloaded.messages[1].sources[0].url,
+        "https://example.com/rust"
+    );
 }

@@ -78,7 +78,7 @@ impl Storage {
         Self::open_db(db_url).await
     }
 
-    /// Opens an isolated in-memory SQLite database for tests.
+    /// Opens an isolated ephemeral in-memory SQLite database.
     ///
     /// # Errors
     /// Returns [`StorageError::Internal`] if opening SQLite or initializing the schema fails.

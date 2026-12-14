@@ -12,10 +12,12 @@ Local LLM chat with GGUF inference, model downloads, and a SvelteKit browser int
   - `crates/storage` — Async embedded SQLite (`diesel` + `diesel-async` + `diesel_migrations` + bundled SQLite, WAL mode) persistence crate exporting `Storage` and `StorageError` for settings and conversations.
   - `crates/weights` — Weights domain crate powered by `hf-hub 1.0` (with Xet) owning the Hugging Face catalog (`CatalogWeight`), shared HF cache and GGUF downloads (`WeightStore`), loadable path descriptors (`ResolvedWeights`), and domain errors (`WeightError`).
   - `crates/inference` — Embedded in-process GGUF inference exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, and `LlamaCppEngine` (`llama-cpp-2`).
+  - `crates/research` — Online research domain crate exporting `ResearchClient`, `SearchResult`, `PageContent`, and `ResearchError` for DuckDuckGo web search (with official Instant Answer and Wikipedia fallbacks) and SSRF-guarded page reading.
+  - `crates/tools` — Reusable LLM tools domain crate exporting `Tool`, `ToolCall`, `ToolOutput`, `ToolFuture`, `ToolError`, `ToolPrompt`, `ToolRegistry`, and `WebSearchTool`.
   - `crates/api` — Thin HTTP/SSE adapter organized by real HTTP path and verb (`handlers/api/.../<verb>.rs`) for `/api/health`, `/api/chat`, `/api/settings`, `/api/conversations/*`, and `/api/weights/*`, exporting `ApiConfig`, `ApiServer`, and `StartupTask`.
   - `crates/backend` — Thin self-contained server binary mounting `crates/api`, spawning optional startup weights restore, and embedding the built web app (`WebAssets`, `build.rs`).
   - `web/` contains the SvelteKit routes and browser tests.
-  - `tests/{protocol,storage,weights,inference,api,backend}` — Mirror test crates verifying each crate strictly through its public interface.
+  - `tests/{protocol,storage,weights,inference,research,tools,api,backend}` — Mirror test crates verifying each crate strictly through its public interface.
 - **Commercial-safe license audit**: `deny.toml` enforces permissive + unmodified file-level `MPL-2.0` licenses (`just licenses`).
 
 ## Quick Start (`just`)

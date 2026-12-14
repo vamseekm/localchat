@@ -21,6 +21,7 @@ pub(crate) struct SettingsRow {
     pub(crate) enable_thinking: bool,
     pub(crate) applied_selection_ticket: i64,
     pub(crate) issued_selection_ticket: i64,
+    pub(crate) enable_web_search: bool,
 }
 
 /// Database row for the `conversations` table.
@@ -55,6 +56,7 @@ pub(crate) struct MessageRow {
     pub(crate) role: String,
     pub(crate) content: String,
     pub(crate) weights_name: Option<String>,
+    pub(crate) sources_json: Option<String>,
     pub(crate) created_at: i64,
 }
 
@@ -66,5 +68,6 @@ pub(crate) struct NewMessageRow<'a> {
     pub(crate) role: &'a str,
     pub(crate) content: &'a str,
     pub(crate) weights_name: Option<&'a str>,
+    pub(crate) sources_json: Option<&'a str>,
     pub(crate) created_at: i64,
 }

@@ -18,7 +18,9 @@ inference = { path = "../../crates/inference" }
 storage = { path = "../../crates/storage" }
 weights = { path = "../../crates/weights" }
 protocol = { path = "../../crates/protocol" }
+research = { path = "../../crates/research" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+tools = { path = "../../crates/tools" }

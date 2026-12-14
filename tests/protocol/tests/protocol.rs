@@ -3,12 +3,13 @@ use std::str::FromStr;
 use garde::Validate;
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DownloadHubWeightRequest, EngineStatus,
-    GenerationParams, HealthResponse, HubWeightCard, HubWeightFilesResponse, HubWeightGroup,
-    HubWeightSearchResponse, HubWeightSort, HubWeightSource, HubWeightVariant, ParsedMessage, Role,
+    DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH,
+    DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse, HubWeightCard,
+    HubWeightFilesResponse, HubWeightGroup, HubWeightSearchResponse, HubWeightSort,
+    HubWeightSource, HubWeightVariant, ParsedMessage, ResearchPhase, ResearchStatus, Role,
     SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
     TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
-    UpdateConversationRequest, WeightDownloadState, WeightHealthResponse, WeightRecord,
+    UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord,
     WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
@@ -53,6 +54,15 @@ fn chat_request_round_trips_json() {
 fn stream_event_sse_decodes_frames_and_ignores_blanks() {
     for event in [
         StreamEvent::Token("hello ".to_string()),
+        StreamEvent::ResearchStatus(ResearchStatus {
+            phase: ResearchPhase::Searching,
+            detail: "rust 2024".to_string(),
+        }),
+        StreamEvent::Sources(vec![WebSource {
+            title: "Rust Docs".to_string(),
+            url: "https://doc.rust-lang.org".to_string(),
+            snippet: Some("Official documentation".to_string()),
+        }]),
         StreamEvent::Done,
         StreamEvent::Error("runner offline".to_string()),
     ] {
@@ -151,11 +161,13 @@ fn settings_and_conversations_round_trip_json() {
         temperature: 0.7,
         top_p: 0.9,
         enable_thinking: false,
+        enable_web_search: true,
         storage_path: "/tmp/lchat.db".to_string(),
         conversation_count: 1,
         message_count: 2,
     };
     const { assert!(DEFAULT_ENABLE_THINKING) };
+    const { assert!(DEFAULT_ENABLE_WEB_SEARCH) };
     assert!(GenerationParams::default().enable_thinking);
     assert_eq!(
         settings.generation_params(),
@@ -197,6 +209,11 @@ fn settings_and_conversations_round_trip_json() {
             role: Role::Assistant,
             content: "Enable WAL mode.".to_string(),
             weights_name: Some("Qwen3.5 0.8B (GGUF)".to_string()),
+            sources: vec![WebSource {
+                title: "SQLite WAL".to_string(),
+                url: "https://www.sqlite.org/wal.html".to_string(),
+                snippet: None,
+            }],
             created_at: 1_700_000_001_000,
         }],
     };

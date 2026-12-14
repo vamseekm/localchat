@@ -16,9 +16,15 @@
   import Reply from '$lib/chat/Reply.svelte';
 
   type Summary = { id: string; title: string; updated_at: number };
-  type Message = { role: 'user' | 'assistant'; content: string };
+  type WebSource = { title: string; url: string; snippet?: string };
+  type ResearchStatus = { phase: string; detail: string };
+  type Message = { role: 'user' | 'assistant'; content: string; sources?: WebSource[] };
   type Conversation = Summary & { messages: Message[] };
-  type Settings = { active_conversation_id: string | null; enable_thinking: boolean };
+  type Settings = {
+    active_conversation_id: string | null;
+    enable_thinking: boolean;
+    enable_web_search?: boolean;
+  };
   type Health = { status: string; weights_name: string; error?: string };
   type Phase = 'loading' | 'idle' | 'saving' | 'preparing' | 'streaming' | 'failed';
 
@@ -39,6 +45,9 @@
   let health = $state<Health>();
   let think = $state(true);
   let savingThink = $state(false);
+  let webSearch = $state(true);
+  let savingWebSearch = $state(false);
+  let researchStatus = $state<ResearchStatus | null>(null);
   let awayFromBottom = $state(false);
   let weightsMenuOpen = $state(false);
 
@@ -160,6 +169,8 @@
     rename = null;
     renameTargetId = '';
     savingThink = false;
+    savingWebSearch = false;
+    researchStatus = null;
     awayFromBottom = false;
     try {
       const [settings] = await Promise.all([
@@ -168,6 +179,7 @@
       ]);
       if (signal.aborted) return;
       think = settings.enable_thinking;
+      webSearch = settings.enable_web_search ?? true;
       savedSelection = settings.active_conversation_id;
       const match = rows.find(row => row.id === (requested || settings.active_conversation_id));
       const row = match ?? (requested ? undefined : rows[0]);
@@ -292,6 +304,21 @@
     finally { if (!signal.aborted) savingThink = false; }
   }
 
+  /** Persist only the Web research preference and keep its control locked during the write. */
+  async function toggleWebSearch() {
+    if (savingWebSearch) return;
+    const { signal } = session;
+    savingWebSearch = true;
+    try {
+      const enabled = !webSearch;
+      const saved = await ordered(() => json<Settings>('/api/settings', {
+        method: 'PATCH', body: { enable_web_search: enabled }
+      }));
+      if (!signal.aborted) webSearch = Boolean(saved.enable_web_search);
+    } catch (e) { if (!signal.aborted) error = String(e); }
+    finally { if (!signal.aborted) savingWebSearch = false; }
+  }
+
   /** Switch active weights in-place via the shared catalog queue and refresh status. */
   function switchWeight(variant: Variant) {
     weightsMenuOpen = false;
@@ -329,12 +356,13 @@
   /** Show the user turn immediately and accept tokens only for this session. */
   async function send() {
     const content = draft.trim();
-    if (!content || phase !== 'idle' || savingThink) return;
+    if (!content || phase !== 'idle' || savingThink || savingWebSearch) return;
     const { signal } = session;
     const reply = new AbortController();
     stream = reply;
     phase = 'preparing';
     error = '';
+    researchStatus = null;
     weightsMenuOpen = false;
     try {
       if (!id) {
@@ -349,21 +377,37 @@
       // Commit the draft to the visible thread only when dispatch starts.
       phase = 'streaming';
       draft = '';
-      messages.push({ role: 'user', content }, { role: 'assistant', content: '' });
+      messages.push({ role: 'user', content }, { role: 'assistant', content: '', sources: [] });
       void scrollDown();
       const response = await fetch(path() + '/messages', {
         method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify({ content }), signal: reply.signal
       });
-      await readReply(response, token => {
-        if (reply.signal.aborted || signal.aborted) return;
-        const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
-        messages[messages.length - 1].content += token;
-        if (follow) void scrollDown();
-      });
+      await readReply(
+        response,
+        token => {
+          if (reply.signal.aborted || signal.aborted) return;
+          researchStatus = null;
+          const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
+          messages[messages.length - 1].content += token;
+          if (follow) void scrollDown();
+        },
+        event => {
+          if (reply.signal.aborted || signal.aborted) return;
+          if (event.type === 'status') {
+            researchStatus = event.status;
+          } else if (event.type === 'sources') {
+            researchStatus = null;
+            messages[messages.length - 1].sources = event.sources;
+          }
+          const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
+          if (follow) void scrollDown();
+        }
+      );
     } catch (e) { if (!reply.signal.aborted && !signal.aborted) error = String(e); }
     finally {
       if (!signal.aborted && stream === reply) {
+        researchStatus = null;
         if (phase === 'streaming') {
           if (!messages.at(-1)?.content) messages.pop();
           try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
@@ -523,15 +567,26 @@
       }}
     ></textarea>
     <div class="composer-bar">
-      <button
-        type="button"
-        class="think"
-        aria-pressed={think}
-        disabled={savingThink || phase === 'loading' || phase === 'failed'}
-        onclick={toggleThink}
-      >
-        <i class:live={think}></i>Think
-      </button>
+      <div class="composer-left">
+        <button
+          type="button"
+          class="think"
+          aria-pressed={think}
+          disabled={savingThink || phase === 'loading' || phase === 'failed'}
+          onclick={toggleThink}
+        >
+          <i class:live={think}></i>Think
+        </button>
+        <button
+          type="button"
+          class="think"
+          aria-pressed={webSearch}
+          disabled={savingWebSearch || phase === 'loading' || phase === 'failed'}
+          onclick={toggleWebSearch}
+        >
+          <i class:live={webSearch}></i>Web
+        </button>
+      </div>
 
       <div class="composer-right">
         {#if weightsLabel}
@@ -589,7 +644,7 @@
           <button
             type="button"
             class="send"
-            disabled={!draft.trim() || phase !== 'idle' || savingThink}
+            disabled={!draft.trim() || phase !== 'idle' || savingThink || savingWebSearch}
             onclick={send}
           >
             Send
@@ -626,7 +681,12 @@
           {#if message.role === 'user'}
             <div class="user">{message.content}</div>
           {:else}
-            <Reply content={message.content} live={phase === 'streaming' && i === messages.length - 1} />
+            <Reply
+              content={message.content}
+              live={phase === 'streaming' && i === messages.length - 1}
+              sources={message.sources}
+              researchStatus={phase === 'streaming' && i === messages.length - 1 ? researchStatus : null}
+            />
           {/if}
         {/each}
       </div>
@@ -894,6 +954,7 @@
   textarea:focus-visible { outline: none; }
 
   .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .composer-left { display: flex; align-items: center; gap: 4px; flex: none; }
   .composer-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .think, .stop, .send, .weights-trigger {
     border: 0;

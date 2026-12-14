@@ -1,0 +1,15 @@
+[package]
+name = "research-tests"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[test]]
+name = "research"
+path = "tests/research.rs"
+
+[dev-dependencies]
+research = { path = "../../crates/research" }
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

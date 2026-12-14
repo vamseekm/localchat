@@ -41,6 +41,7 @@ async fn qwen4_stream_separates_thinking_from_answer() {
     loop {
         match events.next().await.expect("stream ended before Done") {
             StreamEvent::Token(text) => reply.push_str(&text),
+            StreamEvent::ResearchStatus(_) | StreamEvent::Sources(_) => {}
             StreamEvent::Done => break,
             StreamEvent::Error(error) => panic!("{error}"),
         }

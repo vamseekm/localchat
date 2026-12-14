@@ -28,14 +28,14 @@ pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     ValidatedJson(req): ValidatedJson<ChatRequest>,
 ) -> Response {
-    let params = state
+    let (params, enable_web_search) = state
         .storage
         .get_settings()
         .await
-        .map(|settings| settings.generation_params())
+        .map(|settings| (settings.generation_params(), settings.enable_web_search))
         .unwrap_or_default();
 
-    match state.engine.stream_chat(req.messages, params) {
+    match state.start_chat_stream(req.messages, params, enable_web_search) {
         Ok(rx) => sse_response(rx.map(|event| Ok::<Event, Infallible>(to_axum_event(&event)))),
         Err(message) => single_error_sse(message),
     }

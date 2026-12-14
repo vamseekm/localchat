@@ -13,4 +13,5 @@ protocol = { path = "../protocol" }
 serde.workspace = true
 serde_json.workspace = true
 storage = { path = "../storage" }
+tools = { path = "../tools" }
 weights = { path = "../weights" }

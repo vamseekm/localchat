@@ -3,7 +3,10 @@ use std::str::FromStr;
 use garde::Validate;
 use serde::{Deserialize, Serialize};
 
-use crate::validate;
+use crate::{
+    research::{ResearchStatus, WebSource},
+    validate,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,6 +92,8 @@ pub struct WeightHealthResponse {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum StreamEvent {
     Token(String),
+    ResearchStatus(ResearchStatus),
+    Sources(Vec<WebSource>),
     Done,
     Error(String),
 }

@@ -80,6 +80,7 @@ impl Storage {
                 top_p: patch.top_p.unwrap_or(current.top_p),
                 updated_at: now_millis(),
                 enable_thinking: patch.enable_thinking.unwrap_or(current.enable_thinking),
+                enable_web_search: patch.enable_web_search.unwrap_or(current.enable_web_search),
             };
 
             // Reject unknown or soft-deleted conversation IDs cleanly as 400 InvalidInput.
@@ -234,6 +235,7 @@ async fn read_settings(
         temperature: row.temperature,
         top_p: row.top_p,
         enable_thinking: row.enable_thinking,
+        enable_web_search: row.enable_web_search,
         storage_path: storage_path.to_string(),
         conversation_count: u64::try_from(conversation_count).unwrap_or(0),
         message_count: u64::try_from(message_count).unwrap_or(0),

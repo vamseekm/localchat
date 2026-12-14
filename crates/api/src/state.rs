@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
+use futures::channel::mpsc::UnboundedReceiver;
 use inference::{InferenceEngine, WeightsTarget};
-use protocol::{EngineStatus, WeightsResponse};
+use protocol::{ChatMessage, EngineStatus, GenerationParams, StreamEvent, WeightsResponse};
 use storage::Storage;
+use tools::ToolRegistry;
 use weights::{WeightError, WeightStore};
 
 /// Shared runtime state injected into all `/api/*` HTTP route handlers.
@@ -10,6 +12,7 @@ pub(crate) struct AppState {
     pub(crate) engine: Arc<dyn InferenceEngine>,
     pub(crate) weights: Arc<WeightStore>,
     pub(crate) storage: Arc<Storage>,
+    pub(crate) tools: Arc<ToolRegistry>,
 }
 
 impl AppState {
@@ -44,5 +47,25 @@ impl AppState {
     pub(crate) fn weights_snapshot(&self) -> WeightsResponse {
         let active_name = self.active_weights_name();
         self.weights.snapshot(active_name.as_deref().unwrap_or(""))
+    }
+
+    /// Starts either direct local inference or the tool-enabled chat stream depending on
+    /// `enable_web_search`.
+    ///
+    /// # Errors
+    /// Returns the inference engine's readiness error when weights are not ready.
+    pub(crate) fn start_chat_stream(
+        &self,
+        messages: Vec<ChatMessage>,
+        params: GenerationParams,
+        enable_web_search: bool,
+    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        if !enable_web_search || self.engine.status().status != EngineStatus::Ready {
+            return self.engine.stream_chat(messages, params);
+        }
+        let engine = Arc::clone(&self.engine);
+        Ok(self
+            .tools
+            .run_chat(messages, params, move |msgs, p| engine.stream_chat(msgs, p)))
     }
 }
