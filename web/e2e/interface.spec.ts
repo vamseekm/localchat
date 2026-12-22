@@ -45,6 +45,8 @@ async function mockApp(page: Page) {
     active_weight_id: 'qwen3-8b:q4',
     auto_load_last_weights: true,
     enable_thinking: true,
+    enable_web_search: true,
+    enable_python: true,
     temperature: 0.7,
     top_p: 0.9,
     system_prompt: 'Answer directly.\nUse verified SQLite settings.' as string | null,
@@ -80,6 +82,11 @@ async function mockApp(page: Page) {
           id: 'qwen3-8b:q6', quantization: 'Q6_K', size_bytes: 7_194_070_220,
           repo: 'unsloth/Qwen3-8B-GGUF', files: ['qwen3-8b-q6.gguf'], active: activeId === 'qwen3-8b:q6',
           download: { state: 'paused', downloaded_bytes: 2_230_161_768, total_bytes: 7_194_070_220 }
+        },
+        {
+          id: 'qwen3-8b:q8', quantization: 'Q8_0', size_bytes: 8_700_000_000,
+          repo: 'unsloth/Qwen3-8B-GGUF', files: ['qwen3-8b-q8.gguf'], active: activeId === 'qwen3-8b:q8',
+          download: { state: 'queued', position: 1, downloaded_bytes: 0, total_bytes: 8_700_000_000 }
         }
       ]
     }
@@ -107,37 +114,126 @@ async function mockApp(page: Page) {
       return route.fulfill({ json: { weights: makeWeights() } });
     }
     if (path === '/api/weights/search') {
-      return route.fulfill({
-        json: {
-          results: [{
-            id: 'qwen3-8b',
-            display_name: 'Qwen3 8B',
-            base_repo: 'Qwen/Qwen3-8B',
-            total_downloads: 412_800,
-            max_likes: 1_900,
-            sources: [{ repo: 'unsloth/Qwen3-8B-GGUF', author: 'unsloth', gated: false, license: 'Apache-2.0' }]
-          }]
+      const sort = new URL(req.url()).searchParams.get('sort') ?? 'trending';
+      const repos = [
+        {
+          repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF',
+          author: 'unsloth',
+          name: 'Muse-Glimmer-1.5-30B',
+          base_repo: 'org/Muse-Glimmer-1.5-30B',
+          downloads: 1_540_000,
+          likes: 640,
+          gated: false,
+          private: false,
+          license: 'Apache-2.0',
+          created_at: new Date(now - 4 * 86_400_000).toISOString(),
+          last_modified: new Date(now - 86_400_000).toISOString(),
+          parameters: '27.9B',
+          context_length: 1_048_576,
+          architecture: 'muse-glimmer'
+        },
+        {
+          repo: 'ggml-org/Muse-Glimmer-1.5-30B-GGUF',
+          author: 'ggml-org',
+          name: 'Muse-Glimmer-1.5-30B',
+          base_repo: 'org/Muse-Glimmer-1.5-30B',
+          downloads: 203_000,
+          likes: 120,
+          gated: false,
+          private: false,
+          license: 'Apache-2.0',
+          created_at: new Date(now - 3 * 86_400_000).toISOString(),
+          last_modified: new Date(now - 3 * 86_400_000).toISOString(),
+          parameters: '27.9B',
+          context_length: 1_048_576,
+          architecture: 'muse-glimmer'
+        },
+        {
+          repo: 'unsloth/gemma-3-4b-it-GGUF',
+          author: 'unsloth',
+          name: 'gemma-3-4b-it',
+          base_repo: 'google/gemma-3-4b-it',
+          downloads: 200_000,
+          likes: 220,
+          gated: false,
+          private: false,
+          license: 'gemma',
+          created_at: '2025-03-12T09:04:23.000Z',
+          last_modified: '2025-08-14T19:57:28.000Z',
+          parameters: '3.9B',
+          context_length: 131_072,
+          architecture: 'gemma3'
         }
-      });
+      ];
+      const ordered = sort === 'newest' ? [repos[1], repos[0], repos[2]] : repos;
+      return route.fulfill({ json: { query: '', results: ordered } });
     }
     if (path === '/api/weights/search/files') {
+      const repos = new URL(req.url()).searchParams.get('repos') ?? '';
+      if (repos === 'ggml-org/Muse-Glimmer-1.5-30B-GGUF') {
+        return route.fulfill({
+          json: {
+            repo: 'ggml-org/Muse-Glimmer-1.5-30B-GGUF',
+            card: {
+              summary: 'Official ggml-org quantization build.',
+              architecture: 'muse-glimmer',
+              parameters: '27.9B',
+              context_length: 1_048_576,
+              license: 'Apache-2.0',
+              pipeline_tag: 'text-generation',
+              created_at: new Date(now - 3 * 86_400_000).toISOString(),
+              last_modified: new Date(now - 3 * 86_400_000).toISOString(),
+              source_url: 'https://huggingface.co/org/Muse-Glimmer-1.5-30B'
+            },
+            variants: [
+              {
+                weight_id: 'muse-ggml-q4', repo: 'ggml-org/Muse-Glimmer-1.5-30B-GGUF',
+                files: ['Muse-Glimmer-1.5-30B-Q4_K_M.gguf'],
+                quantization: 'Q4_K_M', size_bytes: 19_220_000_000, download: { state: 'not_downloaded' }
+              }
+            ],
+            auxiliary_files: []
+          }
+        });
+      }
       return route.fulfill({
         json: {
-          repo: 'unsloth/Qwen3-8B-GGUF',
+          repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF',
           card: {
-            summary: 'Dense 8.2B multilingual reasoning checkpoint with native thinking toggle support.',
-            architecture: 'qwen3',
-            parameters: '8.2B',
-            context_length: 131072,
+            summary: 'Instruction-tuned 30B model with long-context reasoning support.',
+            architecture: 'muse-glimmer',
+            parameters: '27.9B',
+            context_length: 1_048_576,
             license: 'Apache-2.0',
             pipeline_tag: 'text-generation',
-            last_modified: '2026-04-28T00:00:00Z',
-            source_url: 'https://huggingface.co/Qwen/Qwen3-8B'
+            created_at: new Date(now - 4 * 86_400_000).toISOString(),
+            last_modified: new Date(now - 86_400_000).toISOString(),
+            source_url: 'https://huggingface.co/org/Muse-Glimmer-1.5-30B'
           },
           variants: [
             {
-              weight_id: 'qwen3-8b:q4', repo: 'unsloth/Qwen3-8B-GGUF', files: ['qwen3-8b-q4.gguf'],
-              quantization: 'Q4_K_M', size_bytes: 5_368_709_120, download: { state: 'not_downloaded' }
+              weight_id: 'muse-unsloth-nvfp4', repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF',
+              files: ['Muse-Glimmer-1.5-30B-NVFP4.gguf'],
+              quantization: 'NVFP4', size_bytes: 16_320_875_725, download: { state: 'not_downloaded' }
+            },
+            {
+              weight_id: 'muse-unsloth-q8', repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF',
+              files: ['Muse-Glimmer-1.5-30B-Q8_0.gguf'],
+              quantization: 'Q8_0', size_bytes: 29_635_274_342, download: { state: 'not_downloaded' }
+            }
+          ],
+          auxiliary_files: [
+            {
+              path: 'dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf',
+              role: 'draft',
+              size_bytes: 2_963_527_434,
+              files: ['dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf']
+            },
+            {
+              path: 'mmproj-Muse-Glimmer-1.5-30B-BF16.gguf',
+              role: 'vision',
+              size_bytes: 900_000_000,
+              files: ['mmproj-Muse-Glimmer-1.5-30B-BF16.gguf']
             }
           ]
         }
@@ -276,7 +372,7 @@ test('Narrow Chat uses a single compact header bar and slide-over workspace draw
   expect(overflowX).toBe(false);
 });
 
-test('Weights uses two-tone Split View, tabular precision alignment, and custom progress bars', async ({ page }) => {
+test('Weights renders compact local strip, live repository table with publish ages, and inline accordion files', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await mockApp(page);
   await page.goto('/weights');
@@ -286,32 +382,71 @@ test('Weights uses two-tone Split View, tabular precision alignment, and custom 
   await expect(bars).toHaveCount(2);
   await expect(bars.nth(0)).toHaveAttribute('aria-valuenow', '64');
   await expect(bars.nth(1)).toHaveAttribute('aria-valuenow', '31');
+  await expect(page.locator('.local-box .variant').nth(1)).toContainText('Queued #1');
 
-  // Hub search renders distinct surface tones between results list and detail pane.
-  await page.getByRole('textbox', { name: 'Search Hugging Face' }).fill('qwen3');
-  await page.getByRole('button', { name: 'Search', exact: true }).click();
-  await expect(page.getByText('Model card', { exact: true })).toBeVisible();
-  await expect(page.getByText('128K', { exact: true })).toBeVisible();
+  // Live Trending repositories load automatically on first visit with publish ages and scale.
+  const rows = page.locator('.repo-card .repo-head');
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0)).toContainText('Muse-Glimmer-1.5-30B');
+  await expect(rows.nth(0)).toContainText('unsloth');
+  await expect(rows.nth(0)).toContainText('27.9B · 1M');
+  await expect(rows.nth(0)).toContainText('4d ago');
+  await expect(rows.nth(2)).toContainText('Mar 2025');
+
+  // Clicking a repository expands its 2-column quantization grid in place with Model card and Other files.
+  await rows.nth(0).click();
+  await expect(rows.nth(0)).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.qgrid .variant')).toHaveCount(2);
+  await expect(page.locator('.qgrid .variant').nth(0)).toContainText('NVFP4');
+  await expect(page.locator('.qgrid .variant').nth(0)).toContainText('15.2 GB');
+  await expect(page.locator('.qgrid .variant').nth(1)).toContainText('Q8_0');
+  await expect(page.locator('.qgrid .variant').nth(1)).toContainText('27.6 GB');
+
+  // Model card and Other files stay collapsed until toggled open.
+  const cardToggle = page.getByRole('button', { name: /Model card/ });
+  await expect(cardToggle).toHaveAttribute('aria-expanded', 'false');
+  await cardToggle.click();
+  await expect(page.getByText('Instruction-tuned 30B model with long-context reasoning support.')).toBeVisible();
+  await cardToggle.click();
+
+  const auxToggle = page.getByRole('button', { name: /Other files \(2\)/ });
+  await expect(auxToggle).toHaveAttribute('aria-expanded', 'false');
+  await auxToggle.click();
+  await expect(page.locator('.aux-row')).toHaveCount(2);
+  await expect(page.locator('.aux-row').nth(0)).toContainText('dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf');
+  await expect(page.locator('.aux-row').nth(0)).toContainText('Draft');
+  await expect(page.locator('.aux-row').nth(0)).toContainText('2.8 GB');
+
+  // Switching to Newest sort re-orders repositories by publish date cleanly.
+  await page.getByRole('button', { name: 'Newest', exact: true }).click();
+  await expect(rows.nth(0)).toContainText('ggml-org');
+  await expect(rows.nth(0)).toContainText('3d ago');
+
+  // Expanding ggml-org shows its own repository quantizations directly.
+  await rows.nth(0).click();
+  await expect(page.locator('.qgrid .variant')).toHaveCount(1);
+  await expect(page.locator('.qgrid .variant').nth(0)).toContainText('Q4_K_M');
 
   const layout = await page.evaluate(() => {
-    const listBg = getComputedStyle(document.querySelector('.split .list')!).backgroundColor;
-    const detailBg = getComputedStyle(document.querySelector('.split .detail')!).backgroundColor;
-    const sizes = [...document.querySelectorAll('.weights article .variant .size')].map(el => el.getBoundingClientRect().left);
+    const localSizes = [...document.querySelectorAll('.local-box .variant .size')].map(el => el.getBoundingClientRect().right);
     return {
       nativeProgressCount: document.querySelectorAll('progress').length,
-      cardBorder: getComputedStyle(document.querySelector('.weights article')!).borderTopWidth,
-      distinctSplitTones: listBg !== detailBg,
-      alignedSizes: sizes.length >= 2 && Math.abs(sizes[0] - sizes[1]) < 1,
+      localBoxBorder: getComputedStyle(document.querySelector('.local-box')!).borderTopWidth,
+      alignedLocalSizes: localSizes.length >= 2 && Math.abs(localSizes[0] - localSizes[1]) < 1,
       overflowX: document.documentElement.scrollWidth > window.innerWidth
     };
   });
   expect(layout).toEqual({
     nativeProgressCount: 0,
-    cardBorder: '0px',
-    distinctSplitTones: true,
-    alignedSizes: true,
+    localBoxBorder: '0px',
+    alignedLocalSizes: true,
     overflowX: false
   });
+
+  // Narrow viewport stacks cleanly with zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const narrowOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  expect(narrowOverflow).toBe(false);
 });
 
 test('Settings renders multi-line system prompt, synced sliders, switches, and storage copy', async ({ page }) => {
@@ -328,6 +463,11 @@ test('Settings renders multi-line system prompt, synced sliders, switches, and s
   await autoLoad.click();
   await expect(autoLoad).toHaveAttribute('aria-checked', 'false');
 
+  const autoPython = page.getByRole('switch', { name: 'Auto', exact: true });
+  await expect(autoPython).toHaveAttribute('aria-checked', 'true');
+  await autoPython.click();
+  await expect(autoPython).toHaveAttribute('aria-checked', 'false');
+
   await page.getByRole('button', { name: 'Increase Temperature' }).click();
   await expect(page.getByRole('status', { name: 'Temperature' })).toHaveText('0.80');
   await expect(page.getByRole('slider', { name: 'Temperature slider' })).toHaveValue('0.8');
@@ -339,4 +479,95 @@ test('Settings renders multi-line system prompt, synced sliders, switches, and s
     overflowX: document.documentElement.scrollWidth > window.innerWidth
   }));
   expect(layout).toEqual({ sectionBorder: '0px', overflowX: false });
+});
+
+test('Chat supports Auto toggle, collapsible Auto runs, and manual Python Run output', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await mockApp(page);
+  const autoRecord = {
+    code: 'print(round(20000 * (1 + 0.06 / 12) ** 72, 2))',
+    status: 'completed',
+    stdout: '28640.89\n',
+    stderr: '',
+    result: null,
+    duration_ms: 4,
+    truncated: false
+  };
+  await page.route('**/api/conversations/c1', route =>
+    route.fulfill({
+      json: {
+        id: 'c1',
+        title: 'Python sandbox check',
+        updated_at: Date.now(),
+        messages: [
+          { role: 'user', content: 'Calculate compound interest and show a script.' },
+          {
+            role: 'assistant',
+            content: [
+              `<python_run>${JSON.stringify(autoRecord)}</python_run>`,
+              'Total is **28640.89**.',
+              '',
+              '```python',
+              'print(2 ** 10)',
+              '```',
+              '',
+              '```sql',
+              'SELECT 1;',
+              '```'
+            ].join('\n')
+          }
+        ]
+      }
+    })
+  );
+  await page.route('**/api/sandbox/run', route =>
+    route.fulfill({
+      json: {
+        status: 'completed',
+        stdout: '1024\n',
+        stderr: '',
+        result: null,
+        duration_ms: 2,
+        truncated: false
+      }
+    })
+  );
+
+  await page.goto('/chat/c1');
+
+  // Auto toggle starts active and persists when clicked.
+  const autoToggle = page.getByRole('button', { name: 'Auto', exact: true });
+  await expect(autoToggle).toHaveAttribute('aria-pressed', 'true');
+  await autoToggle.click();
+  await expect(autoToggle).toHaveAttribute('aria-pressed', 'false');
+
+  // Automatic <python_run> disclosure starts collapsed with concise preview and expands cleanly.
+  const autoDisclosure = page.getByRole('button', { name: /Auto\s+28640\.89/ });
+  await expect(autoDisclosure).toHaveAttribute('aria-expanded', 'false');
+  await autoDisclosure.click();
+  await expect(autoDisclosure).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.auto-body pre.output-body')).toHaveText('28640.89');
+
+  // Only the Python fence renders a Run button; clicking Run shows Output and Clear dismisses it.
+  const runButtons = page.getByRole('button', { name: 'Run', exact: true });
+  await expect(runButtons).toHaveCount(1);
+  await runButtons.click();
+  await expect(page.locator('.answer .code-output pre.output-body')).toHaveText('1024');
+  await page.getByRole('button', { name: 'Clear', exact: true }).click();
+  await expect(page.locator('.answer .code-output')).toHaveCount(0);
+
+  // Narrow viewport wraps the composer bar into two rows with zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole('banner')).toBeVisible();
+  const narrowGeometry = await page.evaluate(() => {
+    const think = document.querySelector('.composer-left button:first-child')!.getBoundingClientRect();
+    const send = document.querySelector('.composer-right .send')!.getBoundingClientRect();
+    const triggerLabel = document.querySelector('.weights-trigger span') as HTMLElement | null;
+    return {
+      wrappedTwoRows: send.top >= think.bottom - 1,
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      weightsLabelFits: triggerLabel ? triggerLabel.scrollWidth <= triggerLabel.clientWidth + 1 : true
+    };
+  });
+  expect(narrowGeometry).toEqual({ wrappedTwoRows: true, overflowX: false, weightsLabelFits: true });
 });

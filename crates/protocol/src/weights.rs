@@ -26,6 +26,13 @@ impl WeightsFormat {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WeightDownloadState {
     NotDownloaded,
+    Queued {
+        position: usize,
+        #[serde(default)]
+        downloaded_bytes: u64,
+        #[serde(default)]
+        total_bytes: Option<u64>,
+    },
     Downloading {
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
@@ -73,35 +80,35 @@ pub struct WeightsResponse {
     pub weights: Vec<WeightRecord>,
 }
 
-/// Ordering applied to Hugging Face GGUF search queries and grouped results.
+/// Ordering applied to Hugging Face GGUF repository browse and search results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HubWeightSort {
     #[default]
-    Downloads,
     Trending,
+    Newest,
+    Downloads,
     Likes,
-    Recent,
 }
 
 impl HubWeightSort {
     /// Returns the wire query string value used by `/api/weights/search?sort=...`.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Downloads => "downloads",
             Self::Trending => "trending",
+            Self::Newest => "newest",
+            Self::Downloads => "downloads",
             Self::Likes => "likes",
-            Self::Recent => "recent",
         }
     }
 
     /// Returns the short display label for UI sort controls.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Downloads => "Downloads",
             Self::Trending => "Trending",
+            Self::Newest => "Newest",
+            Self::Downloads => "Downloads",
             Self::Likes => "Likes",
-            Self::Recent => "Recent",
         }
     }
 }
@@ -109,54 +116,55 @@ impl HubWeightSort {
 impl FromStr for HubWeightSort {
     type Err = String;
 
-    /// Parses a wire sort string (`downloads`, `trending`, `likes`, or `recent`).
+    /// Parses a wire sort string (`trending`, `newest`, `downloads`, or `likes`; accepts legacy
+    /// `recent` / `last_modified` as `newest`).
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "" | "downloads" => Ok(Self::Downloads),
-            "trending" => Ok(Self::Trending),
+            "" | "trending" => Ok(Self::Trending),
+            "newest" | "recent" | "created_at" | "last_modified" => Ok(Self::Newest),
+            "downloads" => Ok(Self::Downloads),
             "likes" => Ok(Self::Likes),
-            "recent" | "last_modified" => Ok(Self::Recent),
             other => Err(format!(
-                "Unsupported sort `{other}`. Use downloads, trending, likes, or recent."
+                "Unsupported sort `{other}`. Use trending, newest, downloads, or likes."
             )),
         }
     }
 }
 
-/// One Hugging Face GGUF repository providing downloadable weights for a grouped search result.
+/// One Hugging Face GGUF repository returned by `GET /api/weights/search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HubWeightSource {
+pub struct HubWeightRepo {
     pub repo: String,
     pub author: String,
+    pub name: String,
+    #[serde(default)]
+    pub base_repo: Option<String>,
     pub downloads: u64,
     pub likes: u64,
     pub gated: bool,
     pub private: bool,
+    #[serde(default)]
     pub license: Option<String>,
-    pub last_modified: Option<String>,
-}
-
-/// Grouped Hugging Face search entry representing one clean model name across GGUF uploaders.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HubWeightGroup {
-    pub id: String,
-    pub display_name: String,
-    pub base_repo: Option<String>,
-    pub total_downloads: u64,
-    pub max_likes: u64,
+    #[serde(default)]
+    pub created_at: Option<String>,
     #[serde(default)]
     pub last_modified: Option<String>,
-    pub sources: Vec<HubWeightSource>,
+    #[serde(default)]
+    pub parameters: Option<String>,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    #[serde(default)]
+    pub architecture: Option<String>,
 }
 
 /// Response payload for `GET /api/weights/search`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubWeightSearchResponse {
     pub query: String,
-    pub results: Vec<HubWeightGroup>,
+    pub results: Vec<HubWeightRepo>,
 }
 
-/// Cleaned Hugging Face model card summary and structured GGUF facts for a selected model.
+/// Cleaned Hugging Face model card summary and structured GGUF facts for a selected repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubWeightCard {
     pub summary: String,
@@ -165,12 +173,38 @@ pub struct HubWeightCard {
     pub context_length: Option<u64>,
     pub license: Option<String>,
     pub pipeline_tag: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub last_modified: Option<String>,
     pub source_url: String,
 }
 
-/// One downloadable GGUF precision variant (single file or grouped split shards) merged across
-/// matching Hugging Face repositories for a model.
+/// Category of a non-chat auxiliary GGUF file inside a Hugging Face repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubAuxiliaryRole {
+    /// Speculative-decoding draft model (`dflash`, `mtp`, `eagle`, `draft`).
+    Draft,
+    /// Multimodal vision projector (`mmproj`).
+    Vision,
+    /// Importance matrix calibration data (`imatrix`).
+    Calibration,
+    /// LoRA adapter weights (`lora`).
+    Adapter,
+}
+
+/// One non-chat auxiliary GGUF file (or grouped split-shard set) discovered in a Hugging Face
+/// repository and surfaced transparently outside the main loadable weights list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubAuxiliaryFile {
+    pub path: String,
+    pub role: HubAuxiliaryRole,
+    pub size_bytes: u64,
+    pub files: Vec<String>,
+}
+
+/// One downloadable GGUF precision variant (single file or grouped split shards) from a Hugging
+/// Face repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubWeightVariant {
     pub weight_id: String,
@@ -187,6 +221,8 @@ pub struct HubWeightVariant {
 pub struct HubWeightFilesResponse {
     pub repo: String,
     pub variants: Vec<HubWeightVariant>,
+    #[serde(default)]
+    pub auxiliary_files: Vec<HubAuxiliaryFile>,
     #[serde(default)]
     pub card: Option<HubWeightCard>,
 }

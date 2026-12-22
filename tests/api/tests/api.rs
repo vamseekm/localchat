@@ -1127,23 +1127,23 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
     )
     .await;
 
-    // Blank search or invalid sort returns 400 Bad Request.
-    assert_eq!(
-        api.get_status("/api/weights/search?q=%20%20").await,
-        StatusCode::BAD_REQUEST
-    );
+    // Invalid sort returns 400 Bad Request, while blank query browses GGUF repositories.
     assert_eq!(
         api.get_status("/api/weights/search?q=demo&sort=invalid")
             .await,
         StatusCode::BAD_REQUEST
     );
+    let browse: HubWeightSearchResponse = get_json!(api, "/api/weights/search?sort=trending");
+    assert_eq!(browse.query, "");
+    assert_eq!(browse.results.len(), 1);
 
-    // Valid search with explicit downloads sort returns grouped clean model name.
+    // Valid search with explicit downloads sort returns flat repository entry.
     let search: HubWeightSearchResponse =
         get_json!(api, "/api/weights/search?q=demo&sort=downloads");
     assert_eq!(search.results.len(), 1);
-    assert_eq!(search.results[0].display_name, "Demo 3B");
-    assert_eq!(search.results[0].sources[0].repo, "custom/Demo-3B-GGUF");
+    assert_eq!(search.results[0].name, "Demo-3B");
+    assert_eq!(search.results[0].author, "custom");
+    assert_eq!(search.results[0].repo, "custom/Demo-3B-GGUF");
 
     // Inspecting merged repo files returns all non-aux precisions sorted by size plus model card.
     let files: HubWeightFilesResponse = get_json!(
@@ -1156,6 +1156,12 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
         .map(|v| v.quantization.as_str())
         .collect();
     assert_eq!(quants, vec!["Q4_K_M", "BF16"]);
+    assert_eq!(files.auxiliary_files.len(), 1);
+    assert_eq!(files.auxiliary_files[0].path, "mmproj-F16.gguf");
+    assert_eq!(
+        files.auxiliary_files[0].role,
+        protocol::HubAuxiliaryRole::Vision
+    );
     assert_eq!(
         files.card.as_ref().and_then(|c| c.architecture.as_deref()),
         Some("llama")
@@ -1360,4 +1366,527 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
         reloaded.messages[1].sources[0].url,
         "https://example.com/rust"
     );
+}
+
+struct ScriptedToolEngine {
+    passes: Mutex<Vec<Vec<String>>>,
+    seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
+}
+
+impl ScriptedToolEngine {
+    fn new(passes: Vec<Vec<String>>) -> Self {
+        Self {
+            passes: Mutex::new(passes),
+            seen_messages: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl InferenceEngine for ScriptedToolEngine {
+    fn status(&self) -> WeightHealthResponse {
+        WeightHealthResponse {
+            status: EngineStatus::Ready,
+            weights_name: "Scripted Tool Engine".to_string(),
+            error: None,
+        }
+    }
+
+    fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move { Ok(target.name) })
+    }
+
+    fn stream_chat(
+        &self,
+        messages: Vec<ChatMessage>,
+        _params: GenerationParams,
+    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        self.seen_messages.lock().unwrap().push(messages);
+        let chunks = {
+            let mut passes = self.passes.lock().unwrap();
+            if passes.is_empty() {
+                vec!["Done.".to_string()]
+            } else {
+                passes.remove(0)
+            }
+        };
+        let (tx, rx) = mpsc::unbounded();
+        for chunk in chunks {
+            let _ = tx.unbounded_send(StreamEvent::Token(chunk));
+        }
+        let _ = tx.unbounded_send(StreamEvent::Done);
+        Ok(rx)
+    }
+}
+
+#[tokio::test]
+async fn sandbox_run_endpoint_validates_and_executes_python() {
+    use protocol::{SandboxLanguage, SandboxRunRequest, SandboxRunResponse, SandboxRunStatus};
+
+    let api = TestApi::spawn(ApiConfig::new()).await;
+
+    let bad = post_json_resp!(
+        api,
+        "/api/sandbox/run",
+        &SandboxRunRequest {
+            language: SandboxLanguage::Python,
+            code: "   ".to_string(),
+            timeout_ms: None,
+        }
+    );
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    let ok: SandboxRunResponse = post_json!(
+        api,
+        "/api/sandbox/run",
+        &SandboxRunRequest {
+            language: SandboxLanguage::Python,
+            code: "import math\nprint(math.factorial(6))\n2 ** 16".to_string(),
+            timeout_ms: Some(2_000),
+        }
+    );
+    assert_eq!(ok.status, SandboxRunStatus::Completed);
+    assert_eq!(ok.stdout, "720\n");
+    assert_eq!(ok.result.as_deref(), Some("65536"));
+}
+
+#[tokio::test]
+async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence() {
+    let engine = Arc::new(ScriptedToolEngine::new(vec![
+        vec![
+            "<think>Let me calculate with Python.</think>\n".to_string(),
+            "<tool_".to_string(),
+            "call>\n{\"name\":\"run_python\",\"arguments\":{\"code\":\"print(6 * 7)\\n2 ** 10\"}}\n</tool_call>".to_string(),
+            "ignored hallucinated tail".to_string(),
+        ],
+        vec!["The answers are 42 and 1024.".to_string()],
+    ]));
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_engine(Arc::clone(&engine) as _)
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+
+    // Default setting has enable_python = true.
+    let initial: Settings = get_json!(api, "/api/settings");
+    assert!(initial.enable_python);
+
+    let conv_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest { title: None }
+    );
+    assert_eq!(conv_resp.status(), StatusCode::CREATED);
+    let conv: Conversation = conv_resp.json().await.unwrap();
+    let events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: "Compute 6*7 and 2**10".to_string(),
+        }
+    );
+    let combined: String = events
+        .iter()
+        .filter_map(|ev| match ev {
+            StreamEvent::Token(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(combined.contains("<think>Let me calculate with Python.</think>"));
+    assert!(combined.contains("<python_run>"));
+    assert!(combined.contains("\"stdout\":\"42\\n\""));
+    assert!(combined.contains("\"result\":\"1024\""));
+    assert!(combined.contains("The answers are 42 and 1024."));
+    assert!(!combined.contains("ignored hallucinated tail"));
+    assert!(matches!(events.last(), Some(StreamEvent::Done)));
+
+    // Verify pass 2 received the real sandbox output inside <tool_response>.
+    {
+        let seen = engine.seen_messages.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let tool_reply = &seen[1].last().unwrap().content;
+        assert!(tool_reply.contains("<tool_response>"));
+        assert!(tool_reply.contains("42"));
+        assert!(tool_reply.contains("1024"));
+    }
+
+    // Persisted SQLite history keeps the full assistant reply including `<python_run>`.
+    let saved: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    assert_eq!(saved.messages.len(), 2);
+    assert!(saved.messages[1].content.contains("<python_run>"));
+    assert!(
+        saved.messages[1]
+            .content
+            .contains("The answers are 42 and 1024.")
+    );
+
+    // Toggling enable_python off disables automatic tool execution cleanly.
+    let patched: Settings = json_ok!(patch_json_resp!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            enable_python: Some(false),
+            ..Default::default()
+        }
+    ));
+    assert!(!patched.enable_python);
+
+    let raw_engine = Arc::new(ScriptedToolEngine::new(vec![vec![
+        "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"1+1\"}}</tool_call>"
+            .to_string(),
+    ]]));
+    let api_off = TestApi::spawn(
+        ApiConfig::new()
+            .with_engine(Arc::clone(&raw_engine) as _)
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+    let _: Settings = json_ok!(patch_json_resp!(
+        api_off,
+        "/api/settings",
+        &SettingsPatch {
+            enable_python: Some(false),
+            ..Default::default()
+        }
+    ));
+    let conv_off_resp = post_json_resp!(
+        api_off,
+        "/api/conversations",
+        &CreateConversationRequest { title: None }
+    );
+    assert_eq!(conv_off_resp.status(), StatusCode::CREATED);
+    let conv_off: Conversation = conv_off_resp.json().await.unwrap();
+    let events_off = post_sse!(
+        api_off,
+        &format!("/api/conversations/{}/messages", conv_off.id),
+        &SendConversationMessageRequest {
+            content: "Hello".to_string(),
+        }
+    );
+    let text_off: String = events_off
+        .iter()
+        .filter_map(|ev| match ev {
+            StreamEvent::Token(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text_off.contains("<tool_call>"));
+    assert!(!text_off.contains("<python_run>"));
+    assert_eq!(raw_engine.seen_messages.lock().unwrap().len(), 1);
+
+    // Native Qwen4/Qwen3.5 XML `<function=run_python>` tool calls execute identically end-to-end.
+    let xml_engine = Arc::new(ScriptedToolEngine::new(vec![
+        vec![
+            "<think>Let me compute.</think><tool_call>\n<function=run_python>\n<parameter=code>\nprint(334343**5)\n</parameter>\n</function>\n</tool_call>".to_string(),
+        ],
+        vec!["4179088855741086200450174843".to_string()],
+    ]));
+    let api_xml = TestApi::spawn(
+        ApiConfig::new()
+            .with_engine(Arc::clone(&xml_engine) as _)
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+    let conv_xml_resp = post_json_resp!(
+        api_xml,
+        "/api/conversations",
+        &CreateConversationRequest { title: None }
+    );
+    assert_eq!(conv_xml_resp.status(), StatusCode::CREATED);
+    let conv_xml: Conversation = conv_xml_resp.json().await.unwrap();
+    let events_xml = post_sse!(
+        api_xml,
+        &format!("/api/conversations/{}/messages", conv_xml.id),
+        &SendConversationMessageRequest {
+            content: "what is 334343^5".to_string(),
+        }
+    );
+    let text_xml: String = events_xml
+        .iter()
+        .filter_map(|ev| match ev {
+            StreamEvent::Token(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text_xml.contains("<python_run>"));
+    assert!(text_xml.contains("4179088855741086200450174843"));
+    assert!(!text_xml.contains("<function=run_python>"));
+    assert_eq!(xml_engine.seen_messages.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn custom_paused_download_reappears_after_server_restart_and_resumes_via_api() {
+    let weights_dir = tempfile::tempdir().unwrap();
+    let payload = vec![b'P'; 8192];
+    let payload_route = payload.clone();
+    let mock_hf = spawn_router(Router::new().route(
+        "/custom/Resume-Demo-GGUF/resolve/main/Resume-Demo-Q8_0.gguf",
+        head(move || async move { hf_headers(8192, "resume-demo-etag") }).get(move || {
+            let body = payload_route.clone();
+            async move { (hf_headers(body.len(), "resume-demo-etag"), body) }
+        }),
+    ))
+    .await;
+
+    // Seed two paused custom downloads in the HF cache before server startup to simulate a restart.
+    let blobs_dir = weights_dir
+        .path()
+        .join("models--custom--Resume-Demo-GGUF")
+        .join("blobs");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    std::fs::write(
+        blobs_dir.join("resume-demo-etag.incomplete"),
+        vec![0u8; 8192],
+    )
+    .unwrap();
+    std::fs::write(
+        blobs_dir.join("resume-demo-etag.incomplete.resume"),
+        serde_json::json!({
+            "filename": "Resume-Demo-Q8_0.gguf",
+            "file_size": 8192,
+            "ranges": [[0, 2048]],
+            "files": ["Resume-Demo-Q8_0.gguf"],
+            "display_name": "Resume Demo",
+            "quantization": "Q8_0",
+            "total_size_bytes": 8192
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        blobs_dir.join("discard-demo-etag.incomplete"),
+        vec![0u8; 4096],
+    )
+    .unwrap();
+    std::fs::write(
+        blobs_dir.join("discard-demo-etag.incomplete.resume"),
+        serde_json::json!({
+            "filename": "Resume-Demo-Q4_K_M.gguf",
+            "file_size": 4096,
+            "ranges": [[0, 1024]],
+            "files": ["Resume-Demo-Q4_K_M.gguf"],
+            "display_name": "Resume Demo",
+            "quantization": "Q4_K_M",
+            "total_size_bytes": 4096
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Fresh ApiServer instance discovers both paused custom weights via GET /api/weights.
+    let store = Arc::new(
+        WeightStore::new(weights_dir.path().to_path_buf(), vec![]).with_endpoint(Some(mock_hf)),
+    );
+    let api = TestApi::spawn(ApiConfig::new().with_weights(store)).await;
+
+    let initial: WeightsResponse = get_json!(api, "/api/weights");
+    assert_eq!(initial.weights.len(), 1);
+    assert_eq!(initial.weights[0].name, "Resume Demo");
+    assert_eq!(initial.weights[0].variants.len(), 2);
+
+    let q4 = initial.weights[0]
+        .variants
+        .iter()
+        .find(|v| v.quantization == "Q4_K_M")
+        .unwrap();
+    let q8 = initial.weights[0]
+        .variants
+        .iter()
+        .find(|v| v.quantization == "Q8_0")
+        .unwrap();
+    assert_eq!(
+        q8.download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 2048,
+            total_bytes: Some(8192),
+        }
+    );
+
+    // Cancelling Q4_K_M removes only Q4_K_M while keeping Q8_0 paused.
+    let after_cancel: WeightsResponse =
+        post_ok_json!(api, &format!("/api/weights/{}/cancel", q4.id));
+    assert_eq!(after_cancel.weights[0].variants.len(), 1);
+    assert_eq!(after_cancel.weights[0].variants[0].id, q8.id);
+    assert_eq!(
+        after_cancel.weights[0].variants[0].download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 2048,
+            total_bytes: Some(8192),
+        }
+    );
+
+    // Resuming Q8_0 via POST /api/weights/{id}/download finishes and transitions to Downloaded.
+    assert_eq!(
+        api.post_status(&format!("/api/weights/{}/download", q8.id))
+            .await,
+        StatusCode::OK
+    );
+    let q8_id = q8.id.clone();
+    wait_until(
+        3,
+        "resumed custom weight should finish downloading",
+        || async {
+            let list: WeightsResponse = get_json!(api, "/api/weights");
+            list.weights
+                .iter()
+                .flat_map(|m| m.variants.iter())
+                .any(|v| {
+                    v.id == q8_id
+                        && v.download
+                            == WeightDownloadState::Downloaded {
+                                size_bytes: payload.len() as u64,
+                            }
+                })
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn startup_restore_auto_resumes_persisted_download_queue_end_to_end() {
+    let weights_dir = tempfile::tempdir().unwrap();
+    let payload_a = vec![b'A'; 4096];
+    let payload_b = vec![b'B'; 6144];
+    let payload_a_fast = payload_a.clone();
+    let payload_b_fast = payload_b.clone();
+
+    // First server instance has a slow mock for A so B queues behind A before simulated restart.
+    let slow_hf = spawn_router(
+        Router::new()
+            .route(
+                "/custom/Queue-A-GGUF/resolve/main/Queue-A-Q4_K_M.gguf",
+                head(|| async { hf_headers(51_200, "queue-a-etag") }).get(|| async {
+                    let stream = futures::stream::unfold(0usize, |i| async move {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        (i < 200).then(|| (Ok::<Vec<u8>, Infallible>(vec![b'a'; 256]), i + 1))
+                    });
+                    (
+                        hf_headers(51_200, "queue-a-etag"),
+                        axum::body::Body::from_stream(stream),
+                    )
+                }),
+            )
+            .route(
+                "/custom/Queue-B-GGUF/resolve/main/Queue-B-Q8_0.gguf",
+                head(|| async { hf_headers(6144, "queue-b-etag") }),
+            ),
+    )
+    .await;
+
+    let store1 = Arc::new(
+        WeightStore::new(weights_dir.path().to_path_buf(), vec![]).with_endpoint(Some(slow_hf)),
+    );
+    let api1 = TestApi::spawn(ApiConfig::new().with_weights(store1)).await;
+
+    let _: WeightsResponse = post_json!(
+        api1,
+        "/api/weights/download",
+        &DownloadHubWeightRequest {
+            repo: "custom/Queue-A-GGUF".to_string(),
+            display_name: Some("Queue A".to_string()),
+            files: vec!["Queue-A-Q4_K_M.gguf".to_string()],
+            size_bytes: 51_200,
+            quantization: Some("Q4_K_M".to_string()),
+            license: None,
+        }
+    );
+    let after_b: WeightsResponse = post_json!(
+        api1,
+        "/api/weights/download",
+        &DownloadHubWeightRequest {
+            repo: "custom/Queue-B-GGUF".to_string(),
+            display_name: Some("Queue B".to_string()),
+            files: vec!["Queue-B-Q8_0.gguf".to_string()],
+            size_bytes: payload_b.len() as u64,
+            quantization: Some("Q8_0".to_string()),
+            license: None,
+        }
+    );
+    let id_a = after_b
+        .weights
+        .iter()
+        .flat_map(|m| m.variants.iter())
+        .find(|v| v.repo == "custom/Queue-A-GGUF")
+        .unwrap()
+        .id
+        .clone();
+    let b_var = after_b
+        .weights
+        .iter()
+        .flat_map(|m| m.variants.iter())
+        .find(|v| v.repo == "custom/Queue-B-GGUF")
+        .unwrap();
+    let id_b = b_var.id.clone();
+    assert_eq!(
+        b_var.download,
+        WeightDownloadState::Queued {
+            position: 1,
+            downloaded_bytes: 0,
+            total_bytes: Some(payload_b.len() as u64),
+        }
+    );
+
+    // Restart with a fresh WeightStore + ApiServer::build_with_restore against fast mock endpoints.
+    let fast_hf = spawn_router(
+        Router::new()
+            .route(
+                "/custom/Queue-A-GGUF/resolve/main/Queue-A-Q4_K_M.gguf",
+                head(move || async move { hf_headers(4096, "queue-a-fast-etag") }).get(move || {
+                    let body = payload_a_fast.clone();
+                    async move { (hf_headers(body.len(), "queue-a-fast-etag"), body) }
+                }),
+            )
+            .route(
+                "/custom/Queue-B-GGUF/resolve/main/Queue-B-Q8_0.gguf",
+                head(move || async move { hf_headers(6144, "queue-b-fast-etag") }).get(move || {
+                    let body = payload_b_fast.clone();
+                    async move { (hf_headers(body.len(), "queue-b-fast-etag"), body) }
+                }),
+            ),
+    )
+    .await;
+
+    let store2 = Arc::new(
+        WeightStore::new(weights_dir.path().to_path_buf(), vec![]).with_endpoint(Some(fast_hf)),
+    );
+    let (router2, restore2) = ApiServer::build_with_restore(ApiConfig::new().with_weights(store2))
+        .await
+        .unwrap();
+    tokio::spawn(restore2);
+    let api2 = TestApi {
+        base_url: spawn_router(router2).await,
+        client: reqwest::Client::new(),
+    };
+
+    wait_until(
+        4,
+        "both persisted queued weights should auto-resume and finish",
+        || async {
+            let list: WeightsResponse = get_json!(api2, "/api/weights");
+            let a_done = list
+                .weights
+                .iter()
+                .flat_map(|m| m.variants.iter())
+                .any(|v| {
+                    v.id == id_a
+                        && v.download
+                            == WeightDownloadState::Downloaded {
+                                size_bytes: payload_a.len() as u64,
+                            }
+                });
+            let b_done = list
+                .weights
+                .iter()
+                .flat_map(|m| m.variants.iter())
+                .any(|v| {
+                    v.id == id_b
+                        && v.download
+                            == WeightDownloadState::Downloaded {
+                                size_bytes: payload_b.len() as u64,
+                            }
+                });
+            a_done && b_done
+        },
+    )
+    .await;
 }

@@ -13,7 +13,8 @@ All `lib.rs` and `mod.rs` files are pure facades exporting only types and module
 | `crates/inference` | Embedded GGUF (`llama-cpp-2`) inference engine (`LlamaCppEngine`) | `tests/inference` (`inference-tests`) |
 | `crates/research` | DuckDuckGo web search and SSRF-guarded page reading | `tests/research` (`research-tests`) |
 | `crates/tools` | Reusable LLM `Tool` trait, `ToolRegistry`, `ToolPrompt`, and `WebSearchTool` | `tests/tools` (`tools-tests`) |
-| `crates/api` | Pure Axum HTTP/SSE adapter wiring routes to `storage`, `weights`, `inference`, and `tools` | `tests/api` (`api-tests`) |
+| `crates/sandbox` | Pure-Rust embedded Python sandbox (`monty 1.7.0`) | `tests/sandbox` (`sandbox-tests`) |
+| `crates/api` | Pure Axum HTTP/SSE adapter wiring routes to `storage`, `weights`, `inference`, `tools`, and `sandbox` | `tests/api` (`api-tests`) |
 | `crates/backend` | Self-contained server binary + embedded static web assets (`WebAssets`) | `tests/backend` (`backend-tests`) |
 | `web/` | SvelteKit browser application | `web/tests/` |
 
@@ -29,7 +30,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 - The static SvelteKit adapter writes `web/build/`. The backend build script reads its files and generates the embedded asset table.
 
 ## Commercial Licensing Policy (`deny.toml`)
-- `deny.toml` enforces commercial-safe licenses (permissive licenses including `CDLA-Permissive-2.0` for `webpki-root-certs`, plus unmodified file-level `MPL-2.0` used by transitive crates; blocks all GPL/AGPL/LGPL crates).
+- `deny.toml` enforces commercial-safe licenses (permissive licenses including `CDLA-Permissive-2.0` for `webpki-root-certs`, `Python-2.0.1`, `BlueOak-1.0.0`, and `Unicode-DFS-2016` for `monty`, plus unmodified file-level `MPL-2.0` used by transitive crates; blocks all GPL/AGPL/LGPL crates).
 - `llama-cpp-2`, `llama-cpp-sys-2`, and `hf-hub` use permissive licenses (`MIT OR Apache-2.0` / `MIT` / `Apache-2.0`).
 - Bundled UI fonts (`web/static/fonts/IBMPlexSans-*.ttf`) use SIL OFL-1.1 with `web/static/fonts/OFL.txt` included.
 
@@ -46,6 +47,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
   - `cargo test -p inference-tests`
   - `cargo test -p research-tests`
   - `cargo test -p tools-tests`
+  - `cargo test -p sandbox-tests`
   - `cargo test -p api-tests`
   - `cargo test -p backend-tests`
   - `just web-test`

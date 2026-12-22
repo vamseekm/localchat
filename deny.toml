@@ -4,19 +4,23 @@ all-features = false
 [licenses]
 confidence-threshold = 0.8
 # Permissive licenses plus file-level weak copyleft (MPL-2.0, used unmodified by
-# transitive crates cbindgen/dwrote/option-ext). Strong copyleft (GPL/AGPL/LGPL)
-# remains blocked.
+# transitive crates cbindgen/dwrote/option-ext) and Python-2.0.1 (used by monty's
+# vendored pure-Python stdlib modules). Strong copyleft (GPL/AGPL/LGPL) remains
+# blocked.
 allow = [
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BlueOak-1.0.0",
     "ISC",
     "Zlib",
     "Unicode-3.0",
+    "Unicode-DFS-2016",
     "CC0-1.0",
     "BSL-1.0",
     "CDLA-Permissive-2.0",
     "MPL-2.0",
+    "Python-2.0.1",
 ]

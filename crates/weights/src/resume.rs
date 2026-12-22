@@ -1,6 +1,7 @@
 //! Byte-range resume state persisted alongside `.incomplete` blobs so large Xet downloads resume
 //! after pause, transient network errors, or restarts without re-downloading completed chunks.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +10,22 @@ use serde::{Deserialize, Serialize};
 const RESUME_SUFFIX: &str = ".resume";
 const RESUME_TMP_SUFFIX: &str = ".resume.tmp";
 
+/// Optional variant-level metadata persisted inside `.incomplete.resume` so interrupted custom
+/// single-file and multi-shard downloads can be rediscovered with identical IDs after restart.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ResumeVariantMeta {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quantization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) total_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) license: Option<String>,
+}
+
 /// Persisted sorted, disjoint `[start, end)` byte ranges already written to an `.incomplete` blob.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ResumeMap {
@@ -16,16 +33,34 @@ pub(crate) struct ResumeMap {
     filename: String,
     file_size: u64,
     ranges: Vec<(u64, u64)>,
+    #[serde(flatten, default)]
+    meta: ResumeVariantMeta,
 }
 
 impl ResumeMap {
-    /// Creates an empty [`ResumeMap`] for `filename` of `file_size` bytes.
-    pub(crate) fn new(filename: String, file_size: u64) -> Self {
+    /// Creates an empty [`ResumeMap`] for `filename` of `file_size` bytes with `meta`.
+    pub(crate) fn new(filename: String, file_size: u64, meta: ResumeVariantMeta) -> Self {
         Self {
             filename,
             file_size,
             ranges: Vec::new(),
+            meta,
         }
+    }
+
+    /// Returns the repository-relative filename associated with this `.incomplete` blob.
+    pub(crate) fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    /// Returns the expected full byte length of this single blob file.
+    pub(crate) fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    /// Returns optional variant-level metadata persisted for startup rediscovery.
+    pub(crate) fn meta(&self) -> &ResumeVariantMeta {
+        &self.meta
     }
 
     /// Loads and validates a saved [`ResumeMap`] for `incomplete_path` using its current on-disk
@@ -55,11 +90,35 @@ impl ResumeMap {
         Some(parsed)
     }
 
-    /// Backfills `filename` when loading a legacy sidecar that omitted it.
-    pub(crate) fn ensure_filename(&mut self, filename: &str) {
-        if self.filename.is_empty() {
+    /// Backfills `filename` and variant metadata when loading a legacy or partial sidecar,
+    /// returning `true` when any field changed so callers can persist the upgraded sidecar.
+    pub(crate) fn ensure_metadata(&mut self, filename: &str, meta: &ResumeVariantMeta) -> bool {
+        let mut changed = false;
+        if self.filename.is_empty() && !filename.is_empty() {
             self.filename = filename.to_string();
+            changed = true;
         }
+        if self.meta.files.is_empty() && !meta.files.is_empty() {
+            self.meta.files = meta.files.clone();
+            changed = true;
+        }
+        if self.meta.display_name.is_none() && meta.display_name.is_some() {
+            self.meta.display_name = meta.display_name.clone();
+            changed = true;
+        }
+        if self.meta.quantization.is_none() && meta.quantization.is_some() {
+            self.meta.quantization = meta.quantization.clone();
+            changed = true;
+        }
+        if self.meta.total_size_bytes.is_none() && meta.total_size_bytes.is_some() {
+            self.meta.total_size_bytes = meta.total_size_bytes;
+            changed = true;
+        }
+        if self.meta.license.is_none() && meta.license.is_some() {
+            self.meta.license = meta.license.clone();
+            changed = true;
+        }
+        changed
     }
 
     /// Records the written byte interval `[start, end)`, merges overlapping or adjacent intervals,
@@ -130,17 +189,13 @@ impl ResumeMap {
     }
 }
 
-/// Scans `blobs_dir` for valid `.incomplete` + `.incomplete.resume` pairs matching any filename in
-/// `files`, returning `(completed_bytes, total_bytes)` when at least one resumable file is present.
-pub(crate) fn resumable_progress_for_files(
-    blobs_dir: &Path,
-    files: &[String],
-) -> Option<(u64, u64)> {
-    let entries = std::fs::read_dir(blobs_dir).ok()?;
-    let mut completed = 0u64;
-    let mut total = 0u64;
-    let mut matched = false;
-
+/// Scans `blobs_dir` for all valid `.incomplete` + `.incomplete.resume` pairs, returning each
+/// `(incomplete_path, ResumeMap)` pair.
+fn scan_resumable_blobs(blobs_dir: &Path) -> Vec<(PathBuf, ResumeMap)> {
+    let Ok(entries) = std::fs::read_dir(blobs_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
     for path in entries.flatten().map(|e| e.path()) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -152,17 +207,104 @@ pub(crate) fn resumable_progress_for_files(
             continue;
         }
         let incomplete_path = path.with_file_name(incomplete_name);
-        let Some(map) = ResumeMap::load_for_existing(&incomplete_path) else {
-            continue;
-        };
+        if let Some(map) = ResumeMap::load_for_existing(&incomplete_path) {
+            found.push((incomplete_path, map));
+        }
+    }
+    found
+}
+
+/// Lists all valid [`ResumeMap`] records in `blobs_dir` for startup discovery.
+pub(crate) fn list_resumable_maps(blobs_dir: &Path) -> Vec<ResumeMap> {
+    scan_resumable_blobs(blobs_dir)
+        .into_iter()
+        .map(|(_, map)| map)
+        .collect()
+}
+
+/// Scans `blobs_dir` for valid `.incomplete` + `.incomplete.resume` pairs matching any filename in
+/// `files`, returning `(completed_bytes, total_bytes, matched_filenames)` when at least one
+/// resumable file is present (deduplicating repeated filenames by keeping the highest progress).
+pub(crate) fn resumable_progress_for_files(
+    blobs_dir: &Path,
+    files: &[String],
+) -> Option<(u64, u64, HashSet<String>)> {
+    let mut per_file: HashMap<String, (u64, u64)> = HashMap::new();
+    for (_, map) in scan_resumable_blobs(blobs_dir) {
         if !map.filename.is_empty() && files.iter().any(|f| f == &map.filename) {
-            matched = true;
-            completed = completed.saturating_add(map.completed_bytes());
-            total = total.saturating_add(map.file_size);
+            let done = map.completed_bytes();
+            let size = map.file_size;
+            per_file
+                .entry(map.filename)
+                .and_modify(|prev| {
+                    if done > prev.0 || (done == prev.0 && size > prev.1) {
+                        *prev = (done, size);
+                    }
+                })
+                .or_insert((done, size));
         }
     }
 
-    matched.then_some((completed, total))
+    if per_file.is_empty() {
+        return None;
+    }
+
+    let mut completed = 0u64;
+    let mut total = 0u64;
+    let mut matched = HashSet::with_capacity(per_file.len());
+    for (filename, (done, size)) in per_file {
+        matched.insert(filename);
+        completed = completed.saturating_add(done);
+        total = total.saturating_add(size);
+    }
+    Some((completed, total, matched))
+}
+
+/// Removes `.incomplete` blobs and `.resume` sidecars inside `blobs_dir` belonging to `files`
+/// without disturbing sibling downloads in the same repository.
+pub(crate) fn remove_resumable_for_files(blobs_dir: &Path, files: &[String]) {
+    for (incomplete_path, map) in scan_resumable_blobs(blobs_dir) {
+        let matches_file = !map.filename.is_empty() && files.iter().any(|f| f == &map.filename);
+        let matches_group =
+            !map.meta.files.is_empty() && map.meta.files.iter().any(|f| files.contains(f));
+        if matches_file || matches_group {
+            remove_sidecar(&incomplete_path);
+            let _ = std::fs::remove_file(&incomplete_path);
+        }
+    }
+}
+
+/// Removes bare unresumable `.incomplete` files, stale `.resume.tmp` files, and legacy unnamed
+/// `.incomplete` + `.resume` pairs inside `blobs_dir` while preserving named resumable downloads
+/// belonging to other variants.
+pub(crate) fn cleanup_unmatched_incomplete(blobs_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(blobs_dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        let Some(name) = path.is_file().then(|| path.file_name()?.to_str()).flatten() else {
+            continue;
+        };
+        if name.ends_with(RESUME_TMP_SUFFIX) && name.contains(".incomplete") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let incomplete_path = if let Some(incomplete_name) = name.strip_suffix(RESUME_SUFFIX)
+            && incomplete_name.ends_with(".incomplete")
+        {
+            path.with_file_name(incomplete_name)
+        } else if name.ends_with(".incomplete") {
+            path
+        } else {
+            continue;
+        };
+        let keep = ResumeMap::load_for_existing(&incomplete_path)
+            .is_some_and(|map| !map.filename.is_empty());
+        if !keep {
+            remove_sidecar(&incomplete_path);
+            let _ = std::fs::remove_file(&incomplete_path);
+        }
+    }
 }
 
 /// Appends `suffix` to `path` without altering existing file extensions.

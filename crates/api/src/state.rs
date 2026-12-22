@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
-use futures::channel::mpsc::UnboundedReceiver;
 use inference::{InferenceEngine, WeightsTarget};
-use protocol::{ChatMessage, EngineStatus, GenerationParams, StreamEvent, WeightsResponse};
+use protocol::{ChatMessage, EngineStatus, GenerationParams, WeightsResponse};
+use sandbox::SandboxRunner;
 use storage::Storage;
 use tools::ToolRegistry;
 use weights::{WeightError, WeightStore};
+
+use crate::tool_loop::{ChatEventStream, wrap_python_tool_loop};
 
 /// Shared runtime state injected into all `/api/*` HTTP route handlers.
 pub(crate) struct AppState {
@@ -13,6 +15,7 @@ pub(crate) struct AppState {
     pub(crate) weights: Arc<WeightStore>,
     pub(crate) storage: Arc<Storage>,
     pub(crate) tools: Arc<ToolRegistry>,
+    pub(crate) sandbox: Arc<dyn SandboxRunner>,
 }
 
 impl AppState {
@@ -49,8 +52,8 @@ impl AppState {
         self.weights.snapshot(active_name.as_deref().unwrap_or(""))
     }
 
-    /// Starts either direct local inference or the tool-enabled chat stream depending on
-    /// `enable_web_search`.
+    /// Starts either direct local inference or a tool-enabled chat stream combining optional web
+    /// research (`enable_web_search`) and bounded embedded Python execution (`params.enable_python`).
     ///
     /// # Errors
     /// Returns the inference engine's readiness error when weights are not ready.
@@ -59,13 +62,23 @@ impl AppState {
         messages: Vec<ChatMessage>,
         params: GenerationParams,
         enable_web_search: bool,
-    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
-        if !enable_web_search || self.engine.status().status != EngineStatus::Ready {
-            return self.engine.stream_chat(messages, params);
-        }
-        let engine = Arc::clone(&self.engine);
-        Ok(self
-            .tools
-            .run_chat(messages, params, move |msgs, p| engine.stream_chat(msgs, p)))
+    ) -> Result<ChatEventStream, String> {
+        let initial_rx = if !enable_web_search || self.engine.status().status != EngineStatus::Ready
+        {
+            self.engine.stream_chat(messages.clone(), params.clone())?
+        } else {
+            let engine = Arc::clone(&self.engine);
+            self.tools
+                .run_chat(messages.clone(), params.clone(), move |msgs, p| {
+                    engine.stream_chat(msgs, p)
+                })
+        };
+        Ok(wrap_python_tool_loop(
+            Arc::clone(&self.engine),
+            Arc::clone(&self.sandbox),
+            initial_rx,
+            messages,
+            params,
+        ))
     }
 }

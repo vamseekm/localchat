@@ -1,6 +1,146 @@
-// Browser reader for the lchat conversation stream and thinking tags.
+// Browser reader for the lchat conversation stream, thinking tags, and Python run records.
 const openTag = '<think>';
 const closeTag = '</think>';
+const pythonOpenTag = '<python_run>';
+const pythonCloseTag = '</python_run>';
+
+/**
+ * @typedef {import('./sandbox.js').PythonRunRecord} PythonRunRecord
+ * @typedef {{ type: 'thinking'; text: string; open: boolean }
+ *   | { type: 'python'; record: PythonRunRecord }
+ *   | { type: 'answer'; text: string }} ReplySegment
+ */
+
+/** Remove a partial trailing prefix of any known tag while streaming.
+ * @param {string} text
+ * @param {string[]} tags */
+function stripTrailingTagPrefix(text, tags) {
+  let maxLen = 0;
+  let matchedTag = '';
+  for (const tag of tags) {
+    const limit = Math.min(text.length, tag.length - 1);
+    for (let len = limit; len > maxLen; len--) {
+      if (text.endsWith(tag.slice(0, len))) {
+        maxLen = len;
+        matchedTag = tag;
+        break;
+      }
+    }
+  }
+  return { kept: maxLen ? text.slice(0, -maxLen) : text, matchedTag };
+}
+
+/** Validate and parse one serialized PythonRunRecord JSON payload.
+ * @param {string} json
+ * @returns {PythonRunRecord | null} */
+function parsePythonRecord(json) {
+  try {
+    const value = JSON.parse(json);
+    if (!value || typeof value !== 'object') return null;
+    if (typeof value.code !== 'string' || typeof value.status !== 'string') return null;
+    return {
+      code: value.code,
+      status: value.status,
+      stdout: typeof value.stdout === 'string' ? value.stdout : '',
+      stderr: typeof value.stderr === 'string' ? value.stderr : '',
+      result: typeof value.result === 'string' ? value.result : null,
+      duration_ms: typeof value.duration_ms === 'number' ? value.duration_ms : 0,
+      truncated: Boolean(value.truncated)
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Append visible answer text, merging adjacent answer segments cleanly.
+ * @param {ReplySegment[]} segments
+ * @param {string} text */
+function pushAnswer(segments, text) {
+  if (!text.trim()) return;
+  const last = segments[segments.length - 1];
+  if (last && last.type === 'answer') {
+    const prefix = last.text.replace(/[\r\n]+$/, '');
+    const suffix = text.replace(/^[\r\n]+/, '');
+    last.text = [prefix, suffix].filter(Boolean).join('\n\n');
+  } else {
+    segments.push({ type: 'answer', text });
+  }
+}
+
+/** Split an assistant reply into ordered thinking, automatic Python run, and Markdown segments.
+ * @param {string} raw
+ * @returns {{ segments: ReplySegment[]; answerText: string }} */
+export function parseReplySegments(raw) {
+  /** @type {ReplySegment[]} */
+  const segments = [];
+  let cursor = 0;
+
+  // Handle prompt-injected thinking where the model emits `</think>` without an opening `<think>`.
+  const firstOpen = raw.indexOf(openTag);
+  const firstPython = raw.indexOf(pythonOpenTag);
+  const firstClose = raw.indexOf(closeTag);
+  const earliestOpen = Math.min(
+    firstOpen < 0 ? Number.POSITIVE_INFINITY : firstOpen,
+    firstPython < 0 ? Number.POSITIVE_INFINITY : firstPython
+  );
+  if (firstClose >= 0 && firstClose < earliestOpen) {
+    const thought = raw.slice(0, firstClose).trim();
+    if (thought) segments.push({ type: 'thinking', text: thought, open: false });
+    cursor = firstClose + closeTag.length;
+    while (cursor < raw.length && (raw[cursor] === '\r' || raw[cursor] === '\n')) cursor++;
+  }
+
+  while (cursor < raw.length) {
+    const nextThink = raw.indexOf(openTag, cursor);
+    const nextPython = raw.indexOf(pythonOpenTag, cursor);
+    const hasThink = nextThink >= 0;
+    const hasPython = nextPython >= 0;
+
+    if (!hasThink && !hasPython) {
+      const rest = raw.slice(cursor);
+      const { kept, matchedTag } = stripTrailingTagPrefix(rest, [openTag, pythonOpenTag]);
+      const cleaned = kept.replace(/^[\r\n]+/, '');
+      if (cleaned.trim()) pushAnswer(segments, cleaned);
+      if (matchedTag === openTag && !cleaned.trim()) {
+        segments.push({ type: 'thinking', text: '', open: true });
+      }
+      break;
+    }
+
+    const pickThink = hasThink && (!hasPython || nextThink < nextPython);
+    const tagStart = pickThink ? nextThink : nextPython;
+    const before = raw.slice(cursor, tagStart).replace(/[\r\n]+$/, '');
+    if (before.trim()) pushAnswer(segments, before);
+
+    if (pickThink) {
+      const bodyStart = tagStart + openTag.length;
+      const closeIdx = raw.indexOf(closeTag, bodyStart);
+      if (closeIdx < 0) {
+        const { kept } = stripTrailingTagPrefix(raw.slice(bodyStart), [closeTag]);
+        segments.push({ type: 'thinking', text: kept.trim(), open: true });
+        break;
+      }
+      const thought = raw.slice(bodyStart, closeIdx).trim();
+      if (thought) segments.push({ type: 'thinking', text: thought, open: false });
+      cursor = closeIdx + closeTag.length;
+      while (cursor < raw.length && (raw[cursor] === '\r' || raw[cursor] === '\n')) cursor++;
+    } else {
+      const bodyStart = tagStart + pythonOpenTag.length;
+      const closeIdx = raw.indexOf(pythonCloseTag, bodyStart);
+      if (closeIdx < 0) break;
+      const record = parsePythonRecord(raw.slice(bodyStart, closeIdx));
+      if (record) segments.push({ type: 'python', record });
+      cursor = closeIdx + pythonCloseTag.length;
+      while (cursor < raw.length && (raw[cursor] === '\r' || raw[cursor] === '\n')) cursor++;
+    }
+  }
+
+  const answerText = segments
+    .filter(segment => segment.type === 'answer')
+    .map(segment => segment.text)
+    .join('\n\n');
+  return { segments, answerText };
+}
 
 /** Separate visible text from a complete or partial thinking block. @param {string} raw */
 export function parseReply(raw) {

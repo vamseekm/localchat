@@ -2,6 +2,7 @@ export const defaults = {
   auto_load_last_weights: true,
   enable_thinking: true,
   enable_web_search: true,
+  enable_python: true,
   temperature: 0.7,
   top_p: 0.9,
   system_prompt: ''

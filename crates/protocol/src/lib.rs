@@ -1,11 +1,12 @@
 //! Target-agnostic wire contract shared between the `lchat` server (`api`, `storage`, `weights`,
-//! `inference`, `research`) and its browser client.
+//! `inference`, `research`, `sandbox`) and its browser client.
 //!
-//! Exports JSON DTOs for chat, health, weights, research, settings, and conversation endpoints,
-//! plus the [`sse`] line-parsing module.
+//! Exports JSON DTOs for chat, health, weights, research, settings, conversation, and sandbox
+//! endpoints, plus the [`sse`] line-parsing module.
 
 mod chat;
 mod research;
+mod sandbox;
 pub mod sse;
 mod storage;
 mod thinking;
@@ -16,15 +17,24 @@ pub use chat::{
     ChatMessage, ChatRequest, EngineStatus, HealthResponse, Role, StreamEvent, WeightHealthResponse,
 };
 pub use research::{ResearchPhase, ResearchStatus, WebSource};
+pub use sandbox::{
+    PYTHON_RUN_CLOSE_TAG, PYTHON_RUN_OPEN_TAG, PYTHON_TOOL_NAME, PythonRunRecord, PythonToolCall,
+    SANDBOX_DEFAULT_TIMEOUT_MS, SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS,
+    SANDBOX_MIN_TIMEOUT_MS, SandboxLanguage, SandboxRunRequest, SandboxRunResponse,
+    SandboxRunStatus, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOOL_RESPONSE_CLOSE_TAG,
+    TOOL_RESPONSE_OPEN_TAG,
+};
 pub use storage::{
     Conversation, ConversationSummary, CreateConversationRequest, DEFAULT_CONVERSATION_TITLE,
-    DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
-    GenerationParams, SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage,
-    TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest,
+    DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_P, GenerationParams, SendConversationMessageRequest, Settings, SettingsPatch,
+    StoredMessage, TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN,
+    UpdateConversationRequest,
 };
 pub use thinking::{ParsedMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG};
 pub use weights::{
-    DownloadHubWeightRequest, HubWeightCard, HubWeightFilesResponse, HubWeightGroup,
-    HubWeightSearchResponse, HubWeightSort, HubWeightSource, HubWeightVariant, WeightDownloadState,
-    WeightRecord, WeightVariant, WeightsFormat, WeightsResponse,
+    DownloadHubWeightRequest, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
+    HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
+    HubWeightVariant, WeightDownloadState, WeightRecord, WeightVariant, WeightsFormat,
+    WeightsResponse,
 };

@@ -9,7 +9,6 @@ use axum::{
     response::{Response, sse::Event},
 };
 use futures::Stream;
-use futures::channel::mpsc::UnboundedReceiver;
 use protocol::{
     ChatMessage, Role, SendConversationMessageRequest, StoredMessage, StreamEvent, WebSource,
 };
@@ -19,6 +18,7 @@ use crate::{
     http_error::ApiError,
     sse::{single_error_sse, sse_response, to_axum_event},
     state::AppState,
+    tool_loop::ChatEventStream,
     validated_json::ValidatedJson,
 };
 
@@ -106,7 +106,7 @@ enum PersistState {
 /// SSE stream wrapper that forwards [`StreamEvent`] items while persisting the assistant reply
 /// once on normal completion, error, stream end, or early client disconnect when non-empty.
 struct PersistingStream {
-    rx: UnboundedReceiver<StreamEvent>,
+    rx: ChatEventStream,
     storage: Arc<Storage>,
     conversation_id: String,
     weights_name: String,

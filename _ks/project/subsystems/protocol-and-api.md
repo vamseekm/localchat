@@ -6,7 +6,7 @@ Mirror tests: `tests/protocol/tests/protocol.rs`, `tests/api/tests/api.rs`, `tes
 ## `crates/protocol`
 Pure target-agnostic wire DTO and parser crate compiled for both native and `wasm32-unknown-unknown`.
 - `src/lib.rs` (facade): exports types and `pub mod sse`.
-- `src/chat.rs`, `src/storage.rs`, `src/weights.rs`: `Role` (with canonical `as_str` and `FromStr`), `ChatMessage`, `ChatRequest`, `HealthResponse`, `EngineStatus`, `WeightHealthResponse`, `StreamEvent`, `GenerationParams`, `DEFAULT_CONVERSATION_TITLE`, sampling default and range constants (`DEFAULT_TEMPERATURE`, `DEFAULT_TOP_P`, `DEFAULT_ENABLE_THINKING`, `TEMPERATURE_MIN`/`MAX`, `TOP_P_MIN`/`MAX`), `Settings`, `SettingsPatch`, `ConversationSummary`, `StoredMessage`, `Conversation`, `CreateConversationRequest`, `UpdateConversationRequest`, `SendConversationMessageRequest`, `WeightsFormat`, `WeightDownloadState`, `WeightRecord`, `WeightsResponse`, `HubWeightSort`, `HubWeightSource`, `HubWeightGroup`, `HubWeightSearchResponse`, `HubWeightCard`, `HubWeightVariant`, `HubWeightFilesResponse`, `DownloadHubWeightRequest`.
+- `src/chat.rs`, `src/storage.rs`, `src/weights.rs`, `src/sandbox.rs`: `Role` (with canonical `as_str` and `FromStr`), `ChatMessage`, `ChatRequest`, `HealthResponse`, `EngineStatus`, `WeightHealthResponse`, `StreamEvent`, `GenerationParams`, `DEFAULT_CONVERSATION_TITLE`, sampling and tool defaults (`DEFAULT_TEMPERATURE`, `DEFAULT_TOP_P`, `DEFAULT_ENABLE_THINKING`, `DEFAULT_ENABLE_PYTHON`, `TEMPERATURE_MIN`/`MAX`, `TOP_P_MIN`/`MAX`), `Settings`, `SettingsPatch`, `ConversationSummary`, `StoredMessage`, `Conversation`, `CreateConversationRequest`, `UpdateConversationRequest`, `SendConversationMessageRequest`, `SandboxLanguage`, `SandboxRunStatus`, `SandboxRunRequest`, `SandboxRunResponse`, `PythonToolCall`, `PythonRunRecord`, `WeightsFormat`, `WeightDownloadState`, `WeightRecord`, `WeightsResponse`, `HubWeightSort`, `HubWeightSource`, `HubWeightGroup`, `HubWeightSearchResponse`, `HubWeightCard`, `HubWeightVariant`, `HubWeightFilesResponse`, `DownloadHubWeightRequest`.
 - `src/thinking.rs`: `THINK_OPEN_TAG`, `THINK_CLOSE_TAG`, and `ParsedMessage` separating `<think>...</think>` reasoning from final answers and hiding empty `<think></think>` blocks.
 - `src/validate.rs`: declarative `garde` IO validation helpers (non-blank trimmed text, optional non-blank text, strict `owner/name` Hugging Face repo IDs, safe deduplicated relative `.gguf` file paths, finite numeric bounds) applied to inbound request DTOs per [`_ks/code/rust/rules/io-validation.md`](../../code/rust/rules/io-validation.md).
 - `src/sse.rs`: SSE line/chunk parser (`protocol::sse`).
@@ -14,10 +14,11 @@ Pure target-agnostic wire DTO and parser crate compiled for both native and `was
 ## `crates/api`
 Pure HTTP/SSE adapter crate exporting `ApiConfig`, `ApiServer`, and `StartupTask` (no `reqwest`, `dirs`, `anyhow`, or `tokio` dependencies).
 - Core private modules:
-  - `src/config.rs`: `ApiConfig` backed by a mutually exclusive `StorageSource` enum (`InMemory`, `DefaultDir`, `DataDir`, `Custom`) so the last storage builder call always wins.
-  - `src/state.rs`: shared `AppState` distinguishing `active_weights_name` (`EngineStatus::Ready` only) from `protected_weights_name` (`Ready` or `Loading`, so `Failed` weights can be deleted).
+  - `src/config.rs`: `ApiConfig` backed by a mutually exclusive `StorageSource` enum (`InMemory`, `DefaultDir`, `DataDir`, `Custom`) plus optional `sandbox: Option<Arc<dyn SandboxRunner>>` (defaulting to `MontySandbox::default()`).
+  - `src/state.rs`: shared `AppState` holding `storage`, `weights`, `engine`, and `sandbox`, distinguishing `active_weights_name` (`EngineStatus::Ready` only) from `protected_weights_name` (`Ready` or `Loading`, so `Failed` weights can be deleted).
   - `src/validated_json.rs`: shared `ValidatedJson<T>` Axum extractor enforcing `garde` validation at the HTTP boundary.
-  - `src/http_error.rs`: maps storage, weights, validation, and inference errors to HTTP status codes.
+  - `src/http_error.rs`: maps storage, weights, validation, sandbox, and inference errors to HTTP status codes.
+  - `src/tool_loop.rs`: bounded hybrid Python tool-calling stream driver (`MAX_TOOL_STEPS = 4`) shared by `/api/chat` and `/api/conversations/{id}/messages`.
   - `src/sse.rs`: SSE response stream builder.
   - `src/server.rs`: `ApiServer::build` and `ApiServer::build_with_restore` (background auto-load of cached `active_weight_id` when enabled).
 - Route handler tree (`crates/api/src/handlers/`, mirroring HTTP path and verb 1:1):
@@ -38,6 +39,7 @@ Pure HTTP/SSE adapter crate exporting `ApiConfig`, `ApiServer`, and `StartupTask
   - `api/weights/_id/pause/post.rs`: `POST /api/weights/{id}/pause` (pauses an active download while preserving `.incomplete` + `.incomplete.resume` blobs on disk)
   - `api/weights/_id/cancel/post.rs`: `POST /api/weights/{id}/cancel` (aborts the download and discards `.incomplete*` files)
   - `api/weights/_id/load/post.rs`: `POST /api/weights/{id}/load` (persists `active_weight_id`)
+  - `api/sandbox/run/post.rs`: `POST /api/sandbox/run` (validates `SandboxRunRequest` via `garde` and executes code in `state.sandbox`)
 
 ## `crates/backend`
 Thin self-contained server binary exporting only `WebAssets`.

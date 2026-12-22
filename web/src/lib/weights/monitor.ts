@@ -3,7 +3,7 @@ import { get, writable } from 'svelte/store';
 import { requestJson } from '$lib/shared/api.js';
 import { activeDownload } from '$lib/shared/shell';
 import { actionRequest } from './actions.js';
-import type {Action, Group, Model, Variant} from './types';
+import type {Action, HubRepo, Model, Variant} from './types';
 
 export const catalog = writable<Model[] | null>(null);
 export const catalogError = writable('');
@@ -16,7 +16,11 @@ let reader: AbortController | undefined;
 
 function accept(models: Model[]) {
   catalog.set(models);
-  activeDownload.set(models.some(model => model.variants.some(v => v.download.state === 'downloading')));
+  activeDownload.set(
+    models.some(model =>
+      model.variants.some(v => v.download.state === 'downloading' || v.download.state === 'queued')
+    )
+  );
   catalogError.set('');
 }
 
@@ -53,13 +57,13 @@ export function monitorDownloads() {
 
 // Serialize full-catalog mutation snapshots while guarding duplicate actions per row.
 let queue = Promise.resolve();
-export function act(action: Action, row: Variant, group?: Group) {
+export function act(action: Action, row: Variant, hubRepo?: HubRepo) {
   if (get(pending)[row.id]) return;
   pending.update(value => ({...value, [row.id]: action}));
   queue = queue.then(async () => {
     actionError.set('');
     try {
-      const {path, options} = actionRequest(action, row, group);
+      const {path, options} = actionRequest(action, row, hubRepo);
       const data = await requestJson<{weights: Model[]}>(path, options);
       ++generation;
       reader?.abort();

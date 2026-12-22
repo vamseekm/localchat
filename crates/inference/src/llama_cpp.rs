@@ -12,7 +12,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use protocol::{
     ChatMessage, GenerationParams, StreamEvent, THINK_CLOSE_TAG, THINK_OPEN_TAG,
-    WeightHealthResponse,
+    TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, WeightHealthResponse,
 };
 
 use crate::{
@@ -167,6 +167,7 @@ fn run_generation(
         messages,
         params.system_prompt.as_deref(),
         params.enable_thinking,
+        params.enable_python,
     );
     let vocab = weights.vocab();
     let prompt_tokens = vocab.tokenize(formatted.prompt.as_bytes(), true, true);
@@ -262,12 +263,14 @@ fn run_generation(
             break;
         }
 
-        // Qwen4 stores thinking tags as control tokens. Keep these delimiters in the reply.
+        // Qwen4/Qwen3.5 store thinking and tool-call tags as control tokens. Keep these delimiters
+        // in the reply so thinking and tool-call parsers see balanced boundaries.
         let render_tag = vocab.is_control(token)
-            && matches!(
-                vocab.text(token).and_then(|text| text.to_str().ok()),
-                Some(THINK_OPEN_TAG | THINK_CLOSE_TAG)
-            );
+            && match vocab.text(token).and_then(|text| text.to_str().ok()) {
+                Some(THINK_OPEN_TAG | THINK_CLOSE_TAG) => true,
+                Some(TOOL_CALL_OPEN_TAG | TOOL_CALL_CLOSE_TAG) => params.enable_python,
+                _ => false,
+            };
         let bytes = vocab.token_to_piece(token, render_tag, None);
         if let Some(text) = utf8.push(&bytes)
             && !text.is_empty()

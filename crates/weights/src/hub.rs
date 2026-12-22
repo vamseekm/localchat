@@ -1,13 +1,14 @@
-//! Hugging Face Hub GGUF model search, sort, cross-uploader grouping, recursive `.gguf` variant
-//! merging, model card fetching/cleaning, and deterministic custom weights ID helpers.
+//! Hugging Face Hub GGUF repository browse/search, recursive `.gguf` partitioning, model card
+//! fetching/cleaning, and deterministic custom weights ID helpers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
 use protocol::{
-    HubWeightCard, HubWeightGroup, HubWeightSearchResponse, HubWeightSort, HubWeightSource,
+    HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard, HubWeightRepo, HubWeightSearchResponse,
+    HubWeightSort,
 };
 use serde::Deserialize;
 
@@ -19,6 +20,7 @@ const HUB_README_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SEARCH_LIMIT: usize = 25;
 const MAX_MERGED_SOURCES: usize = 5;
 const MAX_CARD_SUMMARY_CHARS: usize = 1_800;
+const MIN_REAL_MODEL_PARAMETERS: u64 = 100_000_000;
 
 /// Returns a shared pooled HTTP client for Hugging Face Hub metadata, file-tree, and README reads.
 ///
@@ -61,6 +63,14 @@ pub(crate) struct GroupedGguf {
     pub(crate) size_bytes: u64,
 }
 
+/// Partitioned GGUF files inside one repository: loadable chat weights and classified auxiliary
+/// sidecar files (draft, vision, calibration, adapter).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RepoGgufPartition {
+    pub(crate) weights: Vec<GroupedGguf>,
+    pub(crate) auxiliary: Vec<HubAuxiliaryFile>,
+}
+
 /// Raw model search entry returned by `GET {endpoint}/api/models`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -71,8 +81,10 @@ struct RawHubModel {
     #[serde(deserialize_with = "deserialize_gated")]
     gated: bool,
     private: bool,
+    created_at: Option<String>,
     last_modified: Option<String>,
     tags: Vec<String>,
+    gguf: Option<RawGgufInfo>,
 }
 
 /// Raw file/directory entry returned by `GET {endpoint}/api/models/{owner}/{name}/tree/main`.
@@ -96,6 +108,7 @@ struct RawTreeLfs {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct RawHubModelDetail {
+    created_at: Option<String>,
     last_modified: Option<String>,
     #[serde(alias = "pipeline_tag")]
     pipeline_tag: Option<String>,
@@ -123,12 +136,11 @@ where
     })
 }
 
-/// Searches Hugging Face Hub for GGUF repositories matching `raw_query`, grouping duplicate
-/// uploaders into clean model names sorted according to `sort`.
+/// Searches or browses Hugging Face Hub for GGUF repositories matching `raw_query` (or all GGUF
+/// repositories when `raw_query` is empty), returning flat repository records ordered by `sort`.
 ///
 /// # Errors
-/// Returns [`WeightError::InvalidInput`] if `raw_query` is blank, or [`WeightError::Upstream`]
-/// if Hugging Face Hub cannot be reached or returns an error response.
+/// Returns [`WeightError::Upstream`] if Hugging Face Hub cannot be reached or returns an error.
 pub(crate) async fn search_hub_models(
     endpoint: &str,
     raw_query: &str,
@@ -137,51 +149,51 @@ pub(crate) async fn search_hub_models(
     auth: Option<&str>,
 ) -> Result<HubWeightSearchResponse, WeightError> {
     let normalized = normalize_hub_query(raw_query);
-    if normalized.is_empty() {
-        return Err(WeightError::InvalidInput(
-            "Search query must not be empty.".to_string(),
-        ));
-    }
-
-    // Fetch extra raw repos so cross-uploader merging still yields up to `group_limit` unique models.
-    let group_limit = limit.clamp(1, MAX_SEARCH_LIMIT);
-    let raw_limit = (group_limit * 4).clamp(20, 80).to_string();
+    let result_limit = limit.clamp(1, MAX_SEARCH_LIMIT);
+    let limit_str = result_limit.to_string();
     let hf_sort = match sort {
-        HubWeightSort::Downloads => "downloads",
         HubWeightSort::Trending => "trendingScore",
+        HubWeightSort::Newest => "createdAt",
+        HubWeightSort::Downloads => "downloads",
         HubWeightSort::Likes => "likes",
-        HubWeightSort::Recent => "lastModified",
     };
 
     let base = endpoint.trim_end_matches('/');
     let mut url = reqwest::Url::parse(&format!("{base}/api/models")).map_err(|err| {
         WeightError::Internal(format!("Invalid Hugging Face search endpoint: {err}"))
     })?;
-    url.query_pairs_mut().extend_pairs([
-        ("search", normalized.as_str()),
-        ("filter", "gguf"),
-        ("sort", hf_sort),
-        ("direction", "-1"),
-        ("limit", &raw_limit),
-        ("expand[]", "downloads"),
-        ("expand[]", "likes"),
-        ("expand[]", "lastModified"),
-        ("expand[]", "gated"),
-        ("expand[]", "private"),
-        ("expand[]", "tags"),
-    ]);
+    {
+        let mut pairs = url.query_pairs_mut();
+        if !normalized.is_empty() {
+            pairs.append_pair("search", normalized.as_str());
+        }
+        pairs.extend_pairs([
+            ("filter", "gguf"),
+            ("sort", hf_sort),
+            ("direction", "-1"),
+            ("limit", &limit_str),
+            ("expand[]", "downloads"),
+            ("expand[]", "likes"),
+            ("expand[]", "createdAt"),
+            ("expand[]", "lastModified"),
+            ("expand[]", "gated"),
+            ("expand[]", "private"),
+            ("expand[]", "tags"),
+            ("expand[]", "gguf"),
+        ]);
+    }
 
     let models: Vec<RawHubModel> = fetch_hub_json(url, "Hugging Face search", auth).await?;
-    let mut results = group_search_results(models, sort);
-    results.truncate(group_limit);
+    let mut results = map_search_results(models, sort);
+    results.truncate(result_limit);
     Ok(HubWeightSearchResponse {
         query: normalized,
         results,
     })
 }
 
-/// Concurrently fetches `.gguf` variants across up to [`MAX_MERGED_SOURCES`] repositories for a
-/// merged model, returning `(repo, variants)` pairs in source priority order.
+/// Concurrently fetches partitioned `.gguf` weights and auxiliary sidecar files across up to
+/// [`MAX_MERGED_SOURCES`] repositories, returning `(repo, partition)` pairs in source priority order.
 ///
 /// Individual failing sources are skipped if at least one source succeeds; returns the first error
 /// only when every requested repository fails.
@@ -193,7 +205,7 @@ pub(crate) async fn fetch_merged_repo_gguf_variants(
     endpoint: &str,
     repos: &[String],
     auth: Option<&str>,
-) -> Result<Vec<(String, Vec<GroupedGguf>)>, WeightError> {
+) -> Result<Vec<(String, RepoGgufPartition)>, WeightError> {
     if repos.is_empty() {
         return Err(WeightError::InvalidInput(
             "At least one repository must be specified.".to_string(),
@@ -252,7 +264,7 @@ pub(crate) async fn fetch_hub_model_card(
     // Fetch structured model detail metadata and raw README in parallel.
     let detail_fut = async {
         let url = reqwest::Url::parse(&format!(
-            "{base}/api/models/{primary}?expand[]=gguf&expand[]=tags&expand[]=lastModified&expand[]=pipeline_tag"
+            "{base}/api/models/{primary}?expand[]=gguf&expand[]=tags&expand[]=createdAt&expand[]=lastModified&expand[]=pipeline_tag"
         ))
         .ok()?;
         fetch_hub_json::<RawHubModelDetail>(url, "Model card metadata", auth)
@@ -275,12 +287,16 @@ pub(crate) async fn fetch_hub_model_card(
 
     let detail = detail.unwrap_or_default();
     let gguf = detail.gguf.unwrap_or_default();
-    let parameters = gguf.total.map(format_parameter_count);
+    let parameters = gguf
+        .total
+        .filter(|&total| total >= MIN_REAL_MODEL_PARAMETERS)
+        .map(format_parameter_count);
+    let context_length = gguf.context_length.filter(|&ctx| ctx > 0);
     let license = extract_license(&detail.tags);
     if summary.is_empty()
         && gguf.architecture.is_none()
         && parameters.is_none()
-        && gguf.context_length.is_none()
+        && context_length.is_none()
         && license.is_none()
     {
         return None;
@@ -290,20 +306,22 @@ pub(crate) async fn fetch_hub_model_card(
         summary,
         architecture: gguf.architecture,
         parameters,
-        context_length: gguf.context_length,
+        context_length,
         license,
         pipeline_tag: detail.pipeline_tag,
+        created_at: detail.created_at,
         last_modified: detail.last_modified,
         source_url: format!("https://huggingface.co/{readme_repo}"),
     })
 }
 
-/// Lists all loadable GGUF precision variants inside one `repo`, sorted ascending by total byte size.
+/// Lists all loadable GGUF precision variants and classified auxiliary sidecar files inside one
+/// `repo`, sorted ascending by total byte size.
 async fn fetch_repo_gguf_variants(
     endpoint: &str,
     repo: &str,
     auth: Option<&str>,
-) -> Result<Vec<GroupedGguf>, WeightError> {
+) -> Result<RepoGgufPartition, WeightError> {
     let (owner, name) = validate_repo_pair(repo)?;
     let base = endpoint.trim_end_matches('/');
     let mut url = reqwest::Url::parse(&format!("{base}/api/models/{owner}/{name}/tree/main"))
@@ -325,7 +343,7 @@ async fn fetch_repo_gguf_variants(
             (entry.path, size)
         })
         .collect();
-    Ok(group_gguf_entries(raw_files))
+    Ok(partition_gguf_entries(raw_files, Some(repo)))
 }
 
 /// Validates a strict `owner/name` repository string and returns `(owner, name)`.
@@ -676,94 +694,71 @@ pub(crate) fn normalize_hub_query(raw: &str) -> String {
     }
 }
 
-/// Groups raw Hugging Face GGUF repositories across uploaders (by canonical cleaned model name so
-/// repos with or without `base_model:` tags merge into one entry) and orders them by `sort`.
-fn group_search_results(models: Vec<RawHubModel>, sort: HubWeightSort) -> Vec<HubWeightGroup> {
-    let mut groups: HashMap<String, (usize, HubWeightGroup)> = HashMap::new();
+/// Converts raw Hugging Face GGUF repository entries into deduplicated flat [`HubWeightRepo`]
+/// records ordered by `sort` without cross-uploader merging.
+fn map_search_results(models: Vec<RawHubModel>, sort: HubWeightSort) -> Vec<HubWeightRepo> {
+    let mut seen = HashSet::new();
+    let mut ordered: Vec<(usize, HubWeightRepo)> = Vec::new();
 
-    // Merge repositories by normalized display name while preserving earliest search rank.
     for (rank, model) in models.into_iter().enumerate() {
         let Some((author, _)) = model.id.split_once('/') else {
             continue;
         };
-        let base_repo = extract_base_repo(&model.tags);
-        let display_name = clean_display_name(base_repo.as_deref().unwrap_or(&model.id));
-        if display_name.is_empty() {
+        if !seen.insert(model.id.clone()) {
             continue;
         }
-        let group_key = display_name.to_ascii_lowercase();
-        let source = HubWeightSource {
-            repo: model.id.clone(),
-            author: author.to_string(),
-            downloads: model.downloads,
-            likes: model.likes,
-            gated: model.gated,
-            private: model.private,
-            license: extract_license(&model.tags),
-            last_modified: model.last_modified,
-        };
-
-        let (_, entry) = groups.entry(group_key.clone()).or_insert_with(|| {
-            (
-                rank,
-                HubWeightGroup {
-                    id: group_key,
-                    display_name,
-                    base_repo: None,
-                    total_downloads: 0,
-                    max_likes: 0,
-                    last_modified: None,
-                    sources: Vec::new(),
-                },
-            )
-        });
-        if entry.base_repo.is_none()
-            && let Some(found_base) = base_repo
-        {
-            entry.id = found_base.clone();
-            entry.base_repo = Some(found_base);
+        let name = repo_model_prefix(&model.id);
+        if name.is_empty() {
+            continue;
         }
-        entry.total_downloads = entry.total_downloads.saturating_add(source.downloads);
-        entry.max_likes = entry.max_likes.max(source.likes);
-        if source.last_modified > entry.last_modified {
-            entry.last_modified = source.last_modified.clone();
-        }
-        if !entry
-            .sources
-            .iter()
-            .any(|existing| existing.repo == source.repo)
-        {
-            entry.sources.push(source);
-        }
+        let gguf = model.gguf.unwrap_or_default();
+        let parameters = gguf
+            .total
+            .filter(|&total| total >= MIN_REAL_MODEL_PARAMETERS)
+            .map(format_parameter_count);
+        let context_length = gguf.context_length.filter(|&ctx| ctx > 0);
+        ordered.push((
+            rank,
+            HubWeightRepo {
+                repo: model.id.clone(),
+                author: author.to_string(),
+                name,
+                base_repo: extract_base_repo(&model.tags),
+                downloads: model.downloads,
+                likes: model.likes,
+                gated: model.gated,
+                private: model.private,
+                license: extract_license(&model.tags),
+                created_at: model.created_at,
+                last_modified: model.last_modified,
+                parameters,
+                context_length,
+                architecture: gguf.architecture,
+            },
+        ));
     }
 
-    // Order uploader sources within each group and sort groups by the requested Hub sort key.
-    let mut ordered: Vec<(usize, HubWeightGroup)> = groups.into_values().collect();
-    for (_, group) in &mut ordered {
-        group.sources.sort_by(|a, b| {
-            b.downloads
-                .cmp(&a.downloads)
-                .then_with(|| a.repo.cmp(&b.repo))
-        });
-    }
     ordered.sort_by(|(rank_a, a), (rank_b, b)| match sort {
-        HubWeightSort::Downloads => b
-            .total_downloads
-            .cmp(&a.total_downloads)
-            .then_with(|| a.display_name.cmp(&b.display_name)),
-        HubWeightSort::Likes => b
-            .max_likes
-            .cmp(&a.max_likes)
-            .then_with(|| b.total_downloads.cmp(&a.total_downloads)),
-        HubWeightSort::Recent => b
-            .last_modified
-            .cmp(&a.last_modified)
-            .then_with(|| b.total_downloads.cmp(&a.total_downloads)),
         HubWeightSort::Trending => rank_a
             .cmp(rank_b)
-            .then_with(|| b.total_downloads.cmp(&a.total_downloads)),
+            .then_with(|| b.downloads.cmp(&a.downloads)),
+        HubWeightSort::Newest => {
+            let date_a = a.created_at.as_deref().or(a.last_modified.as_deref());
+            let date_b = b.created_at.as_deref().or(b.last_modified.as_deref());
+            date_b
+                .cmp(&date_a)
+                .then_with(|| b.downloads.cmp(&a.downloads))
+        }
+        HubWeightSort::Downloads => b
+            .downloads
+            .cmp(&a.downloads)
+            .then_with(|| a.repo.cmp(&b.repo)),
+        HubWeightSort::Likes => b
+            .likes
+            .cmp(&a.likes)
+            .then_with(|| b.downloads.cmp(&a.downloads)),
     });
-    ordered.into_iter().map(|(_, group)| group).collect()
+    ordered.into_iter().map(|(_, repo)| repo).collect()
 }
 
 /// Converts a repository or base-model identifier into a clean display name by stripping the
@@ -814,26 +809,81 @@ fn extract_license(tags: &[String]) -> Option<String> {
     })
 }
 
-/// Filters auxiliary `.gguf` files (`mmproj`, `imatrix`, `mtp`), groups complete split-shard sets
-/// into sorted multi-file entries, extracts precision codes, and sorts ascending by total size.
-pub(crate) fn group_gguf_entries(raw_files: Vec<(String, u64)>) -> Vec<GroupedGguf> {
-    let mut singles = Vec::new();
-    // Map split prefix -> (expected total shards, shard index -> (path, size)).
-    let mut shards = BTreeMap::new();
+/// Accumulator for numbered split-shard GGUF files (`-00001-of-0000N.gguf`).
+struct ShardGroup {
+    total: u32,
+    parts: BTreeMap<u32, (String, u64)>,
+}
+
+impl ShardGroup {
+    /// Inserts one shard entry when its declared total matches the group's expected total.
+    fn insert(&mut self, index: u32, total: u32, path: String, size: u64) {
+        if self.total == total {
+            self.parts.insert(index, (path, size));
+        }
+    }
+
+    /// Finalizes the group when all `1..=total` indices are present, returning sorted file paths
+    /// and their summed byte size.
+    fn finalize(self) -> Option<(Vec<String>, u64)> {
+        if self.parts.len() as u32 != self.total || !self.parts.keys().copied().eq(1..=self.total) {
+            return None;
+        }
+        let size_bytes = self
+            .parts
+            .values()
+            .fold(0u64, |acc, (_, size)| acc.saturating_add(*size));
+        let files: Vec<String> = self.parts.into_values().map(|(path, _)| path).collect();
+        Some((files, size_bytes))
+    }
+}
+
+/// Partitions `.gguf` files into loadable chat weights and classified auxiliary sidecar files
+/// (`draft`, `vision`, `calibration`, `adapter`), grouping complete split-shard sets for both and
+/// disambiguating duplicate loadable labels within a repository without silently dropping files.
+pub(crate) fn partition_gguf_entries(
+    raw_files: Vec<(String, u64)>,
+    repo: Option<&str>,
+) -> RepoGgufPartition {
+    let mut weights = Vec::new();
+    let mut weight_shards: BTreeMap<String, ShardGroup> = BTreeMap::new();
+    let mut auxiliary = Vec::new();
+    let mut aux_shards: BTreeMap<(HubAuxiliaryRole, String), ShardGroup> = BTreeMap::new();
 
     for (path, size) in raw_files {
-        if !path.to_ascii_lowercase().ends_with(".gguf") || is_auxiliary_gguf(&path) {
+        if !path.to_ascii_lowercase().ends_with(".gguf") {
             continue;
         }
-        if let Some((prefix, index, total)) = parse_split_shard(&path) {
-            let entry = shards
-                .entry(prefix)
-                .or_insert_with(|| (total, BTreeMap::new()));
-            if entry.0 == total {
-                entry.1.insert(index, (path, size));
+        if let Some(role) = classify_auxiliary_gguf(&path) {
+            if let Some((prefix, index, total)) = parse_split_shard(&path) {
+                aux_shards
+                    .entry((role, prefix))
+                    .or_insert_with(|| ShardGroup {
+                        total,
+                        parts: BTreeMap::new(),
+                    })
+                    .insert(index, total, path, size);
+            } else {
+                auxiliary.push(HubAuxiliaryFile {
+                    path: path.clone(),
+                    role,
+                    size_bytes: size,
+                    files: vec![path],
+                });
             }
+            continue;
+        }
+
+        if let Some((prefix, index, total)) = parse_split_shard(&path) {
+            weight_shards
+                .entry(prefix)
+                .or_insert_with(|| ShardGroup {
+                    total,
+                    parts: BTreeMap::new(),
+                })
+                .insert(index, total, path, size);
         } else {
-            singles.push(GroupedGguf {
+            weights.push(GroupedGguf {
                 quantization: extract_quantization(&path),
                 files: vec![path],
                 size_bytes: size,
@@ -842,49 +892,181 @@ pub(crate) fn group_gguf_entries(raw_files: Vec<(String, u64)>) -> Vec<GroupedGg
     }
 
     // Keep only complete shard sets (1..=total) sorted in ascending shard index order.
-    for (_, (total, parts)) in shards {
-        if parts.len() as u32 != total || !parts.keys().copied().eq(1..=total) {
-            continue;
-        }
-        let size_bytes = parts
-            .values()
-            .fold(0u64, |acc, (_, size)| acc.saturating_add(*size));
-        let files: Vec<String> = parts.into_values().map(|(path, _)| path).collect();
-        if let Some(first) = files.first() {
-            singles.push(GroupedGguf {
+    for (_, group) in weight_shards {
+        if let Some((files, size_bytes)) = group.finalize()
+            && let Some(first) = files.first()
+        {
+            weights.push(GroupedGguf {
                 quantization: extract_quantization(first),
                 files,
                 size_bytes,
             });
         }
     }
+    for ((role, _), group) in aux_shards {
+        if let Some((files, size_bytes)) = group.finalize()
+            && let Some(first) = files.first()
+        {
+            auxiliary.push(HubAuxiliaryFile {
+                path: first.clone(),
+                role,
+                size_bytes,
+                files,
+            });
+        }
+    }
 
-    singles.sort_by(|a, b| {
+    disambiguate_duplicate_labels(&mut weights, repo);
+
+    weights.sort_by(|a, b| {
         a.size_bytes
             .cmp(&b.size_bytes)
             .then_with(|| a.quantization.cmp(&b.quantization))
             .then_with(|| a.files.cmp(&b.files))
     });
-    singles
+    auxiliary.sort_by(|a, b| {
+        a.role
+            .cmp(&b.role)
+            .then_with(|| a.size_bytes.cmp(&b.size_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    RepoGgufPartition { weights, auxiliary }
 }
 
-/// Returns `true` for non-chat auxiliary GGUF files (vision projectors, imatrix calibration data,
-/// and multi-token prediction draft sidecars).
-fn is_auxiliary_gguf(path: &str) -> bool {
+/// Returns loadable GGUF entries for local cache discovery, excluding all classified auxiliary
+/// sidecars (`draft`, `vision`, `calibration`, `adapter`).
+pub(crate) fn group_gguf_entries(
+    raw_files: Vec<(String, u64)>,
+    repo: Option<&str>,
+) -> Vec<GroupedGguf> {
+    partition_gguf_entries(raw_files, repo).weights
+}
+
+/// Disambiguates loadable entries within a repository that share an extracted precision label
+/// (such as duplicate `Q8_0` variants or fallback `"GGUF"` files) by stripping the redundant model
+/// name prefix from the file stem and including the parent directory only if stems still collide.
+fn disambiguate_duplicate_labels(weights: &mut [GroupedGguf], repo: Option<&str>) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for entry in weights.iter() {
+        *counts
+            .entry(entry.quantization.to_ascii_uppercase())
+            .or_insert(0) += 1;
+    }
+
+    let duplicate_indices: Vec<usize> = weights
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            (counts
+                .get(&entry.quantization.to_ascii_uppercase())
+                .copied()
+                .unwrap_or(0)
+                > 1)
+            .then_some(idx)
+        })
+        .collect();
+    if duplicate_indices.is_empty() {
+        return;
+    }
+
+    let model_prefix = repo.map(repo_model_prefix).filter(|p| !p.is_empty());
+    let mut stem_counts: HashMap<String, usize> = HashMap::new();
+    let candidates: Vec<(usize, String, Option<String>)> = duplicate_indices
+        .into_iter()
+        .map(|idx| {
+            let first = weights[idx].files.first().map_or("", String::as_str);
+            let stem_without_shard = parse_split_shard(first)
+                .map(|(prefix, _, _)| prefix)
+                .or_else(|| strip_gguf_ext(first).map(str::to_string))
+                .unwrap_or_else(|| first.to_string());
+            let (parent, filename_stem) = match stem_without_shard.rsplit_once('/') {
+                Some((dir, name)) => (Some(dir.to_string()), name),
+                None => (None, stem_without_shard.as_str()),
+            };
+            let trimmed_stem = strip_model_prefix(filename_stem, model_prefix.as_deref());
+            *stem_counts
+                .entry(trimmed_stem.to_ascii_lowercase())
+                .or_insert(0) += 1;
+            (idx, trimmed_stem, parent)
+        })
+        .collect();
+
+    for (idx, stem, parent) in candidates {
+        let needs_parent = stem_counts
+            .get(&stem.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1;
+        let label = match (needs_parent, parent) {
+            (true, Some(dir)) if !dir.is_empty() => format!("{dir}/{stem}"),
+            _ => stem,
+        };
+        if !label.is_empty() {
+            weights[idx].quantization = label;
+        }
+    }
+}
+
+/// Extracts the base model filename prefix from `owner/Model-Name-GGUF` (`Model-Name`).
+fn repo_model_prefix(repo: &str) -> String {
+    let name = repo.rsplit_once('/').map_or(repo, |(_, n)| n);
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with("-gguf") || lower.ends_with("_gguf") || lower.ends_with(".gguf") {
+        name[..name.len() - 5].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Strips a redundant leading `prefix` (and separator `-`, `_`, or `.`) from `stem` case-insensitively.
+fn strip_model_prefix(stem: &str, prefix: Option<&str>) -> String {
+    if let Some(prefix) = prefix
+        && stem.len() > prefix.len()
+        && stem.is_char_boundary(prefix.len())
+        && stem[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        let rest = stem[prefix.len()..].trim_start_matches(['-', '_', '.']);
+        if !rest.is_empty() {
+            return rest.to_string();
+        }
+    }
+    stem.to_string()
+}
+
+/// Classifies non-chat auxiliary GGUF files into [`HubAuxiliaryRole`], returning `None` for
+/// loadable chat weight checkpoints.
+pub(crate) fn classify_auxiliary_gguf(path: &str) -> Option<HubAuxiliaryRole> {
     let mut segments = path.rsplit('/');
     let filename = segments.next().unwrap_or(path).to_ascii_lowercase();
-    let in_mtp_dir = segments.any(|seg| seg.eq_ignore_ascii_case("mtp"));
-    in_mtp_dir
-        || filename.contains("mmproj")
-        || filename.starts_with("imatrix")
-        || filename
-            .split(['-', '_', '.'])
-            .any(|token| matches!(token, "imatrix" | "mtp"))
+    let dirs: Vec<String> = segments.map(str::to_ascii_lowercase).collect();
+    let tokens: Vec<&str> = filename.split(['-', '_', '.']).collect();
+
+    if filename.contains("mmproj") {
+        return Some(HubAuxiliaryRole::Vision);
+    }
+    if filename.starts_with("imatrix") || tokens.contains(&"imatrix") {
+        return Some(HubAuxiliaryRole::Calibration);
+    }
+    let is_draft_dir = dirs
+        .iter()
+        .any(|seg| matches!(seg.as_str(), "dflash" | "mtp" | "eagle" | "draft"));
+    let is_draft_token = tokens
+        .iter()
+        .any(|tok| matches!(*tok, "dflash" | "mtp" | "eagle" | "draft"));
+    if is_draft_dir || is_draft_token {
+        return Some(HubAuxiliaryRole::Draft);
+    }
+    let is_adapter_dir = dirs.iter().any(|seg| seg == "lora");
+    if is_adapter_dir || tokens.contains(&"lora") {
+        return Some(HubAuxiliaryRole::Adapter);
+    }
+    None
 }
 
 /// Parses a `llama.cpp` split-shard filename (`<prefix>-00001-of-00002.gguf`) into
 /// `(prefix, shard_index, shard_total)`.
-fn parse_split_shard(path: &str) -> Option<(String, u32, u32)> {
+pub(crate) fn parse_split_shard(path: &str) -> Option<(String, u32, u32)> {
     let stem = strip_gguf_ext(path)?;
     // Expect `-NNNNN-of-MMMMM` (15 ASCII bytes) at the end of `stem`.
     let split_at = stem
@@ -958,13 +1140,16 @@ fn find_precision_in_tokens(tokens: &[&str]) -> Option<String> {
 fn is_precision_token(upper: &str) -> bool {
     matches!(
         upper,
-        "BF16" | "F16" | "F32" | "FP16" | "FP32" | "FP8" | "INT4" | "INT8"
-    ) || upper.starts_with("MXFP")
-        || ["IQ", "TQ", "Q"].into_iter().any(|prefix| {
-            upper.strip_prefix(prefix).is_some_and(|rest| {
-                rest.as_bytes().first().is_some_and(u8::is_ascii_digit) && rest.contains('_')
-            })
+        "BF16" | "F16" | "F32" | "FP4" | "FP8" | "FP16" | "FP32" | "INT4" | "INT8"
+    ) || ["MXFP", "NVFP"].into_iter().any(|prefix| {
+        upper
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    }) || ["IQ", "TQ", "Q"].into_iter().any(|prefix| {
+        upper.strip_prefix(prefix).is_some_and(|rest| {
+            rest.as_bytes().first().is_some_and(u8::is_ascii_digit) && rest.contains('_')
         })
+    })
 }
 
 /// Strips a case-insensitive `.gguf` extension from `path`.

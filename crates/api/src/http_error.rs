@@ -2,6 +2,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use sandbox::SandboxError;
 use storage::StorageError;
 use weights::WeightError;
 
@@ -51,6 +52,17 @@ impl From<StorageError> for ApiError {
             StorageError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
             StorageError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             StorageError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+        };
+        Self::new(status, msg)
+    }
+}
+
+impl From<SandboxError> for ApiError {
+    /// Maps a domain [`SandboxError`] into a plain-text HTTP `400` or `500` response.
+    fn from(err: SandboxError) -> Self {
+        let (status, msg) = match err {
+            SandboxError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
+            SandboxError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
         };
         Self::new(status, msg)
     }

@@ -17,9 +17,10 @@ Mirror tests: `tests/storage/tests/storage.rs`.
   - `2026-11-28-000002_soft_deletes`
   - `2026-11-28-000003_enable_thinking`
   - `2026-12-07-000001_selection_tickets` adds the last issued and applied ticket to the settings row. Both start at zero for existing databases.
+  - `2026-12-14-000001_enable_python` adds `enable_python` (`INTEGER NOT NULL DEFAULT 1`) to `settings`.
 
 ## Persisted Data and Domain Rules
-- **Singleton `settings` row**: stores `active_weight_id`, `auto_load_last_weights`, `active_conversation_id`, `system_prompt`, `temperature`, `top_p`, and `enable_thinking` (defaults to `true`). `patch_settings` reads the row, validates `active_conversation_id`, updates the row, and reads counts inside one atomic SQLite transaction.
+- **Singleton `settings` row**: stores `active_weight_id`, `auto_load_last_weights`, `active_conversation_id`, `system_prompt`, `temperature`, `top_p`, `enable_thinking` (defaults to `true`), and `enable_python` (defaults to `true`). `patch_settings` reads the row, validates `active_conversation_id`, updates the row, and reads counts inside one atomic SQLite transaction.
 - **Validation**: validates inbound `protocol` DTOs via `garde`'s `.validate()` before persisting changes (see [`_ks/code/rust/rules/io-validation.md`](../../code/rust/rules/io-validation.md)).
 - **`conversations` and ordered `messages`**:
   - Uses canonical `protocol::Role` conversions and `DEFAULT_CONVERSATION_TITLE` (`"New chat"`), auto-titling default conversations from the first user message.

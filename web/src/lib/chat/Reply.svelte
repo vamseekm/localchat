@@ -1,9 +1,19 @@
-<!-- Render an assistant reply with selectable clipped thinking and XSS-free Markdown blocks. -->
+<!-- Render an assistant reply with selectable thinking, collapsible Auto Python runs, and XSS-free Markdown blocks. -->
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { copyText } from '$lib/shared/clipboard';
-  import { parseReply } from './protocol.js';
+  import { parseReplySegments } from './protocol.js';
   import { parseMarkdown, type InlineRun } from './markdown.js';
+  import {
+    formatRunOutput,
+    formatRunPreview,
+    isRunnablePython,
+    runPython
+  } from './sandbox.js';
+
+  type CodeRunState =
+    | { status: 'running' }
+    | { status: 'done'; text: string; isError: boolean };
 
   type WebSource = { title: string; url: string; snippet?: string };
   type ResearchStatus = { phase: string; detail: string };
@@ -19,8 +29,7 @@
     sources?: WebSource[];
     researchStatus?: ResearchStatus | null;
   } = $props();
-  let parsed = $derived(parseReply(content));
-  let blocks = $derived(parseMarkdown(parsed.answer));
+  let parsed = $derived(parseReplySegments(content));
   let safeSources = $derived(
     sources.filter(s => /^https?:\/\//i.test(s.url))
   );
@@ -30,13 +39,16 @@
     if (researchStatus.phase === 'reading') return `Reading: ${researchStatus.detail}`;
     return researchStatus.detail;
   });
-  let expanded = $state(false);
-  let height = $state(0);
-  let clipped = $derived(height > 60);
+  let expandedThoughts = $state<Record<number, boolean>>({});
+  let thoughtHeights = $state<Record<number, number>>({});
+  let expandedAutos = $state<Record<number, boolean>>({});
+  let runStates = $state<Record<string, CodeRunState>>({});
   let copiedKey = $state('');
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  const runControllers = new Map<string, AbortController>();
+  const runGenerations = new Map<string, number>();
 
-  /** Copy a code fence or full answer and briefly confirm with Copied feedback. */
+  /** Copy a code fence, automatic run script, or full answer with transient Copied feedback. */
   async function copy(key: string, value: string) {
     if (!(await copyText(value))) return;
     copiedKey = key;
@@ -45,12 +57,59 @@
   }
 
   /** Expand a clipped thinking preview on click without interfering with text selection. */
-  function expandPreview() {
-    if (!clipped || expanded || window.getSelection()?.toString()) return;
-    expanded = true;
+  function expandPreview(segIdx: number, clipped: boolean) {
+    if (!clipped || expandedThoughts[segIdx] || window.getSelection()?.toString()) return;
+    expandedThoughts[segIdx] = true;
   }
 
-  onDestroy(() => clearTimeout(copyTimer));
+  /** Toggle an automatic AI Python run disclosure open or closed. */
+  function toggleAuto(segIdx: number) {
+    expandedAutos[segIdx] = !expandedAutos[segIdx];
+  }
+
+  /** Run a completed Python code block in the embedded sandbox with per-block cancellation. */
+  async function runCode(key: string, code: string) {
+    if (runControllers.has(key)) return;
+    const controller = new AbortController();
+    const generation = (runGenerations.get(key) ?? 0) + 1;
+    runControllers.set(key, controller);
+    runGenerations.set(key, generation);
+    runStates[key] = { status: 'running' };
+
+    try {
+      const response = await runPython(code, controller.signal);
+      if (controller.signal.aborted || runGenerations.get(key) !== generation) return;
+      const formatted = formatRunOutput(response);
+      runStates[key] = { status: 'done', text: formatted.text, isError: formatted.isError };
+    } catch (err) {
+      if (controller.signal.aborted || runGenerations.get(key) !== generation) return;
+      const message = err instanceof Error ? err.message : String(err);
+      runStates[key] = { status: 'done', text: message, isError: true };
+    } finally {
+      if (runControllers.get(key) === controller) runControllers.delete(key);
+    }
+  }
+
+  /** Cancel an active manual Python execution and clear its pending state. */
+  function stopCode(key: string) {
+    const controller = runControllers.get(key);
+    if (!controller) return;
+    runControllers.delete(key);
+    runGenerations.set(key, (runGenerations.get(key) ?? 0) + 1);
+    controller.abort();
+    delete runStates[key];
+  }
+
+  /** Dismiss the captured output pane for a manually executed Python code block. */
+  function clearRun(key: string) {
+    delete runStates[key];
+  }
+
+  onDestroy(() => {
+    clearTimeout(copyTimer);
+    for (const controller of runControllers.values()) controller.abort();
+    runControllers.clear();
+  });
 </script>
 
 {#snippet inline(runs: InlineRun[])}
@@ -62,6 +121,34 @@
     {:else if run.type === 'link'}<a href={run.href} target="_blank" rel="noreferrer">{run.text}</a>
     {:else}{run.text}{/if}
   {/each}
+{/snippet}
+
+{#snippet chevronIcon(open: boolean)}
+  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    {#if open}<path d="M2.5 4.5L6 8l3.5-3.5" />{:else}<path d="M4.5 2.5L8 6l-3.5 3.5" />{/if}
+  </svg>
+{/snippet}
+
+{#snippet playIcon()}
+  <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <path d="M4.5 3.2 12.8 8l-8.3 4.8V3.2Z" />
+  </svg>
+{/snippet}
+
+{#snippet outputPane(text: string, isError: boolean, clearKey?: string)}
+  <div class="code-output">
+    <div class="output-head">
+      <span>Output</span>
+      {#if clearKey}
+        <button type="button" class="copy-btn" onclick={() => clearRun(clearKey)}>Clear</button>
+      {/if}
+    </div>
+    {#if isError}
+      <pre class="output-body output-err" role="alert">{text}</pre>
+    {:else}
+      <pre class="output-body">{text}</pre>
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet copyIcon(copied: boolean)}
@@ -85,93 +172,153 @@
     </div>
   {/if}
 
-  {#if parsed.thinking || (live && parsed.open)}
-    <div class="thought">
-      <button
-        type="button"
-        class="heading"
-        aria-expanded={clipped ? expanded : undefined}
-        disabled={!clipped}
-        onclick={() => { expanded = !expanded; }}
-      >
-        {#if live && parsed.open}
-          <i class="live"></i>Thinking...
-        {:else if clipped}
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            {#if expanded}<path d="M2.5 4.5L6 8l3.5-3.5" />{:else}<path d="M4.5 2.5L8 6l-3.5 3.5" />{/if}
-          </svg>
-          Thinking
-        {:else}
-          <i></i>Thinking
-        {/if}
-      </button>
-      {#if parsed.thinking}
-        <div
-          class="preview"
-          class:collapsed={!expanded}
-          class:clipped={clipped && !expanded}
-          class:streaming={live && parsed.open}
-          role="presentation"
-          onclick={expandPreview}
-        >
-          <span bind:clientHeight={height}>{parsed.thinking}</span>
+  {#each parsed.segments as segment, segIdx}
+    {#if segment.type === 'thinking'}
+      {#if segment.text || (live && segment.open)}
+        {@const clipped = (thoughtHeights[segIdx] ?? 0) > 60}
+        {@const expanded = Boolean(expandedThoughts[segIdx])}
+        <div class="thought">
+          <button
+            type="button"
+            class="heading"
+            aria-expanded={clipped ? expanded : undefined}
+            disabled={!clipped}
+            onclick={() => { expandedThoughts[segIdx] = !expanded; }}
+          >
+            {#if live && segment.open}
+              <i class="live"></i>Thinking...
+            {:else if clipped}
+              {@render chevronIcon(expanded)}
+              Thinking
+            {:else}
+              <i></i>Thinking
+            {/if}
+          </button>
+          {#if segment.text}
+            <div
+              class="preview"
+              class:collapsed={!expanded}
+              class:clipped={clipped && !expanded}
+              class:streaming={live && segment.open}
+              role="presentation"
+              onclick={() => expandPreview(segIdx, clipped)}
+            >
+              <span bind:clientHeight={thoughtHeights[segIdx]}>{segment.text}</span>
+            </div>
+          {/if}
         </div>
       {/if}
-    </div>
+    {:else if segment.type === 'python'}
+      {@const open = Boolean(expandedAutos[segIdx])}
+      {@const preview = formatRunPreview(segment.record)}
+      {@const output = formatRunOutput(segment.record)}
+      {@const autoCopyKey = `auto-${segIdx}`}
+      <div class="thought auto-run">
+        <button
+          type="button"
+          class="heading auto-heading"
+          aria-expanded={open}
+          onclick={() => toggleAuto(segIdx)}
+        >
+          {@render chevronIcon(open)}
+          <span>Auto</span>
+          {#if preview}
+            <span class="auto-preview" class:auto-err={output.isError}>{preview}</span>
+          {/if}
+        </button>
+        {#if open}
+          <div class="auto-body">
+            <div class="code-block">
+              <div class="code-head">
+                <span>python</span>
+                <button type="button" class="copy-btn" onclick={() => copy(autoCopyKey, segment.record.code)}>
+                  {@render copyIcon(copiedKey === autoCopyKey)}
+                  {copiedKey === autoCopyKey ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <pre><code>{segment.record.code}</code></pre>
+              {@render outputPane(output.text, output.isError)}
+            </div>
+          </div>
+        {/if}
+      </div>
+    {:else}
+      {@const blocks = parseMarkdown(segment.text)}
+      {#if blocks.length}
+        <div class="answer">
+          {#each blocks as block, blockIdx}
+            {#if block.type === 'heading'}
+              {#if block.level === 1}<h1>{@render inline(block.runs)}</h1>
+              {:else if block.level === 2}<h2>{@render inline(block.runs)}</h2>
+              {:else}<h3>{@render inline(block.runs)}</h3>{/if}
+            {:else if block.type === 'paragraph'}
+              <p>{@render inline(block.runs)}</p>
+            {:else if block.type === 'code'}
+              {@const key = `code-${segIdx}-${blockIdx}`}
+              {@const runnable = !live && isRunnablePython(block.language)}
+              {@const runState = runStates[key]}
+              <div class="code-block">
+                <div class="code-head">
+                  <span>{block.language || 'code'}</span>
+                  <div class="code-actions">
+                    {#if runnable}
+                      {#if runState?.status === 'running'}
+                        <button type="button" class="copy-btn running" onclick={() => stopCode(key)}>
+                          <i class="live"></i>Stop
+                        </button>
+                      {:else}
+                        <button type="button" class="copy-btn" onclick={() => runCode(key, block.code)}>
+                          {@render playIcon()}
+                          Run
+                        </button>
+                      {/if}
+                    {/if}
+                    <button type="button" class="copy-btn" onclick={() => copy(key, block.code)}>
+                      {@render copyIcon(copiedKey === key)}
+                      {copiedKey === key ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                </div>
+                <pre><code>{block.code}</code></pre>
+                {#if runState && runState.status === 'done'}
+                  {@render outputPane(runState.text, runState.isError, key)}
+                {/if}
+              </div>
+            {:else if block.type === 'list'}
+              {#if block.ordered}
+                <ol>{#each block.items as item}<li>{@render inline(item)}</li>{/each}</ol>
+              {:else}
+                <ul>{#each block.items as item}<li>{@render inline(item)}</li>{/each}</ul>
+              {/if}
+            {:else if block.type === 'blockquote'}
+              <blockquote>{@render inline(block.runs)}</blockquote>
+            {:else if block.type === 'table'}
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>{#each block.headers as header}<th>{@render inline(header)}</th>{/each}</tr>
+                  </thead>
+                  <tbody>
+                    {#each block.rows as row}
+                      <tr>{#each row as cell}<td>{@render inline(cell)}</td>{/each}</tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {:else if block.type === 'rule'}
+              <hr />
+            {/if}
+          {/each}
+        </div>
+      {/if}
+    {/if}
+  {/each}
+
+  {#if !parsed.segments.length && live && !statusText}
+    <div class="answer"><p>...</p></div>
   {/if}
 
-  <div class="answer">
-    {#if blocks.length}
-      {#each blocks as block, idx}
-        {#if block.type === 'heading'}
-          {#if block.level === 1}<h1>{@render inline(block.runs)}</h1>
-          {:else if block.level === 2}<h2>{@render inline(block.runs)}</h2>
-          {:else}<h3>{@render inline(block.runs)}</h3>{/if}
-        {:else if block.type === 'paragraph'}
-          <p>{@render inline(block.runs)}</p>
-        {:else if block.type === 'code'}
-          {@const key = `code-${idx}`}
-          <div class="code-block">
-            <div class="code-head">
-              <span>{block.language || 'code'}</span>
-              <button type="button" class="copy-btn" onclick={() => copy(key, block.code)}>
-                {@render copyIcon(copiedKey === key)}
-                {copiedKey === key ? 'Copied' : 'Copy'}
-              </button>
-            </div>
-            <pre><code>{block.code}</code></pre>
-          </div>
-        {:else if block.type === 'list'}
-          {#if block.ordered}
-            <ol>{#each block.items as item}<li>{@render inline(item)}</li>{/each}</ol>
-          {:else}
-            <ul>{#each block.items as item}<li>{@render inline(item)}</li>{/each}</ul>
-          {/if}
-        {:else if block.type === 'blockquote'}
-          <blockquote>{@render inline(block.runs)}</blockquote>
-        {:else if block.type === 'table'}
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>{#each block.headers as header}<th>{@render inline(header)}</th>{/each}</tr>
-              </thead>
-              <tbody>
-                {#each block.rows as row}
-                  <tr>{#each row as cell}<td>{@render inline(cell)}</td>{/each}</tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        {:else if block.type === 'rule'}
-          <hr />
-        {/if}
-      {/each}
-    {:else if live && !parsed.thinking && !parsed.open && !statusText}
-      <p>...</p>
-    {/if}
-  </div>
-
-  {#if safeSources.length && (!live || parsed.answer)}
+  {#if safeSources.length && (!live || parsed.answerText)}
     <div class="sources" aria-label="Sources">
       <div class="sources-title">Sources</div>
       <ol class="sources-list">
@@ -187,9 +334,9 @@
     </div>
   {/if}
 
-  {#if !live && parsed.answer}
+  {#if !live && parsed.answerText}
     <div class="reply-actions">
-      <button type="button" class="copy-btn" aria-label="Copy reply" onclick={() => copy('reply', parsed.answer)}>
+      <button type="button" class="copy-btn" aria-label="Copy reply" onclick={() => copy('reply', parsed.answerText)}>
         {@render copyIcon(copiedKey === 'reply')}
         {copiedKey === 'reply' ? 'Copied' : 'Copy'}
       </button>
@@ -254,6 +401,7 @@
     display: inline-flex;
     align-items: center;
     align-self: flex-start;
+    max-width: 100%;
     gap: 6px;
     min-height: 24px;
     padding: 0;
@@ -293,6 +441,23 @@
   }
   .preview > span { flex: none; }
   .collapsed { max-height: 60px; }
+
+  .auto-heading { min-width: 0; }
+  .auto-preview {
+    font-weight: 400;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .auto-preview.auto-err { color: var(--text); }
+  .auto-body {
+    margin-top: 2px;
+    margin-left: 5px;
+    padding-left: 14px;
+    border-left: 2px solid var(--elevated);
+    color: var(--text);
+  }
 
   .answer {
     display: flex;
@@ -357,6 +522,11 @@
     font-size: var(--text-meta);
     color: var(--muted);
   }
+  .code-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
   .code-block pre {
     margin: 0;
     padding: 12px 14px;
@@ -370,6 +540,30 @@
     padding: 0;
     border-radius: 0;
     font-size: inherit;
+  }
+
+  .code-output {
+    background: var(--surface-deep);
+    border-top: 1px solid var(--hairline);
+  }
+  .output-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 12px 0 14px;
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+  .code-block pre.output-body {
+    padding: 8px 14px 12px;
+    color: var(--text);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .code-block pre.output-err {
+    color: var(--text);
+    font-weight: 600;
   }
 
   .table-wrap {
@@ -422,4 +616,5 @@
     font-weight: 600;
   }
   .copy-btn:hover { background: var(--elevated); color: var(--text); }
+  .copy-btn.running { background: var(--elevated); color: var(--text); }
 </style>

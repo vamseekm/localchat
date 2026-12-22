@@ -131,6 +131,7 @@ fn formatted_prompt_handles_qwen4_qwen35_and_standard_templates() {
         &history,
         Some("Be concise."),
         true,
+        false,
     );
     assert_eq!(
         qwen4_on.prompt,
@@ -145,7 +146,8 @@ fn formatted_prompt_handles_qwen4_qwen35_and_standard_templates() {
     assert_eq!(qwen4_on.presence_penalty, 0.0);
 
     // Qwen4 with thinking disabled: effort set to off, closed <think></think>, and 1.5 presence penalty.
-    let qwen4_off = FormattedPrompt::render(Some(QWEN4_TEMPLATE), None, &history, None, false);
+    let qwen4_off =
+        FormattedPrompt::render(Some(QWEN4_TEMPLATE), None, &history, None, false, false);
     assert_eq!(
         qwen4_off.prompt,
         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
@@ -157,8 +159,78 @@ fn formatted_prompt_handles_qwen4_qwen35_and_standard_templates() {
     assert_eq!(qwen4_off.thinking_open_prefix, None);
     assert_eq!(qwen4_off.presence_penalty, 1.5);
 
+    // Qwen4 with embedded Python enabled injects the run_python tool schema and summarizes prior
+    // `<python_run>` blocks cleanly.
+    let history_with_run = vec![
+        ChatMessage {
+            role: Role::User,
+            content: "Compute 6*7".to_string(),
+        },
+        ChatMessage {
+            role: Role::Assistant,
+            content: "<python_run>{\"code\":\"6*7\",\"status\":\"completed\",\"stdout\":\"\",\"stderr\":\"\",\"result\":\"42\",\"duration_ms\":1,\"truncated\":false}</python_run>\nIt is 42.".to_string(),
+        },
+        ChatMessage {
+            role: Role::User,
+            content: "Double it".to_string(),
+        },
+    ];
+    let qwen4_python = FormattedPrompt::render(
+        Some(QWEN4_TEMPLATE),
+        None,
+        &history_with_run,
+        Some("Be concise."),
+        true,
+        true,
+    );
+    assert!(qwen4_python.prompt.contains("Be concise."));
+    assert!(qwen4_python.prompt.contains("\"name\": \"run_python\""));
+    assert!(qwen4_python.prompt.contains("<function=run_python>"));
+    assert!(qwen4_python.prompt.contains("<parameter=code>"));
+    assert!(qwen4_python.prompt.contains("result: 42"));
+    assert!(!qwen4_python.prompt.contains("<python_run>"));
+
+    // Qwen4 formats `<tool_response>` follow-up turns in its native `<|im_start|>tool` role.
+    let qwen4_followup = FormattedPrompt::render(
+        Some(QWEN4_TEMPLATE),
+        None,
+        &[
+            ChatMessage {
+                role: Role::User,
+                content: "Compute 334343^5".to_string(),
+            },
+            ChatMessage {
+                role: Role::Assistant,
+                content: "<tool_call>\n<function=run_python>\n<parameter=code>\nprint(334343**5)\n</parameter>\n</function>\n</tool_call>".to_string(),
+            },
+            ChatMessage {
+                role: Role::User,
+                content: "<tool_response>\nstdout:\n4179088855741086200450174843\n</tool_response>"
+                    .to_string(),
+            },
+        ],
+        None,
+        true,
+        true,
+    );
+    assert!(
+        qwen4_followup
+            .prompt
+            .contains("<|im_start|>tool\nstdout:\n4179088855741086200450174843\n<|im_end|>\n")
+    );
+    assert!(!qwen4_followup.prompt.contains("<tool_response>"));
+
+    // Standard templates advertise JSON tool syntax when embedded Python is enabled.
+    let standard_python = FormattedPrompt::render(None, None, &history, None, false, true);
+    assert!(
+        standard_python
+            .prompt
+            .contains("{\"name\": \"run_python\", \"arguments\": {\"code\": \"<python code>\"}}")
+    );
+
     // Qwen3.5 thinking on/off behavior stays unchanged.
-    let qwen35_on = FormattedPrompt::render(Some(QWEN35_TEMPLATE), None, &history, None, true);
+    let qwen35_on =
+        FormattedPrompt::render(Some(QWEN35_TEMPLATE), None, &history, None, true, false);
     assert!(
         qwen35_on
             .prompt
@@ -167,7 +239,8 @@ fn formatted_prompt_handles_qwen4_qwen35_and_standard_templates() {
     assert_eq!(qwen35_on.thinking_open_prefix, Some("<think>\n"));
     assert_eq!(qwen35_on.presence_penalty, 1.5);
 
-    let qwen35_off = FormattedPrompt::render(Some(QWEN35_TEMPLATE), None, &history, None, false);
+    let qwen35_off =
+        FormattedPrompt::render(Some(QWEN35_TEMPLATE), None, &history, None, false, false);
     assert!(
         qwen35_off
             .prompt
@@ -183,6 +256,7 @@ fn formatted_prompt_handles_qwen4_qwen35_and_standard_templates() {
         &history,
         None,
         true,
+        false,
     );
     assert_eq!(standard.prompt, "BASE_PROMPT");
     assert_eq!(standard.thinking_open_prefix, None);

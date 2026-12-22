@@ -38,6 +38,7 @@ diesel::table! {
         applied_selection_ticket -> BigInt,
         issued_selection_ticket -> BigInt,
         enable_web_search -> Bool,
+        enable_python -> Bool,
     }
 }
 

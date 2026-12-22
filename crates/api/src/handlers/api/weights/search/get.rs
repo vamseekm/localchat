@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::{http_error::ApiError, state::AppState};
 
-const DEFAULT_SEARCH_LIMIT: usize = 12;
+const DEFAULT_SEARCH_LIMIT: usize = 15;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct SearchWeightsQuery {
@@ -21,11 +21,12 @@ pub(crate) struct SearchWeightsQuery {
     limit: Option<usize>,
 }
 
-/// Handles `GET /api/weights/search?q=<query>&sort=<downloads|trending|likes|recent>&limit=<n>`,
-/// returning merged Hugging Face GGUF models ordered by `sort`.
+/// Handles `GET /api/weights/search?q=<query>&sort=<trending|newest|downloads|likes>&limit=<n>`,
+/// returning Hugging Face GGUF repositories ordered by `sort` (browsing all GGUF repositories when
+/// `q` is empty).
 ///
 /// # Error responses
-/// - `400 Bad Request` if `q` is empty or `sort` is unrecognized.
+/// - `400 Bad Request` if `sort` is unrecognized.
 /// - `502 Bad Gateway` if Hugging Face Hub cannot be reached or rejects the request.
 pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
@@ -37,7 +38,7 @@ pub(crate) async fn handle(
         .map(HubWeightSort::from_str)
         .transpose()
         .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, msg))?
-        .unwrap_or(HubWeightSort::Downloads);
+        .unwrap_or(HubWeightSort::Trending);
     let limit = query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
     Ok(Json(state.weights.search_hub(&query.q, sort, limit).await?))
 }

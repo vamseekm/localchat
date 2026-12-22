@@ -4,13 +4,13 @@ use garde::Validate;
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
     DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH,
-    DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse, HubWeightCard,
-    HubWeightFilesResponse, HubWeightGroup, HubWeightSearchResponse, HubWeightSort,
-    HubWeightSource, HubWeightVariant, ParsedMessage, ResearchPhase, ResearchStatus, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
-    TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
-    UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord,
-    WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse, HubAuxiliaryFile,
+    HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
+    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, ParsedMessage, ResearchPhase,
+    ResearchStatus, Role, SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage,
+    StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX,
+    TOP_P_MIN, UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse,
+    WeightRecord, WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -126,6 +126,23 @@ fn weights_response_and_download_states_round_trip_json() {
                     },
                     active: false,
                 },
+                WeightVariant {
+                    id: "qwen4-35b-a3b-gguf-q8_0".to_string(),
+                    quantization: "Q8_0".to_string(),
+                    repo: "ggml-org/Qwen4-35B-A3B-GGUF".to_string(),
+                    files: vec![
+                        "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf".to_string(),
+                        "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf".to_string(),
+                        "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf".to_string(),
+                    ],
+                    size_bytes: 49_003_965_856,
+                    download: WeightDownloadState::Queued {
+                        position: 1,
+                        downloaded_bytes: 0,
+                        total_bytes: Some(49_003_965_856),
+                    },
+                    active: false,
+                },
             ],
         }],
     };
@@ -162,13 +179,16 @@ fn settings_and_conversations_round_trip_json() {
         top_p: 0.9,
         enable_thinking: false,
         enable_web_search: true,
+        enable_python: false,
         storage_path: "/tmp/lchat.db".to_string(),
         conversation_count: 1,
         message_count: 2,
     };
     const { assert!(DEFAULT_ENABLE_THINKING) };
     const { assert!(DEFAULT_ENABLE_WEB_SEARCH) };
+    const { assert!(protocol::DEFAULT_ENABLE_PYTHON) };
     assert!(GenerationParams::default().enable_thinking);
+    assert!(GenerationParams::default().enable_python);
     assert_eq!(
         settings.generation_params(),
         GenerationParams {
@@ -176,6 +196,7 @@ fn settings_and_conversations_round_trip_json() {
             top_p: 0.9,
             system_prompt: Some("Be concise.".to_string()),
             enable_thinking: false,
+            enable_python: false,
         }
     );
     let encoded_settings = serde_json::to_string(&settings).unwrap();
@@ -392,23 +413,21 @@ fn canonical_role_conversions_and_shared_constants_match_wire_contract() {
 fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
     let search = HubWeightSearchResponse {
         query: "gemma-3".to_string(),
-        results: vec![HubWeightGroup {
-            id: "google/gemma-3-4b-it".to_string(),
-            display_name: "Gemma 3 4B IT".to_string(),
+        results: vec![HubWeightRepo {
+            repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
+            author: "unsloth".to_string(),
+            name: "gemma-3-4b-it".to_string(),
             base_repo: Some("google/gemma-3-4b-it".to_string()),
-            total_downloads: 354_200,
-            max_likes: 418,
+            downloads: 193_167,
+            likes: 418,
+            gated: false,
+            private: false,
+            license: Some("gemma".to_string()),
+            created_at: Some("2025-03-12T09:04:23.000Z".to_string()),
             last_modified: Some("2026-11-12T02:15:52.000Z".to_string()),
-            sources: vec![HubWeightSource {
-                repo: "unsloth/gemma-3-4b-it-GGUF".to_string(),
-                author: "unsloth".to_string(),
-                downloads: 193_167,
-                likes: 418,
-                gated: false,
-                private: false,
-                license: Some("gemma".to_string()),
-                last_modified: Some("2026-11-12T02:15:52.000Z".to_string()),
-            }],
+            parameters: Some("3.9B".to_string()),
+            context_length: Some(131_072),
+            architecture: Some("gemma3".to_string()),
         }],
     };
     let encoded_search = serde_json::to_string(&search).unwrap();
@@ -417,17 +436,18 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
         search
     );
 
-    assert_eq!(HubWeightSort::default(), HubWeightSort::Downloads);
+    assert_eq!(HubWeightSort::default(), HubWeightSort::Trending);
+    assert_eq!(
+        HubWeightSort::from_str("trending"),
+        Ok(HubWeightSort::Trending)
+    );
+    assert_eq!(HubWeightSort::from_str("newest"), Ok(HubWeightSort::Newest));
+    assert_eq!(HubWeightSort::from_str("recent"), Ok(HubWeightSort::Newest));
     assert_eq!(
         HubWeightSort::from_str("downloads"),
         Ok(HubWeightSort::Downloads)
     );
     assert_eq!(HubWeightSort::from_str("likes"), Ok(HubWeightSort::Likes));
-    assert_eq!(HubWeightSort::from_str("recent"), Ok(HubWeightSort::Recent));
-    assert_eq!(
-        HubWeightSort::from_str("trending"),
-        Ok(HubWeightSort::Trending)
-    );
     assert!(HubWeightSort::from_str("invalid").is_err());
 
     let files = HubWeightFilesResponse {
@@ -440,6 +460,20 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
             size_bytes: 2_490_000_000,
             download: WeightDownloadState::NotDownloaded,
         }],
+        auxiliary_files: vec![
+            HubAuxiliaryFile {
+                path: "dflash/dflash-gemma-3-4b-it-Q8_0.gguf".to_string(),
+                role: HubAuxiliaryRole::Draft,
+                size_bytes: 512_000_000,
+                files: vec!["dflash/dflash-gemma-3-4b-it-Q8_0.gguf".to_string()],
+            },
+            HubAuxiliaryFile {
+                path: "mmproj-F16.gguf".to_string(),
+                role: HubAuxiliaryRole::Vision,
+                size_bytes: 850_000_000,
+                files: vec!["mmproj-F16.gguf".to_string()],
+            },
+        ],
         card: Some(HubWeightCard {
             summary: "Gemma 3 4B instruction-tuned checkpoint.".to_string(),
             architecture: Some("gemma3".to_string()),
@@ -447,6 +481,7 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
             context_length: Some(131_072),
             license: Some("gemma".to_string()),
             pipeline_tag: Some("image-text-to-text".to_string()),
+            created_at: Some("2025-03-12T09:04:23.000Z".to_string()),
             last_modified: Some("2025-08-14T19:57:28.000Z".to_string()),
             source_url: "https://huggingface.co/google/gemma-3-4b-it".to_string(),
         }),
@@ -506,4 +541,121 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
     let mut blank_name = valid_req.clone();
     blank_name.display_name = Some("   ".to_string());
     assert!(blank_name.validate().is_err());
+}
+
+#[test]
+fn sandbox_protocol_validates_requests_and_parses_tool_calls() {
+    use protocol::{
+        PythonRunRecord, PythonToolCall, SANDBOX_MAX_CODE_BYTES, SandboxLanguage,
+        SandboxRunRequest, SandboxRunResponse, SandboxRunStatus,
+    };
+
+    let valid = SandboxRunRequest {
+        language: SandboxLanguage::Python,
+        code: "print(2 + 2)".to_string(),
+        timeout_ms: Some(1_000),
+    };
+    assert!(valid.validate().is_ok());
+
+    assert!(
+        SandboxRunRequest {
+            language: SandboxLanguage::Python,
+            code: "   ".to_string(),
+            timeout_ms: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SandboxRunRequest {
+            language: SandboxLanguage::Python,
+            code: "x".repeat(SANDBOX_MAX_CODE_BYTES + 1),
+            timeout_ms: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SandboxRunRequest {
+            language: SandboxLanguage::Python,
+            code: "1 + 1".to_string(),
+            timeout_ms: Some(50),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SandboxRunRequest {
+            language: SandboxLanguage::Python,
+            code: "1 + 1".to_string(),
+            timeout_ms: Some(20_000),
+        }
+        .validate()
+        .is_err()
+    );
+
+    let obj_call = PythonToolCall::find_first(
+        "Here:\n<tool_call>\n{\"name\":\"run_python\",\"arguments\":{\"code\":\"2**10\"}}\n</tool_call>",
+    )
+    .expect("object arguments must parse");
+    assert_eq!(obj_call.code, "2**10");
+
+    let str_call = PythonToolCall::find_first(
+        "<tool_call>{\"name\":\"run_python\",\"arguments\":\"{\\\"code\\\":\\\"print(42)\\\"}\"}</tool_call>",
+    )
+    .expect("string-encoded arguments must parse");
+    assert_eq!(str_call.code, "print(42)");
+
+    let xml_call = PythonToolCall::find_first(
+        "<think>Let me compute.</think><tool_call>\n<function=run_python>\n<parameter=code>\nprint(334343**5)\n</parameter>\n</function>\n</tool_call>",
+    )
+    .expect("Qwen4/Qwen3.5 XML tool call must parse");
+    assert_eq!(xml_call.code, "print(334343**5)");
+
+    let xml_multiline = PythonToolCall::find_first(
+        "<tool_call>\n<function=\"run_python\">\n<parameter=\"code\">\ndef f(x):\n    return x * 2\nprint(f(21))\n</parameter>\n</function>\n</tool_call>",
+    )
+    .expect("multiline indented XML tool call must preserve indentation");
+    assert_eq!(
+        xml_multiline.code,
+        "def f(x):\n    return x * 2\nprint(f(21))"
+    );
+
+    assert!(
+        PythonToolCall::find_first(
+            "<tool_call>\n<function=other_tool>\n<parameter=code>\n1\n</parameter>\n</function>\n</tool_call>"
+        )
+        .is_none()
+    );
+    assert!(
+        PythonToolCall::find_first(
+            "<tool_call>\n<function=run_python>\n<parameter=code>\n   \n</parameter>\n</function>\n</tool_call>"
+        )
+        .is_none()
+    );
+
+    assert!(
+        PythonToolCall::find_first(
+            "<tool_call>{\"name\":\"other_tool\",\"arguments\":{\"code\":\"1\"}}</tool_call>"
+        )
+        .is_none()
+    );
+
+    let record = PythonRunRecord::from_response(
+        "print('</python_run>')".to_string(),
+        &SandboxRunResponse {
+            status: SandboxRunStatus::Completed,
+            stdout: "</python_run>\n".to_string(),
+            stderr: String::new(),
+            result: Some("42".to_string()),
+            duration_ms: 3,
+            truncated: false,
+        },
+    );
+    let tagged = format!("Before\n{}\nAfter", record.to_tag());
+    let stripped = PythonRunRecord::strip_from_history(&tagged);
+    assert!(stripped.contains("Before"));
+    assert!(stripped.contains("result: 42"));
+    assert!(stripped.contains("After"));
+    assert!(!stripped.contains("<python_run>"));
 }

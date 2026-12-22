@@ -1,61 +1,26 @@
 .weights {
-  max-width: 920px;
+  max-width: 960px;
   margin: 0 auto;
-  padding: 28px 32px 44px;
+  padding: 26px 36px 40px;
   color: var(--text);
   font-size: var(--text-body);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
 }
-.weights h1, .weights h2, .weights h3, .weights p { margin: 0; }
+.weights h1, .weights p { margin: 0; }
 .weights h1 {
   font-size: var(--text-title);
   font-weight: 700;
   letter-spacing: -0.025em;
-  margin-bottom: 18px;
 }
-.weights h2 {
-  margin: 26px 0 12px;
-  font-size: var(--text-heading);
-  font-weight: 700;
-  letter-spacing: -0.015em;
-}
-.weights h3 {
-  font-size: var(--text-heading);
-  font-weight: 700;
-  letter-spacing: -0.015em;
-}
-.weights p, .weights .model span, .weights .shared-repo {
-  font-size: var(--text-meta);
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-.weights article, .weights .split {
+.weights .local-box {
   background: var(--surface);
   border-radius: var(--card-radius);
-}
-.weights article {
-  padding: 16px 18px;
-  margin-bottom: 12px;
+  padding: 8px 12px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-}
-.weights .card-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-}
-.weights .model {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.weights .variants {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  gap: 2px;
 }
 .weights button {
   height: 32px;
@@ -80,13 +45,13 @@
 .weights button.primary:hover:enabled { background: #ffffff; }
 .weights button:disabled { opacity: 0.55; cursor: wait; }
 .weights [role=alert] {
-  margin-top: 12px;
   padding: 12px 14px;
   background: var(--elevated);
   color: var(--text);
   border-radius: var(--card-radius);
+  font-size: var(--text-meta);
 }
 @media (width < 760px) {
-  .weights { padding: 14px 14px 32px; }
-  .weights article { padding: 14px; }
+  .weights { padding: 14px 14px 32px; gap: 16px; }
+  .weights .local-box { padding: 6px 8px; }
 }

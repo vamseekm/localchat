@@ -11,6 +11,7 @@ mod downloader;
 mod error;
 mod hub;
 mod progress;
+mod queue;
 mod resolved;
 mod resume;
 mod store;

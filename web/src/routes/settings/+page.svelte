@@ -6,7 +6,7 @@
   import { defaults, ordered, step } from '$lib/settings/editor.js';
   import type { Settings } from '$lib/settings/types';
 
-  type Toggle = 'auto_load_last_weights' | 'enable_thinking' | 'enable_web_search';
+  type Toggle = 'auto_load_last_weights' | 'enable_thinking' | 'enable_web_search' | 'enable_python';
   type Weight = { name: string; variants: { id: string; quantization: string; download: { state: string } }[] };
   const ranges = [
     { field: 'temperature', label: 'Temperature', min: 0, max: 2, inc: 0.1 },
@@ -44,6 +44,7 @@
       auto_load_last_weights: s.auto_load_last_weights,
       enable_thinking: s.enable_thinking,
       enable_web_search: Boolean(s.enable_web_search),
+      enable_python: s.enable_python ?? defaults.enable_python,
       temperature: s.temperature,
       top_p: s.top_p,
       system_prompt: s.system_prompt ?? ''
@@ -160,6 +161,7 @@
     <h2>Generation</h2>
     {@render toggle('enable_thinking', 'Enable thinking')}
     {@render toggle('enable_web_search', 'Enable web search')}
+    {@render toggle('enable_python', 'Auto')}
 
     <label class="prompt-field">
       System prompt

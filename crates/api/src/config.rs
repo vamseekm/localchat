@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use inference::InferenceEngine;
+use sandbox::SandboxRunner;
 use storage::Storage;
 use tools::ToolRegistry;
 use weights::WeightStore;
@@ -23,6 +24,7 @@ pub struct ApiConfig {
     pub(crate) weights: Option<Arc<WeightStore>>,
     pub(crate) engine: Option<Arc<dyn InferenceEngine>>,
     pub(crate) tools: Option<Arc<ToolRegistry>>,
+    pub(crate) sandbox: Option<Arc<dyn SandboxRunner>>,
     pub(crate) storage_source: StorageSource,
 }
 
@@ -70,6 +72,13 @@ impl ApiConfig {
     /// [`ToolRegistry::with_default_web_research`].
     pub fn with_tools(mut self, tools: Arc<ToolRegistry>) -> Self {
         self.tools = Some(tools);
+        self
+    }
+
+    /// Supplies a custom [`SandboxRunner`] implementation instead of constructing a default
+    /// [`sandbox::MontySandbox`].
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn SandboxRunner>) -> Self {
+        self.sandbox = Some(sandbox);
         self
     }
 }

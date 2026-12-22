@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use crate::storage::{TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN};
+use crate::{
+    sandbox::{SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS, SANDBOX_MIN_TIMEOUT_MS},
+    storage::{TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN},
+};
 
 /// Rejects empty or whitespace-only text fields.
 ///
@@ -113,6 +116,37 @@ pub(crate) fn optional_top_p(value: &Option<f32>, _context: &()) -> garde::Resul
     {
         return Err(garde::Error::new(
             "must be finite, greater than 0.0, and at most 1.0",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates sandbox source code, rejecting blank text and scripts larger than
+/// [`SANDBOX_MAX_CODE_BYTES`].
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is blank or exceeds the maximum byte limit.
+pub(crate) fn sandbox_code(value: &str, _context: &()) -> garde::Result {
+    if value.trim().is_empty() {
+        return Err(garde::Error::new("must not be empty"));
+    }
+    if value.len() > SANDBOX_MAX_CODE_BYTES {
+        return Err(garde::Error::new("exceeds maximum script size"));
+    }
+    Ok(())
+}
+
+/// Validates an optional sandbox timeout override within
+/// [`SANDBOX_MIN_TIMEOUT_MS`]..=[`SANDBOX_MAX_TIMEOUT_MS`].
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `Some(timeout_ms)` falls outside the allowed bounds.
+pub(crate) fn optional_sandbox_timeout(value: &Option<u64>, _context: &()) -> garde::Result {
+    if let Some(timeout_ms) = value
+        && !(SANDBOX_MIN_TIMEOUT_MS..=SANDBOX_MAX_TIMEOUT_MS).contains(timeout_ms)
+    {
+        return Err(garde::Error::new(
+            "must be between 100 and 15000 milliseconds",
         ));
     }
     Ok(())

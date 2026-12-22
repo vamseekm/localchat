@@ -1,0 +1,15 @@
+[package]
+name = "sandbox-tests"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[test]]
+name = "sandbox"
+path = "tests/sandbox.rs"
+
+[dev-dependencies]
+protocol = { path = "../../crates/protocol" }
+sandbox = { path = "../../crates/sandbox" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -1,101 +1,120 @@
-<!-- Search Hugging Face GGUF checkpoints in a two-tone split view with structured specs. -->
+<!-- Browse and search Hugging Face GGUF repositories in a full-width expandable table. -->
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount } from 'svelte';
   import { requestJson } from '$lib/shared/api.js';
   import { catalog } from './monitor';
-  import { contextLength, groupMetadata } from './format.js';
+  import {
+    auxiliaryRoleLabel,
+    bytes,
+    compactCount,
+    contextLength,
+    formatAge,
+    repoScale
+  } from './format.js';
   import VariantRow from './VariantRow.svelte';
-  import type { Group, Details, Variant } from './types';
+  import type { Details, HubRepo, Variant } from './types';
 
   type Result<T> = { state: 'idle' | 'loading' } | { state: 'error'; message: string } | { state: 'ready'; data: T };
 
+  const SORTS = [
+    { id: 'trending', label: 'Trending' },
+    { id: 'newest', label: 'Newest' },
+    { id: 'downloads', label: 'Downloads' },
+    { id: 'likes', label: 'Likes' }
+  ] as const;
+
   let input: HTMLInputElement;
-  let back = $state<HTMLButtonElement>();
   let query = $state('');
   let submitted = $state('');
-  let sort = $state('downloads');
-  let results = $state<Result<Group[]>>({ state: 'idle' });
+  let sort = $state<string>('trending');
+  let results = $state<Result<HubRepo[]>>({ state: 'loading' });
+  let openRepo = $state('');
   let detail = $state<Result<Details>>({ state: 'idle' });
-  let selected = $state<Group>();
-  let expanded = $state(false);
+  let cardOpen = $state(false);
+  let auxOpen = $state(false);
+  let expandedSummary = $state(false);
   let searchRead: AbortController | undefined;
   let detailRead: AbortController | undefined;
+  const repoCache = new Map<string, Details>();
 
   let live = $derived(new Map(($catalog ?? []).flatMap(m => m.variants.map(v => [v.id, v] as const))));
-  let selectedMeta = $derived(selected && groupMetadata(selected));
 
   onMount(() => {
-    input.focus();
+    void loadList();
     return () => { searchRead?.abort(); detailRead?.abort(); };
   });
 
-  /** Reset the remote search state and return keyboard focus to the search input. */
-  function clear() {
+  /** Load live Hugging Face GGUF repositories for the current query and sort order. */
+  async function loadList() {
     searchRead?.abort();
     detailRead?.abort();
-    query = submitted = '';
-    selected = undefined;
-    results = { state: 'idle' };
-    input.focus();
-  }
-
-  /** Query merged Hugging Face GGUF groups and auto-select the top match. */
-  async function search() {
-    searchRead?.abort();
-    detailRead?.abort();
-    selected = undefined;
+    openRepo = '';
+    cardOpen = auxOpen = expandedSummary = false;
+    detail = { state: 'idle' };
     submitted = query.trim();
-    if (!submitted) return clear();
     const controller = searchRead = new AbortController();
     results = { state: 'loading' };
     try {
-      const params = new URLSearchParams({ q: submitted, sort });
-      const data = await requestJson<{ results: Group[] }>(`/api/weights/search?${params}`, { signal: controller.signal });
+      const params = new URLSearchParams({ sort });
+      if (submitted) params.set('q', submitted);
+      const data = await requestJson<{ results: HubRepo[] }>(`/api/weights/search?${params}`, { signal: controller.signal });
       if (controller.signal.aborted) return;
-      const groups = data?.results ?? [];
-      results = { state: 'ready', data: groups };
-      if (groups[0]) void select(groups[0]);
+      results = { state: 'ready', data: data?.results ?? [] };
     } catch (err) {
       if (!controller.signal.aborted) results = { state: 'error', message: String(err) };
     }
   }
 
-  /** Re-run the active search whenever the user changes sort order. */
+  /** Clear the search query, reload live browse results, and focus the search field. */
+  function clear() {
+    query = '';
+    void loadList();
+    input?.focus();
+  }
+
+  /** Switch sort order and immediately refresh the repository table. */
   function changeSort(value: string) {
     if (sort === value) return;
     sort = value;
-    if (!query.trim()) query = submitted;
-    if (query) void search();
+    void loadList();
   }
 
-  /** Load merged GGUF precisions and cleaned model card details for one search result. */
-  async function select(group: Group, focus = false) {
-    detailRead?.abort();
-    const controller = detailRead = new AbortController();
-    selected = group;
-    expanded = false;
-    detail = { state: 'loading' };
-    if (focus) {
-      await tick();
-      if (back?.offsetWidth) back.focus();
+  /** Expand or collapse one repository row in place and load its GGUF files on open. */
+  function toggle(item: HubRepo) {
+    if (openRepo === item.repo) {
+      detailRead?.abort();
+      openRepo = '';
+      cardOpen = auxOpen = expandedSummary = false;
+      detail = { state: 'idle' };
+      return;
     }
-    const params = new URLSearchParams({ repos: group.sources.map(s => s.repo).join(',') });
-    if (group.base_repo) params.set('base_repo', group.base_repo);
+    openRepo = item.repo;
+    cardOpen = auxOpen = expandedSummary = false;
+    void loadFiles(item);
+  }
+
+  /** Fetch loadable GGUF quantizations, auxiliary sidecars, and model card for one repository. */
+  async function loadFiles(item: HubRepo) {
+    detailRead?.abort();
+    const cacheKey = `${item.repo}::${item.base_repo ?? ''}`;
+    const cached = repoCache.get(cacheKey);
+    if (cached) {
+      detail = { state: 'ready', data: cached };
+      return;
+    }
+    const controller = detailRead = new AbortController();
+    detail = { state: 'loading' };
+    const params = new URLSearchParams({ repos: item.repo });
+    if (item.base_repo) params.set('base_repo', item.base_repo);
     try {
       const data = await requestJson<Details>(`/api/weights/search/files?${params}`, { signal: controller.signal });
-      if (!controller.signal.aborted && data) detail = { state: 'ready', data };
+      if (!controller.signal.aborted && data) {
+        repoCache.set(cacheKey, data);
+        detail = { state: 'ready', data };
+      }
     } catch (err) {
       if (!controller.signal.aborted) detail = { state: 'error', message: String(err) };
     }
-  }
-
-  /** Return from the narrow detail pane to the matching item in the search list. */
-  async function list() {
-    const id = selected?.id;
-    detailRead?.abort();
-    selected = undefined;
-    await tick();
-    document.getElementById('hub-' + id)?.focus();
   }
 
   /** Overlay live local transfer and active status onto a remote precision entry. */
@@ -110,139 +129,195 @@
     };
   }
 
-  /** Truncate long README summaries on a word boundary until expanded. */
-  function preview(summary: string) {
-    const chars = Array.from(summary);
-    if (expanded || chars.length <= 300) return summary;
-    const part = chars.slice(0, 300).join('');
-    const end = part.search(/\s+\S*$/u);
-    return (end > part.length / 2 ? part.slice(0, end) : part) + '…';
-  }
-
-  /** Build structured key-value specs from available model card metadata. */
+  /** Build structured key-value specs for the collapsible model card disclosure. */
   function cardSpecs(card: NonNullable<Details['card']>) {
     const items: { label: string; value: string }[] = [];
     if (card.architecture) items.push({ label: 'Architecture', value: card.architecture });
     if (card.parameters) items.push({ label: 'Parameters', value: card.parameters });
     if (card.context_length != null) items.push({ label: 'Context', value: contextLength(card.context_length) });
     if (card.license) items.push({ label: 'License', value: card.license });
-    else if (card.last_modified) items.push({ label: 'Updated', value: card.last_modified.slice(0, 10) });
     return items;
+  }
+
+  /** Truncate long README summaries on a word boundary until expanded. */
+  function preview(summary: string) {
+    const chars = Array.from(summary);
+    if (expandedSummary || chars.length <= 320) return summary;
+    const part = chars.slice(0, 320).join('');
+    const end = part.search(/\s+\S*$/u);
+    return (end > part.length / 2 ? part.slice(0, end) : part) + '…';
   }
 </script>
 
-<form onsubmit={e => { e.preventDefault(); void search(); }}>
-  <div class="field">
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-      <circle cx="7" cy="7" r="4.5" /><line x1="10.5" y1="10.5" x2="14" y2="14" />
-    </svg>
-    <input
-      bind:this={input}
-      bind:value={query}
-      aria-label="Search Hugging Face"
-      placeholder="Search Hugging Face..."
-      onkeydown={e => { if (e.key === 'Escape') clear(); }}
-    />
-    {#if query || submitted}<button class="clear" type="button" onclick={clear}>Clear</button>{/if}
-  </div>
-  <button class="primary">Search</button>
-</form>
+<section class="hub" aria-label="Hugging Face repositories">
+  <form class="toolbar" onsubmit={e => { e.preventDefault(); void loadList(); }}>
+    <div class="field">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+        <circle cx="7" cy="7" r="4.5" /><line x1="10.5" y1="10.5" x2="14" y2="14" />
+      </svg>
+      <input
+        bind:this={input}
+        bind:value={query}
+        aria-label="Search Hugging Face"
+        placeholder="Search Hugging Face GGUF models..."
+        onkeydown={e => { if (e.key === 'Escape' && (query || submitted)) clear(); }}
+      />
+      {#if query || submitted}
+        <button class="clear" type="button" onclick={clear}>Clear</button>
+      {/if}
+    </div>
+    <div class="sort" role="group" aria-label="Sort results">
+      {#each SORTS as item (item.id)}
+        <button type="button" aria-pressed={sort === item.id} onclick={() => changeSort(item.id)}>
+          {item.label}
+        </button>
+      {/each}
+    </div>
+  </form>
 
-<div class="sort" role="group" aria-label="Sort results">
-  {#each ['downloads', 'trending', 'likes', 'recent'] as item}
-    <button aria-pressed={sort === item} onclick={() => changeSort(item)}>{item}</button>
-  {/each}
-</div>
+  {#if results.state === 'loading'}
+    <p class="status">Loading repositories...</p>
+  {:else if results.state === 'error'}
+    <p role="alert">{results.message} <button type="button" onclick={loadList}>Retry</button></p>
+  {:else if results.state === 'ready'}
+    {#if !results.data.length}
+      <p class="status">No GGUF repositories found{submitted ? ` for “${submitted}”` : ''}.</p>
+    {:else}
+      <div class="feed">
+        <div class="thead" aria-hidden="true">
+          <span>Repository</span>
+          <span>Scale</span>
+          <span>Published</span>
+          <span>Downloads</span>
+          <span></span>
+        </div>
 
-{#if results.state === 'loading'}
-  <p>Searching...</p>
-{:else if results.state === 'error'}
-  <p role="alert">{results.message}</p>
-{:else if results.state === 'ready'}
-  {#if !results.data.length}
-    <p>No GGUF models found for “{submitted}”.</p>
-  {:else}
-    <div class="split" class:chosen={!!selected}>
-      <div class="list" aria-label="Search results">
-        {#each results.data as group (group.id)}
-          {@const meta = groupMetadata(group)}
-          <button id={'hub-' + group.id} aria-pressed={selected?.id === group.id} onclick={() => select(group, true)}>
-            <strong>{group.display_name}</strong>
-            <span>{meta.repo}</span>
-            <span>{meta.list}</span>
-          </button>
-        {/each}
-      </div>
+        {#each results.data as item (item.repo)}
+          {@const isOpen = openRepo === item.repo}
+          {@const age = formatAge(item.created_at ?? item.last_modified)}
+          {@const scale = repoScale(item)}
+          <div class="repo-card" class:open={isOpen}>
+            <button
+              type="button"
+              class="repo-head"
+              aria-expanded={isOpen}
+              onclick={() => toggle(item)}
+            >
+              <span class="repo-id">
+                <strong>{item.name}</strong>
+                <span class="author">
+                  {item.author}{item.gated ? ' · Gated' : ''}<span class="mobile-meta">{[scale, compactCount(item.downloads)].filter(Boolean).map(v => ` · ${v}`).join('')}</span>
+                </span>
+              </span>
+              <span class="col scale">{scale}</span>
+              <span class="col age" class:fresh={age?.fresh} title={age ? `Published ${age.fullDate}` : undefined}>
+                {age?.label ?? ''}
+              </span>
+              <span class="col downloads">{compactCount(item.downloads)}</span>
+              <span class="chev" aria-hidden="true">{isOpen ? '▾' : '▸'}</span>
+            </button>
 
-      {#if selected && selectedMeta}
-        <section class="detail">
-          <button class="back" bind:this={back} onclick={list}>Back</button>
-          <div class="detail-head">
-            <h3>{selected.display_name}</h3>
-            <span class="stats">{selectedMeta.stats}</span>
-          </div>
-          {#if selectedMeta.detail}<p class="publishers">{selectedMeta.detail}</p>{/if}
-
-          {#if detail.state === 'loading'}
-            <p>Loading...</p>
-          {:else if detail.state === 'error'}
-            <p role="alert">{detail.message} <button onclick={() => selected && select(selected)}>Retry</button></p>
-          {:else if detail.state === 'ready'}
-            {@const card = detail.data.card}
-            {#if card}
-              {@const specs = cardSpecs(card)}
-              <div class="card">
-                <div class="card-head">
-                  <strong>Model card</strong>
-                  {#if card.source_url.startsWith('https://')}
-                    <a href={card.source_url} target="_blank" rel="noreferrer">{card.source_url.replace('https://huggingface.co/', '')} ↗</a>
-                  {/if}
-                </div>
-                {#if specs.length}
-                  <div class="specs">
-                    {#each specs as spec}
-                      <div class="spec">
-                        <span class="spec-label">{spec.label}</span>
-                        <span class="spec-val">{spec.value}</span>
-                      </div>
-                    {/each}
+            {#if isOpen}
+              <div class="repo-body">
+                {#if detail.state === 'loading'}
+                  <p class="status">Loading files...</p>
+                {:else if detail.state === 'error'}
+                  <p role="alert">{detail.message} <button type="button" onclick={() => loadFiles(item)}>Retry</button></p>
+                {:else if detail.state === 'ready'}
+                  {@const card = detail.data.card}
+                  {@const auxFiles = detail.data.auxiliary_files ?? []}
+                  {@const exactDate = formatAge(item.created_at ?? card?.created_at ?? item.last_modified)?.fullDate}
+                  {@const license = card?.license ?? item.license}
+                  {@const factText = [exactDate && `Published ${exactDate}`, license].filter(Boolean).join(' · ')}
+                  <div class="subbar">
+                    <span class="facts">{factText}</span>
+                    <div class="subbar-links">
+                      {#if card}
+                        <button type="button" class="link-btn" aria-expanded={cardOpen} onclick={() => { cardOpen = !cardOpen; }}>
+                          Model card {cardOpen ? '▴' : '▾'}
+                        </button>
+                      {/if}
+                      {#if auxFiles.length > 0}
+                        <button type="button" class="link-btn" aria-expanded={auxOpen} onclick={() => { auxOpen = !auxOpen; }}>
+                          Other files ({auxFiles.length}) {auxOpen ? '▴' : '▾'}
+                        </button>
+                      {/if}
+                      <a href={`https://huggingface.co/${item.repo}`} target="_blank" rel="noreferrer">
+                        Hugging Face ↗
+                      </a>
+                    </div>
                   </div>
-                {/if}
-                {#if card.summary}
-                  <p class="summary">{preview(card.summary)}</p>
-                  {#if Array.from(card.summary).length > 300}
-                    <button aria-expanded={expanded} onclick={() => { expanded = !expanded; }}>
-                      {expanded ? 'Show less' : 'Show full'}
-                    </button>
+
+                  {#if cardOpen && card}
+                    {@const specs = cardSpecs(card)}
+                    <div class="panel">
+                      {#if specs.length}
+                        <div class="specs">
+                          {#each specs as spec}
+                            <div class="spec">
+                              <span class="spec-label">{spec.label}</span>
+                              <span class="spec-val">{spec.value}</span>
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                      {#if card.summary}
+                        <p class="summary">{preview(card.summary)}</p>
+                        {#if Array.from(card.summary).length > 320}
+                          <button type="button" class="link-btn" aria-expanded={expandedSummary} onclick={() => { expandedSummary = !expandedSummary; }}>
+                            {expandedSummary ? 'Show less' : 'Show full'}
+                          </button>
+                        {/if}
+                      {/if}
+                    </div>
+                  {/if}
+
+                  {#if detail.data.variants.length}
+                    <div class="qgrid">
+                      {#each detail.data.variants as variant (variant.weight_id)}
+                        <VariantRow mode="hub" row={precision(variant, detail.data.repo)} hubRepo={item} />
+                      {/each}
+                    </div>
+                  {:else}
+                    <p class="status">No loadable GGUF weight files found in this repository.</p>
+                  {/if}
+
+                  {#if auxOpen && auxFiles.length > 0}
+                    <div class="panel aux-list" aria-label="Other files">
+                      {#each auxFiles as aux (aux.path)}
+                        <div class="aux-row">
+                          <span class="aux-path" title={aux.path}>{aux.path}</span>
+                          <span class="aux-role">{auxiliaryRoleLabel(aux.role)}</span>
+                          <span class="aux-size">{bytes(aux.size_bytes)}</span>
+                        </div>
+                      {/each}
+                    </div>
                   {/if}
                 {/if}
               </div>
             {/if}
-
-            <h3 class="precisions-title">Precisions</h3>
-            <div class="precisions">
-              {#each detail.data.variants as variant (variant.weight_id)}
-                <VariantRow row={precision(variant, detail.data.repo)} group={selected} inHub={true} />
-              {:else}
-                <p>No loadable GGUF weight files found for this model.</p>
-              {/each}
-            </div>
-          {/if}
-        </section>
-      {/if}
-    </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
   {/if}
-{/if}
+</section>
 
 <style>
-  form, .field, .sort { display: flex; align-items: center; }
-  form { gap: 10px; }
+  .hub { display: flex; flex-direction: column; gap: 14px; }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
   .field {
     flex: 1;
     min-width: 0;
     height: 40px;
     padding: 0 10px 0 14px;
     gap: 10px;
+    display: flex;
+    align-items: center;
     background: var(--surface);
     color: var(--muted);
     border-radius: var(--control-radius);
@@ -261,90 +336,142 @@
   }
   input::placeholder { color: var(--muted); }
   input:focus-visible { outline: none; }
-  .clear { height: 28px; padding: 0 10px; }
-  form > .primary { height: 40px; padding: 0 18px; }
-  .sort { gap: 6px; margin: 12px 0 18px; flex-wrap: wrap; }
+  .clear { height: 26px; padding: 0 9px; font-size: var(--text-meta); }
+
+  .sort {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
   .sort button {
-    height: 30px;
-    padding: 0 12px;
+    height: 32px;
+    padding: 0 11px;
     background: transparent;
     color: var(--muted);
-    text-transform: capitalize;
+    border-radius: 7px;
   }
   .sort button:hover:enabled { background: var(--surface); color: var(--text); }
   .sort button[aria-pressed=true] { background: var(--elevated); color: var(--text); }
 
-  .split {
+  .status { font-size: var(--text-meta); color: var(--muted); padding: 6px 2px; }
+
+  .feed { display: flex; flex-direction: column; gap: 4px; }
+  .thead {
     display: grid;
-    grid-template-columns: minmax(210px, 260px) minmax(0, 1fr);
-    margin-bottom: 16px;
+    grid-template-columns: minmax(0, 1fr) 118px 92px 84px 18px;
+    gap: 14px;
+    padding: 0 16px 6px;
+    font-size: 12px;
+    color: var(--muted);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .thead span:nth-child(2),
+  .thead span:nth-child(3),
+  .thead span:nth-child(4) { text-align: right; }
+
+  .repo-card {
+    border-radius: 10px;
     overflow: hidden;
   }
-  .list {
-    padding: 10px;
-    max-height: 640px;
-    overflow: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    background: var(--surface-deep);
-  }
-  .list button {
-    height: auto;
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    text-align: left;
+  .repo-card.open { background: var(--surface); }
+  .repo-head {
     width: 100%;
+    height: auto;
+    padding: 11px 16px;
     background: transparent;
-    color: var(--muted);
+    border-radius: 10px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 118px 92px 84px 18px;
+    align-items: center;
+    gap: 14px;
+    text-align: left;
     font-weight: 400;
-    white-space: normal;
-    overflow-wrap: anywhere;
   }
-  .list button:hover:enabled,
-  .list button[aria-pressed=true] { background: var(--elevated); color: var(--text); }
-  .list strong { display: block; color: var(--text); font-size: var(--text-body); font-weight: 600; }
-  .list span { display: block; font-size: var(--text-meta); line-height: 1.4; }
-
-  .detail {
-    padding: 18px 20px;
+  .repo-card:not(.open) .repo-head:hover { background: var(--surface); }
+  .repo-id {
     min-width: 0;
-    overflow-wrap: anywhere;
-    background: var(--surface);
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    overflow: hidden;
+  }
+  .repo-id strong {
+    font-size: var(--text-body);
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .author {
+    font-size: var(--text-meta);
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .mobile-meta { display: none; }
+  .col {
+    text-align: right;
+    font-size: var(--text-meta);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .age.fresh { color: var(--text); }
+  .chev {
+    color: var(--muted);
+    font-size: 12px;
+    text-align: right;
+  }
+
+  .repo-body {
+    padding: 0 16px 16px;
     display: flex;
     flex-direction: column;
     gap: 12px;
   }
-  .detail-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 6px 14px;
-  }
-  .stats, .publishers { font-size: var(--text-meta); color: var(--muted); }
-  .card {
-    background: var(--surface-deep);
-    padding: 14px 16px;
-    border-radius: var(--control-radius);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .card-head {
+  .subbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 8px 14px;
     font-size: var(--text-meta);
+    color: var(--muted);
   }
-  .card-head strong { font-weight: 700; color: var(--text); }
-  .card-head a { color: var(--muted); text-decoration: none; }
-  .card-head a:hover { color: var(--text); }
+  .subbar-links {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+  }
+  .subbar a, .link-btn {
+    color: var(--muted);
+    text-decoration: none;
+    background: transparent;
+    height: auto;
+    padding: 2px 4px;
+    font-size: var(--text-meta);
+    font-weight: 400;
+    border-radius: 5px;
+  }
+  .subbar a:hover, .link-btn:hover:enabled { color: var(--text); background: transparent; }
+
+  .qgrid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .panel {
+    background: var(--surface-deep);
+    border-radius: var(--control-radius);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
   .specs {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
@@ -353,16 +480,60 @@
   .spec { display: flex; flex-direction: column; gap: 2px; }
   .spec-label { font-size: var(--text-meta); color: var(--muted); }
   .spec-val { font-size: var(--text-meta); font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
-  .summary { white-space: pre-line; line-height: 1.55; }
-  .card button { align-self: flex-start; height: 30px; }
-  .precisions-title { margin-top: 2px; }
-  .precisions { display: flex; flex-direction: column; gap: 6px; }
-  .back { display: none; align-self: flex-start; }
+  .summary { white-space: pre-line; line-height: 1.55; color: var(--text); font-size: var(--text-meta); }
+
+  .aux-list { padding: 6px 12px; gap: 0; }
+  .aux-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto 74px;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 0;
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+  .aux-path {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .aux-role { white-space: nowrap; }
+  .aux-size {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
 
   @media (width < 760px) {
-    .split { display: block; }
-    .chosen .list { display: none; }
-    .detail { padding: 14px; }
-    .back { display: inline-flex; }
+    .toolbar { flex-direction: column; align-items: stretch; }
+    .sort { flex-wrap: wrap; }
+    .thead { display: none; }
+    .repo-head {
+      padding: 10px 12px;
+      grid-template-columns: minmax(0, 1fr) auto 14px;
+      gap: 4px 10px;
+    }
+    .repo-id {
+      grid-column: 1;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .repo-id strong { white-space: normal; overflow-wrap: anywhere; }
+    .author { white-space: normal; overflow-wrap: anywhere; }
+    .mobile-meta { display: inline; }
+    .scale, .downloads { display: none; }
+    .age { grid-column: 2; align-self: start; }
+    .chev { grid-column: 3; align-self: start; }
+    .repo-body { padding: 0 12px 12px; }
+    .qgrid { grid-template-columns: 1fr; }
+    .aux-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 2px 10px;
+    }
+    .aux-path {
+      grid-column: 1 / -1;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
   }
 </style>

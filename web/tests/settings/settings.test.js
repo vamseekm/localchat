@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { step } from '../../src/lib/settings/editor.js';
+import { defaults, step } from '../../src/lib/settings/editor.js';
+
+test('defaults enable thinking and Auto Python execution', () => {
+  assert.equal(defaults.auto_load_last_weights, true);
+  assert.equal(defaults.enable_thinking, true);
+  assert.equal(defaults.enable_python, true);
+});
 
 test('steps round and clamp at the Settings limits', () => {
   assert.equal(step('temperature', 0.7, 1), 0.8);

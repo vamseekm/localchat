@@ -47,10 +47,18 @@ fn seed_hf_cached_file(cache_dir: &Path, repo: &str, filename: &str, etag: &str,
     let blob_path = repo_dir.join("blobs").join(etag);
     std::fs::write(&blob_path, bytes).unwrap();
     std::fs::write(repo_dir.join("refs").join("main"), COMMIT_SHA).unwrap();
+    let pointer = snap_dir.join(filename);
+    if let Some(parent) = pointer.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
     #[cfg(unix)]
-    std::os::unix::fs::symlink(format!("../../blobs/{etag}"), snap_dir.join(filename)).unwrap();
+    {
+        let depth = Path::new(filename).components().count().saturating_sub(1);
+        let rel_prefix = "../".repeat(depth + 2);
+        std::os::unix::fs::symlink(format!("{rel_prefix}blobs/{etag}"), pointer).unwrap();
+    }
     #[cfg(windows)]
-    std::fs::copy(&blob_path, snap_dir.join(filename)).unwrap();
+    std::fs::copy(&blob_path, pointer).unwrap();
 }
 
 /// Returns `<cache_dir>/models--<owner>--<name>/blobs/<blob_name>`.
@@ -283,18 +291,28 @@ async fn shared_repo_cancel_and_delete_do_not_clobber_sibling_download_or_cache(
     })
     .await;
 
-    // A failing or cancelled sibling in the same repo must not delete q4's active .incomplete file.
+    // Starting a sibling while q4 is active queues it cleanly without touching q4's .incomplete blob.
     store.start_download("shared-q8").unwrap();
-    wait_failed(&store, "shared-q8").await;
-    assert!(
-        q4_incomplete.exists(),
-        "failed sibling download must not wipe active .incomplete blob in shared repo"
+    assert_eq!(
+        find_variant(&store.snapshot(""), "shared-q8")
+            .unwrap()
+            .download,
+        WeightDownloadState::Queued {
+            position: 1,
+            downloaded_bytes: 0,
+            total_bytes: Some(102_400),
+        }
     );
+    assert!(matches!(
+        store.delete("shared-q8", ""),
+        Err(WeightError::Conflict(_))
+    ));
 
+    // Cancelling or deleting the queued sibling must not wipe q4's active .incomplete blob.
     store.cancel_download("shared-q8").unwrap();
     assert!(
         q4_incomplete.exists(),
-        "cancelling sibling must not wipe active .incomplete blob in shared repo"
+        "cancelling queued sibling must not wipe active .incomplete blob in shared repo"
     );
 
     store.delete("shared-q8", "").unwrap();
@@ -303,9 +321,13 @@ async fn shared_repo_cancel_and_delete_do_not_clobber_sibling_download_or_cache(
         "deleting sibling must not wipe active .incomplete blob in shared repo"
     );
 
-    // Cancelling the last active download in the shared repo cleans up its .incomplete blob.
+    // Cancelling the active download in the shared repo cleans up its .incomplete blob.
     store.cancel_download("shared-q4").unwrap();
     assert!(!q4_incomplete.exists());
+
+    // Once idle, starting shared-q8 runs immediately and fails cleanly.
+    store.start_download("shared-q8").unwrap();
+    wait_failed(&store, "shared-q8").await;
 }
 
 #[tokio::test]
@@ -482,14 +504,14 @@ async fn weight_store_downloads_resolves_cancels_fails_and_deletes() {
 }
 
 #[tokio::test]
-async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values() {
-    let seen = Arc::new(Mutex::new((String::new(), String::new())));
+async fn search_hub_returns_flat_repos_with_dates_scale_and_empty_query_browsing() {
+    let seen = Arc::new(Mutex::new((None::<String>, String::new())));
     let seen_route = Arc::clone(&seen);
     let mock_hf = spawn_routes([(
         "/api/models",
         get(move |Query(params): Query<HashMap<String, String>>| {
             *seen_route.lock().unwrap() = (
-                params.get("search").cloned().unwrap_or_default(),
+                params.get("search").cloned(),
                 params.get("sort").cloned().unwrap_or_default(),
             );
             async {
@@ -500,8 +522,14 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
                         "likes": 418,
                         "gated": false,
                         "private": false,
+                        "createdAt": "2025-03-12T09:04:23.000Z",
                         "lastModified": "2026-11-10T01:00:00.000Z",
-                        "tags": ["gguf", "base_model:google/gemma-3-4b-it", "license:gemma"]
+                        "tags": ["gguf", "base_model:google/gemma-3-4b-it", "license:gemma"],
+                        "gguf": {
+                            "total": 3_880_263_168u64,
+                            "context_length": 131_072,
+                            "architecture": "gemma3"
+                        }
                     },
                     {
                         "id": "ggml-org/gemma-3-4b-it-GGUF",
@@ -509,16 +537,12 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
                         "likes": 210,
                         "gated": false,
                         "private": false,
+                        "createdAt": "2025-03-13T01:00:00.000Z",
                         "lastModified": "2026-11-12T01:00:00.000Z",
-                        "tags": ["gguf", "base_model:quantized:google/gemma-3-4b-it", "license:gemma"]
-                    },
-                    {
-                        "id": "atomicchat/gemma-3-4b-it-GGUF",
-                        "downloads": 12000,
-                        "likes": 50,
-                        "gated": false,
-                        "private": false,
-                        "tags": ["gguf"]
+                        "tags": ["gguf", "base_model:quantized:google/gemma-3-4b-it", "license:gemma"],
+                        "gguf": {
+                            "total": 26_817_024u64
+                        }
                     },
                     {
                         "id": "bartowski/Llama-3.2-3B-Instruct-GGUF",
@@ -526,8 +550,14 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
                         "likes": 950,
                         "gated": "manual",
                         "private": false,
-                        "lastModified": "2026-12-01T01:00:00.000Z",
-                        "tags": ["gguf", "license:llama3.2"]
+                        "createdAt": "2026-12-18T12:00:00.000Z",
+                        "lastModified": "2026-12-20T01:00:00.000Z",
+                        "tags": ["gguf", "license:llama3.2"],
+                        "gguf": {
+                            "total": 3_212_749_824u64,
+                            "context_length": 131_072,
+                            "architecture": "llama"
+                        }
                     }
                 ]))
             }
@@ -549,27 +579,46 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
     assert_eq!(
         *seen.lock().unwrap(),
         (
-            "unsloth/gemma-3-4b-it-GGUF".to_string(),
+            Some("unsloth/gemma-3-4b-it-GGUF".to_string()),
             "downloads".to_string()
         )
     );
-    assert_eq!(resp.results.len(), 2);
+    assert_eq!(resp.results.len(), 3);
 
-    // Gemma 3 4B IT merges unsloth, ggml-org, and atomicchat (even without base_model tag) into one model.
+    // Every Hugging Face repository remains a distinct flat row with publish date and real scale.
     let gemma = &resp.results[0];
-    assert_eq!(gemma.display_name, "gemma 3 4b it");
+    assert_eq!(gemma.repo, "unsloth/gemma-3-4b-it-GGUF");
+    assert_eq!(gemma.author, "unsloth");
+    assert_eq!(gemma.name, "gemma-3-4b-it");
     assert_eq!(gemma.base_repo.as_deref(), Some("google/gemma-3-4b-it"));
-    assert_eq!(gemma.total_downloads, 193_167 + 161_060 + 12_000);
-    assert_eq!(gemma.sources.len(), 3);
-    assert_eq!(gemma.sources[0].author, "unsloth");
-    assert_eq!(gemma.sources[1].author, "ggml-org");
-    assert_eq!(gemma.sources[2].author, "atomicchat");
+    assert_eq!(
+        gemma.created_at.as_deref(),
+        Some("2025-03-12T09:04:23.000Z")
+    );
+    assert_eq!(gemma.parameters.as_deref(), Some("3.9B"));
+    assert_eq!(gemma.context_length, Some(131_072));
+
+    // Tiny sidecar-only gguf.total counts (< 100M) are omitted instead of showing bogus scale.
+    assert_eq!(resp.results[1].repo, "ggml-org/gemma-3-4b-it-GGUF");
+    assert_eq!(resp.results[1].parameters, None);
 
     // Polymorphic string `"manual"` decodes to `gated == true`.
-    let llama = &resp.results[1];
-    assert_eq!(llama.display_name, "Llama 3.2 3B Instruct");
-    assert!(llama.sources[0].gated);
-    assert_eq!(llama.sources[0].license.as_deref(), Some("llama3.2"));
+    let llama = &resp.results[2];
+    assert_eq!(llama.name, "Llama-3.2-3B-Instruct");
+    assert!(llama.gated);
+    assert_eq!(llama.license.as_deref(), Some("llama3.2"));
+
+    // Sorting by Newest sends `createdAt` and orders by publish date descending.
+    let by_newest = store
+        .search_hub("   ", HubWeightSort::Newest, 12)
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), (None, "createdAt".to_string()));
+    assert_eq!(by_newest.query, "");
+    assert_eq!(
+        by_newest.results[0].repo,
+        "bartowski/Llama-3.2-3B-Instruct-GGUF"
+    );
 
     // Sorting by Likes orders Llama (950 likes) before Gemma (418 likes).
     let by_likes = store
@@ -577,13 +626,7 @@ async fn search_hub_groups_by_base_repo_normalizes_urls_and_handles_gated_values
         .await
         .unwrap();
     assert_eq!(seen.lock().unwrap().1, "likes");
-    assert_eq!(by_likes.results[0].display_name, "Llama 3.2 3B Instruct");
-
-    // Blank search query is rejected as InvalidInput.
-    assert!(matches!(
-        store.search_hub("   ", HubWeightSort::Downloads, 12).await,
-        Err(WeightError::InvalidInput(_))
-    ));
+    assert_eq!(by_likes.results[0].name, "Llama-3.2-3B-Instruct");
 }
 
 #[tokio::test]
@@ -655,6 +698,23 @@ async fn list_hub_variants_excludes_aux_groups_split_shards_and_sorts_by_size() 
         ]
     );
     assert_eq!(files.variants[3].size_bytes, 1_000_000_000 + 516_744_736);
+
+    // Auxiliary mmproj and imatrix files are classified transparently rather than silently dropped.
+    let aux: Vec<(&str, protocol::HubAuxiliaryRole)> = files
+        .auxiliary_files
+        .iter()
+        .map(|f| (f.path.as_str(), f.role))
+        .collect();
+    assert_eq!(
+        aux,
+        vec![
+            ("mmproj-BF16.gguf", protocol::HubAuxiliaryRole::Vision),
+            (
+                "imatrix_unsloth.gguf",
+                protocol::HubAuxiliaryRole::Calibration
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -791,8 +851,8 @@ async fn list_hub_variants_merges_multiple_uploaders_and_fetches_cleaned_model_c
         .await
         .unwrap();
 
-    // Overlapping Q4_K_M is deduplicated (keeping primary unsloth source), while unique UD-Q4_K_XL
-    // and F16 from both uploaders merge into one sorted precision list.
+    // Distinct `(repo, files)` entries across uploaders are preserved without lossy precision
+    // clobbering, sorted ascending by total byte size.
     let quants: Vec<(&str, &str)> = detail
         .variants
         .iter()
@@ -801,6 +861,7 @@ async fn list_hub_variants_merges_multiple_uploaders_and_fetches_cleaned_model_c
     assert_eq!(
         quants,
         vec![
+            ("Q4_K_M", "ggml-org/gemma-3-4b-it-GGUF"),
             ("Q4_K_M", "unsloth/gemma-3-4b-it-GGUF"),
             ("UD-Q4_K_XL", "unsloth/gemma-3-4b-it-GGUF"),
             ("F16", "ggml-org/gemma-3-4b-it-GGUF"),
@@ -940,6 +1001,126 @@ async fn list_hub_variants_and_cache_discovery_exclude_mtp_sidecars_and_reuse_qw
         ]
     );
     assert!(files.variants[1].weight_id.starts_with("hf--"));
+    assert_eq!(files.auxiliary_files.len(), 6);
+    assert_eq!(
+        files
+            .auxiliary_files
+            .iter()
+            .filter(|f| f.role == protocol::HubAuxiliaryRole::Draft)
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn muse_glimmer_dflash_sidecars_and_duplicate_labels_do_not_clobber_real_weights() {
+    let q8_full = 29_635_274_342u64; // 27.6 GB
+    let nvfp4_full = 16_320_875_725u64; // 15.2 GB
+    let dflash_q8 = 2_963_527_434u64; // 2.8 GB
+    let dflash_q4 = 1_932_735_283u64; // 1.8 GB
+    let mmproj_size = 900_000_000u64;
+    let lora_size = 320_000_000u64;
+    let imatrix_size = 45_000_000u64;
+
+    let mock_hf = spawn_routes([(
+        "/api/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/main",
+        json_route(serde_json::json!([
+            { "type": "file", "path": "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", "size": dflash_q8 },
+            { "type": "file", "path": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "size": dflash_q4 },
+            { "type": "file", "path": "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf", "size": mmproj_size },
+            { "type": "file", "path": "Muse-Glimmer-1.5-30B-LoRA.gguf", "size": lora_size },
+            { "type": "file", "path": "imatrix-Muse-Glimmer-1.5-30B.gguf", "size": imatrix_size },
+            { "type": "file", "path": "Muse-Glimmer-1.5-30B-Q8_0.gguf", "size": q8_full },
+            { "type": "file", "path": "Muse-Glimmer-1.5-30B-NVFP4.gguf", "size": nvfp4_full },
+            { "type": "file", "path": "Muse-Glimmer-1.5-30B-customA.gguf", "size": 12_000_000_000u64 },
+            { "type": "file", "path": "Muse-Glimmer-1.5-30B-customB.gguf", "size": 13_000_000_000u64 }
+        ])),
+    )])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    // Pre-cache auxiliary sidecars locally to prove offline cache discovery skips all of them.
+    for (path, etag) in [
+        (
+            "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            "dflash-etag",
+        ),
+        ("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf", "mmproj-etag"),
+        ("Muse-Glimmer-1.5-30B-LoRA.gguf", "lora-etag"),
+        ("imatrix-Muse-Glimmer-1.5-30B.gguf", "imatrix-etag"),
+    ] {
+        seed_hf_cached_file(
+            cache_dir.path(),
+            "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+            path,
+            etag,
+            b"aux-sidecar",
+        );
+    }
+
+    let store = test_store(cache_dir.path(), vec![], mock_hf);
+    assert!(
+        store.snapshot("").weights.is_empty(),
+        "cached auxiliary sidecars must never appear as runnable chat weights"
+    );
+
+    let files = store
+        .list_hub_variants(&["unsloth/Muse-Glimmer-1.5-30B-GGUF".to_string()], None)
+        .await
+        .unwrap();
+
+    // Real Q8_0 (27.6 GB), NVFP4 (15.2 GB), and both disambiguated custom files survive intact.
+    let loaded: Vec<(&str, u64)> = files
+        .variants
+        .iter()
+        .map(|v| (v.quantization.as_str(), v.size_bytes))
+        .collect();
+    assert_eq!(
+        loaded,
+        vec![
+            ("customA", 12_000_000_000),
+            ("customB", 13_000_000_000),
+            ("NVFP4", nvfp4_full),
+            ("Q8_0", q8_full),
+        ]
+    );
+
+    // Every auxiliary sidecar is classified with its role and sorted by role, size, path.
+    let aux: Vec<(&str, protocol::HubAuxiliaryRole, u64)> = files
+        .auxiliary_files
+        .iter()
+        .map(|f| (f.path.as_str(), f.role, f.size_bytes))
+        .collect();
+    assert_eq!(
+        aux,
+        vec![
+            (
+                "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+                protocol::HubAuxiliaryRole::Draft,
+                dflash_q4,
+            ),
+            (
+                "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                protocol::HubAuxiliaryRole::Draft,
+                dflash_q8,
+            ),
+            (
+                "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+                protocol::HubAuxiliaryRole::Vision,
+                mmproj_size,
+            ),
+            (
+                "imatrix-Muse-Glimmer-1.5-30B.gguf",
+                protocol::HubAuxiliaryRole::Calibration,
+                imatrix_size,
+            ),
+            (
+                "Muse-Glimmer-1.5-30B-LoRA.gguf",
+                protocol::HubAuxiliaryRole::Adapter,
+                lora_size,
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1412,4 +1593,555 @@ async fn pause_download_preserves_resumable_blob_reports_paused_across_restart_a
             .download,
         WeightDownloadState::NotDownloaded
     );
+}
+
+#[tokio::test]
+async fn custom_single_file_xet_download_survives_restart_and_resumes_without_clobbering_siblings()
+{
+    let cas_dir = tempfile::tempdir().unwrap();
+    let good_endpoint = format!("local://{}", cas_dir.path().display());
+    let empty_cas_dir = tempfile::tempdir().unwrap();
+    let empty_endpoint = format!("local://{}", empty_cas_dir.path().display());
+
+    let payload = synthetic_payload(128 * 1024, 41);
+    let xet_hash = upload_local_xet_cas(
+        cas_dir.path(),
+        "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+        payload.clone(),
+    )
+    .await;
+
+    let use_good_cas = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let use_good_cas_route = Arc::clone(&use_good_cas);
+
+    let mock_hf = spawn_routes([
+        (
+            "/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-Q8_0.gguf",
+            xet_head_route(
+                "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                "muse-q8-etag",
+                payload.len(),
+                xet_hash,
+            ),
+        ),
+        (
+            "/api/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/xet-read-token/{rev}",
+            get(move || {
+                let cas_url = if use_good_cas_route.load(Ordering::SeqCst) {
+                    good_endpoint.clone()
+                } else {
+                    empty_endpoint.clone()
+                };
+                async move { xet_token_json(cas_url) }
+            }),
+        ),
+    ])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let store = test_store(cache_dir.path(), vec![], mock_hf.clone());
+
+    // Start a real custom Hugging Face download so `.incomplete` + `.incomplete.resume` are
+    // written with full variant metadata even before the first chunk completes, then pause.
+    let q8_id = store
+        .start_hub_download(&DownloadHubWeightRequest {
+            repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF".to_string(),
+            display_name: Some("Muse-Glimmer-1.5-30B".to_string()),
+            files: vec!["Muse-Glimmer-1.5-30B-Q8_0.gguf".to_string()],
+            size_bytes: payload.len() as u64,
+            quantization: Some("Q8_0".to_string()),
+            license: Some("apache-2.0".to_string()),
+        })
+        .unwrap();
+
+    let blobs_dir = cache_dir
+        .path()
+        .join("models--unsloth--Muse-Glimmer-1.5-30B-GGUF")
+        .join("blobs");
+    let q8_sidecar = blobs_dir.join("muse-q8-etag.incomplete.resume");
+    wait_until(
+        "initial .incomplete.resume sidecar should be written",
+        || q8_sidecar.exists(),
+    )
+    .await;
+    store.pause_download(&q8_id).unwrap();
+
+    // Also seed a second paused variant in the SAME repo and a paused auxiliary sidecar (must be ignored).
+    let q4_payload = synthetic_payload(64 * 1024, 19);
+    let (q4_incomplete, q4_sidecar) = seed_resumable_blob(
+        &blobs_dir,
+        "muse-q4-etag",
+        Some("Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
+        &q4_payload,
+        &[(0, 16_384)],
+    );
+    seed_resumable_blob(
+        &blobs_dir,
+        "muse-mmproj-etag",
+        Some("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"),
+        &vec![0u8; 4096],
+        &[(0, 1024)],
+    );
+
+    // Simulate a full app restart by creating a brand new WeightStore on the same cache directory.
+    use_good_cas.store(true, Ordering::SeqCst);
+    let restarted = test_store(cache_dir.path(), vec![], mock_hf);
+    let snap = restarted.snapshot("");
+
+    // Both loadable paused variants reappear (auxiliary mmproj is skipped) with exact ID and metadata.
+    assert_eq!(snap.weights.len(), 1);
+    assert_eq!(snap.weights[0].variants.len(), 2);
+    let q8_row = find_variant(&snap, &q8_id).expect("paused custom Q8_0 should survive restart");
+    assert_eq!(q8_row.quantization, "Q8_0");
+    assert_eq!(q8_row.size_bytes, payload.len() as u64);
+    assert_eq!(
+        q8_row.download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 0,
+            total_bytes: Some(payload.len() as u64),
+        }
+    );
+
+    let q4_row = snap.weights[0]
+        .variants
+        .iter()
+        .find(|v| v.quantization == "Q4_K_M")
+        .expect("paused legacy-sidecar Q4_K_M should survive restart");
+    let q4_id = q4_row.id.clone();
+    assert_eq!(
+        q4_row.download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 16_384,
+            total_bytes: Some(q4_payload.len() as u64),
+        }
+    );
+
+    // Cancelling Q4_K_M removes only Q4_K_M's blobs without touching sibling paused Q8_0.
+    restarted.cancel_download(&q4_id).unwrap();
+    assert!(!q4_incomplete.exists());
+    assert!(!q4_sidecar.exists());
+    assert!(q8_sidecar.exists());
+    let after_cancel = restarted.snapshot("");
+    assert!(find_variant(&after_cancel, &q4_id).is_none());
+    assert!(find_variant(&after_cancel, &q8_id).is_some());
+
+    // Resuming Q8_0 after restart completes cleanly and resolves to the exact payload.
+    restarted.start_download(&q8_id).unwrap();
+    wait_downloaded(&restarted, &q8_id, payload.len() as u64).await;
+    let resolved = restarted.resolve_loadable(&q8_id).unwrap();
+    assert_eq!(std::fs::read(&resolved.path).unwrap(), payload);
+    assert!(!q8_sidecar.exists());
+}
+
+#[tokio::test]
+async fn custom_multi_shard_xet_download_survives_restart_and_resumes_remaining_shards() {
+    let cas_dir = tempfile::tempdir().unwrap();
+    let endpoint = format!("local://{}", cas_dir.path().display());
+
+    let shard1_name = "Split-Demo-Q4_K-00001-of-00002.gguf";
+    let shard2_name = "Split-Demo-Q4_K-00002-of-00002.gguf";
+    let shard1 = synthetic_payload(96 * 1024, 53);
+    let shard2 = synthetic_payload(64 * 1024, 71);
+    let total_size = (shard1.len() + shard2.len()) as u64;
+
+    let hash1 = upload_local_xet_cas(cas_dir.path(), shard1_name, shard1.clone()).await;
+    let hash2 = upload_local_xet_cas(cas_dir.path(), shard2_name, shard2.clone()).await;
+
+    let mock_hf = spawn_routes([
+        (
+            "/custom/Split-Demo-GGUF/resolve/main/Split-Demo-Q4_K-00001-of-00002.gguf",
+            xet_head_route(shard1_name, "split-etag-1", shard1.len(), hash1),
+        ),
+        (
+            "/custom/Split-Demo-GGUF/resolve/main/Split-Demo-Q4_K-00002-of-00002.gguf",
+            xet_head_route(shard2_name, "split-etag-2", shard2.len(), hash2),
+        ),
+        (
+            "/api/models/custom/Split-Demo-GGUF/xet-read-token/{rev}",
+            get(move || {
+                let cas_url = endpoint.clone();
+                async move { xet_token_json(cas_url) }
+            }),
+        ),
+    ])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let blobs_dir = cache_dir
+        .path()
+        .join("models--custom--Split-Demo-GGUF")
+        .join("blobs");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+
+    // Case 1: Shard 1 paused halfway with persisted variant metadata (shard 2 not started yet).
+    let mut partial1 = vec![0u8; shard1.len()];
+    partial1[..32_768].copy_from_slice(&shard1[..32_768]);
+    let inc1 = blobs_dir.join("split-etag-1.incomplete");
+    let side1 = blobs_dir.join("split-etag-1.incomplete.resume");
+    std::fs::write(&inc1, &partial1).unwrap();
+    std::fs::write(
+        &side1,
+        serde_json::json!({
+            "filename": shard1_name,
+            "file_size": shard1.len(),
+            "ranges": [[0, 32_768]],
+            "files": [shard1_name, shard2_name],
+            "display_name": "Split Demo",
+            "quantization": "Q4_K",
+            "total_size_bytes": total_size,
+            "license": "mit"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let restarted1 = test_store(cache_dir.path(), vec![], mock_hf.clone());
+    let snap1 = restarted1.snapshot("");
+    assert_eq!(snap1.weights.len(), 1);
+    assert_eq!(snap1.weights[0].name, "Split Demo");
+    assert_eq!(snap1.weights[0].license, "mit");
+    assert_eq!(snap1.weights[0].variants.len(), 1);
+    let variant1 = &snap1.weights[0].variants[0];
+    let split_id = variant1.id.clone();
+    assert_eq!(variant1.files, vec![shard1_name, shard2_name]);
+    assert_eq!(variant1.size_bytes, total_size);
+    assert_eq!(
+        variant1.download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 32_768,
+            total_bytes: Some(total_size),
+        }
+    );
+
+    // Case 2: Shard 1 already cached in snapshots and shard 2 paused with legacy sidecar (no `files` field).
+    std::fs::remove_file(&inc1).unwrap();
+    std::fs::remove_file(&side1).unwrap();
+    seed_hf_cached_file(
+        cache_dir.path(),
+        "custom/Split-Demo-GGUF",
+        shard1_name,
+        "split-etag-1",
+        &shard1,
+    );
+    let (inc2, side2) = seed_resumable_blob(
+        &blobs_dir,
+        "split-etag-2",
+        Some(shard2_name),
+        &shard2,
+        &[(0, 16_384)],
+    );
+
+    let restarted2 = test_store(cache_dir.path(), vec![], mock_hf);
+    let snap2 = restarted2.snapshot("");
+    let variant2 = find_variant(&snap2, &split_id)
+        .expect("split shard with legacy sidecar should reconstruct identical deterministic ID");
+    assert_eq!(variant2.files, vec![shard1_name, shard2_name]);
+    assert_eq!(
+        variant2.download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: shard1.len() as u64 + 16_384,
+            total_bytes: Some(total_size),
+        }
+    );
+
+    // Resuming downloads only missing bytes of shard 2 and finalizes the full split checkpoint.
+    restarted2.start_download(&split_id).unwrap();
+    wait_downloaded(&restarted2, &split_id, total_size).await;
+    assert!(!inc2.exists());
+    assert!(!side2.exists());
+
+    let resolved = restarted2.resolve_loadable(&split_id).unwrap();
+    assert_eq!(std::fs::read(&resolved.path).unwrap(), shard1);
+    let shard2_path = resolved.path.with_file_name(shard2_name);
+    assert_eq!(std::fs::read(&shard2_path).unwrap(), shard2);
+}
+
+#[tokio::test]
+async fn download_queue_runs_fifo_promotes_on_pause_cancel_and_failure() {
+    let payload_d = vec![b'D'; 4096];
+    let mock_hf = spawn_routes([
+        (
+            "/queue/a/resolve/main/a.gguf",
+            slow_file_route("qa-etag", b'a', 40),
+        ),
+        ("/queue/b/resolve/main/b.gguf", bad_gateway_route()),
+        (
+            "/queue/c/resolve/main/c.gguf",
+            static_file_route("qc-etag", vec![b'C'; 2048]),
+        ),
+        (
+            "/queue/d/resolve/main/d.gguf",
+            static_file_route("qd-etag", payload_d.clone()),
+        ),
+    ])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let catalog = vec![
+        test_weight("q-a", "queue/a", &["a.gguf"], 51_200),
+        test_weight("q-b", "queue/b", &["b.gguf"], 4096),
+        test_weight("q-c", "queue/c", &["c.gguf"], 2048),
+        test_weight("q-d", "queue/d", &["d.gguf"], payload_d.len() as u64),
+    ];
+    let store = test_store(cache_dir.path(), catalog, mock_hf);
+
+    // Start slow A, then queue B, C, and D in strict FIFO order (duplicates are ignored).
+    store.start_download("q-a").unwrap();
+    store.start_download("q-b").unwrap();
+    store.start_download("q-b").unwrap();
+    store.start_download("q-c").unwrap();
+    store.start_download("q-d").unwrap();
+
+    let snap = store.snapshot("");
+    assert!(matches!(
+        find_variant(&snap, "q-a").unwrap().download,
+        WeightDownloadState::Downloading { .. }
+    ));
+    assert_eq!(
+        find_variant(&snap, "q-b").unwrap().download,
+        WeightDownloadState::Queued {
+            position: 1,
+            downloaded_bytes: 0,
+            total_bytes: Some(4096),
+        }
+    );
+    assert_eq!(
+        find_variant(&snap, "q-c").unwrap().download,
+        WeightDownloadState::Queued {
+            position: 2,
+            downloaded_bytes: 0,
+            total_bytes: Some(2048),
+        }
+    );
+    assert_eq!(
+        find_variant(&snap, "q-d").unwrap().download,
+        WeightDownloadState::Queued {
+            position: 3,
+            downloaded_bytes: 0,
+            total_bytes: Some(payload_d.len() as u64),
+        }
+    );
+    assert!(matches!(
+        store.resolve_loadable("q-b"),
+        Err(WeightError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.delete("q-b", ""),
+        Err(WeightError::Conflict(_))
+    ));
+
+    // Cancelling queued C shifts D up to position 2 without interrupting active A.
+    store.cancel_download("q-c").unwrap();
+    let after_cancel_c = store.snapshot("");
+    assert_eq!(
+        find_variant(&after_cancel_c, "q-c").unwrap().download,
+        WeightDownloadState::NotDownloaded
+    );
+    assert_eq!(
+        find_variant(&after_cancel_c, "q-d").unwrap().download,
+        WeightDownloadState::Queued {
+            position: 2,
+            downloaded_bytes: 0,
+            total_bytes: Some(payload_d.len() as u64),
+        }
+    );
+
+    // Pausing active A promotes B (which fails on 502), and B's failure promotes D to completion.
+    store.pause_download("q-a").unwrap();
+    wait_failed(&store, "q-b").await;
+    wait_downloaded(&store, "q-d", payload_d.len() as u64).await;
+    let resolved_d = store.resolve_loadable("q-d").unwrap();
+    assert_eq!(std::fs::read(&resolved_d.path).unwrap(), payload_d);
+}
+
+#[tokio::test]
+async fn download_queue_persists_and_auto_resumes_after_restart_without_unpausing_manual_pauses() {
+    let cas_dir = tempfile::tempdir().unwrap();
+    let good_endpoint = format!("local://{}", cas_dir.path().display());
+    let empty_cas_dir = tempfile::tempdir().unwrap();
+    let empty_endpoint = format!("local://{}", empty_cas_dir.path().display());
+
+    let payload_a = synthetic_payload(96 * 1024, 13);
+    let payload_b = synthetic_payload(64 * 1024, 23);
+    let payload_c = synthetic_payload(48 * 1024, 37);
+    let hash_a = upload_local_xet_cas(cas_dir.path(), "Auto-A-Q8_0.gguf", payload_a.clone()).await;
+    let hash_b =
+        upload_local_xet_cas(cas_dir.path(), "Auto-B-Q4_K_M.gguf", payload_b.clone()).await;
+    let hash_c =
+        upload_local_xet_cas(cas_dir.path(), "Manual-C-Q4_K_M.gguf", payload_c.clone()).await;
+
+    let use_good = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let use_good_a = Arc::clone(&use_good);
+    let use_good_b = Arc::clone(&use_good);
+    let use_good_c = Arc::clone(&use_good);
+    let good_a = good_endpoint.clone();
+    let good_b = good_endpoint.clone();
+    let good_c = good_endpoint;
+    let empty_a = empty_endpoint.clone();
+    let empty_b = empty_endpoint.clone();
+    let empty_c = empty_endpoint;
+
+    let mock_hf = spawn_routes([
+        (
+            "/custom/Auto-A-GGUF/resolve/main/Auto-A-Q8_0.gguf",
+            xet_head_route("Auto-A-Q8_0.gguf", "auto-a-etag", payload_a.len(), hash_a),
+        ),
+        (
+            "/api/models/custom/Auto-A-GGUF/xet-read-token/{rev}",
+            get(move || {
+                let cas = if use_good_a.load(Ordering::SeqCst) {
+                    good_a.clone()
+                } else {
+                    empty_a.clone()
+                };
+                async move { xet_token_json(cas) }
+            }),
+        ),
+        (
+            "/custom/Auto-B-GGUF/resolve/main/Auto-B-Q4_K_M.gguf",
+            xet_head_route("Auto-B-Q4_K_M.gguf", "auto-b-etag", payload_b.len(), hash_b),
+        ),
+        (
+            "/api/models/custom/Auto-B-GGUF/xet-read-token/{rev}",
+            get(move || {
+                let cas = if use_good_b.load(Ordering::SeqCst) {
+                    good_b.clone()
+                } else {
+                    empty_b.clone()
+                };
+                async move { xet_token_json(cas) }
+            }),
+        ),
+        (
+            "/custom/Manual-C-GGUF/resolve/main/Manual-C-Q4_K_M.gguf",
+            xet_head_route(
+                "Manual-C-Q4_K_M.gguf",
+                "manual-c-etag",
+                payload_c.len(),
+                hash_c,
+            ),
+        ),
+        (
+            "/api/models/custom/Manual-C-GGUF/xet-read-token/{rev}",
+            get(move || {
+                let cas = if use_good_c.load(Ordering::SeqCst) {
+                    good_c.clone()
+                } else {
+                    empty_c.clone()
+                };
+                async move { xet_token_json(cas) }
+            }),
+        ),
+    ])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let store = test_store(cache_dir.path(), vec![], mock_hf.clone());
+
+    // Start C and explicitly Pause it: manual pauses must NOT auto-resume on restart.
+    let id_c = store
+        .start_hub_download(&DownloadHubWeightRequest {
+            repo: "custom/Manual-C-GGUF".to_string(),
+            display_name: Some("Manual C".to_string()),
+            files: vec!["Manual-C-Q4_K_M.gguf".to_string()],
+            size_bytes: payload_c.len() as u64,
+            quantization: Some("Q4_K_M".to_string()),
+            license: None,
+        })
+        .unwrap();
+    let c_sidecar = blob_path(
+        cache_dir.path(),
+        "custom/Manual-C-GGUF",
+        "manual-c-etag.incomplete.resume",
+    );
+    wait_until("manual C sidecar should exist before pause", || {
+        c_sidecar.exists()
+    })
+    .await;
+    store.pause_download(&id_c).unwrap();
+
+    // Start A (active) and enqueue B behind A, then simulate an abrupt app restart without pausing A.
+    let id_a = store
+        .start_hub_download(&DownloadHubWeightRequest {
+            repo: "custom/Auto-A-GGUF".to_string(),
+            display_name: Some("Auto A".to_string()),
+            files: vec!["Auto-A-Q8_0.gguf".to_string()],
+            size_bytes: payload_a.len() as u64,
+            quantization: Some("Q8_0".to_string()),
+            license: Some("apache-2.0".to_string()),
+        })
+        .unwrap();
+    let id_b = store
+        .start_hub_download(&DownloadHubWeightRequest {
+            repo: "custom/Auto-B-GGUF".to_string(),
+            display_name: Some("Auto B".to_string()),
+            files: vec!["Auto-B-Q4_K_M.gguf".to_string()],
+            size_bytes: payload_b.len() as u64,
+            quantization: Some("Q4_K_M".to_string()),
+            license: Some("mit".to_string()),
+        })
+        .unwrap();
+    let a_sidecar = blob_path(
+        cache_dir.path(),
+        "custom/Auto-A-GGUF",
+        "auto-a-etag.incomplete.resume",
+    );
+    wait_until("active A sidecar should exist before restart", || {
+        a_sidecar.exists()
+    })
+    .await;
+
+    // Simulate restart on the same cache dir with healthy CAS.
+    use_good.store(true, Ordering::SeqCst);
+    let restarted = test_store(cache_dir.path(), vec![], mock_hf);
+
+    // Before startup auto-resume runs, A and B are restored in FIFO order while C remains Paused.
+    let before_resume = restarted.snapshot("");
+    assert_eq!(
+        find_variant(&before_resume, &id_a).unwrap().download,
+        WeightDownloadState::Queued {
+            position: 1,
+            downloaded_bytes: 0,
+            total_bytes: Some(payload_a.len() as u64),
+        }
+    );
+    assert_eq!(
+        find_variant(&before_resume, &id_b).unwrap().download,
+        WeightDownloadState::Queued {
+            position: 2,
+            downloaded_bytes: 0,
+            total_bytes: Some(payload_b.len() as u64),
+        }
+    );
+    assert_eq!(
+        find_variant(&before_resume, &id_c).unwrap().download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 0,
+            total_bytes: Some(payload_c.len() as u64),
+        }
+    );
+
+    // Triggering startup auto-resume completes A then B in order while keeping manual C paused.
+    restarted.resume_queued_downloads();
+    wait_downloaded(&restarted, &id_a, payload_a.len() as u64).await;
+    wait_downloaded(&restarted, &id_b, payload_b.len() as u64).await;
+
+    assert_eq!(
+        std::fs::read(restarted.resolve_loadable(&id_a).unwrap().path).unwrap(),
+        payload_a
+    );
+    assert_eq!(
+        std::fs::read(restarted.resolve_loadable(&id_b).unwrap().path).unwrap(),
+        payload_b
+    );
+    assert_eq!(
+        find_variant(&restarted.snapshot(""), &id_c)
+            .unwrap()
+            .download,
+        WeightDownloadState::Paused {
+            downloaded_bytes: 0,
+            total_bytes: Some(payload_c.len() as u64),
+        }
+    );
+    assert!(!cache_dir.path().join(".lchat-download-queue.json").exists());
 }

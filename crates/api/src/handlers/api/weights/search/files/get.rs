@@ -19,8 +19,8 @@ pub(crate) struct SearchWeightFilesQuery {
 }
 
 /// Handles `GET /api/weights/search/files?repos=<r1,r2>&base_repo=<owner/name>` (or single `?repo=`),
-/// merging loadable GGUF precision variants across all listed Hugging Face repositories into one
-/// list and returning the cleaned model card.
+/// returning all loadable GGUF precision variants, classified auxiliary sidecar files, and the
+/// cleaned model card.
 ///
 /// # Error responses
 /// - `400 Bad Request` if no valid `owner/name` repository is provided.

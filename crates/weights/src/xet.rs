@@ -24,9 +24,9 @@ use xet_runtime::core::{XetContext, XetRuntime};
 use xet_runtime::utils::UniqueId;
 
 use crate::{
-    catalog::CatalogVariant,
+    catalog::VariantEntry,
     hub::{USER_AGENT, hub_http_client, non_empty_trimmed},
-    resume::{ResumeMap, remove_sidecar},
+    resume::{ResumeMap, ResumeVariantMeta, remove_sidecar},
     store::{WeightStore, repo_cache_dir},
 };
 
@@ -274,7 +274,7 @@ async fn build_download_session(
 /// mid-stream errors, and finalizes blobs + symlinks on success.
 pub(crate) async fn download_xet_batch(
     store: &Arc<WeightStore>,
-    entry: &CatalogVariant,
+    entry: &VariantEntry,
     generation: u64,
     xet_files: &[RemoteFileMeta],
     base_bytes: u64,
@@ -285,7 +285,16 @@ pub(crate) async fn download_xet_batch(
         return Ok(());
     }
 
-    let blobs_dir = repo_cache_dir(store.cache_dir(), &entry.repo).join("blobs");
+    let variant = &entry.variant;
+    let variant_meta = ResumeVariantMeta {
+        files: variant.files.clone(),
+        display_name: (!entry.model_name.is_empty()).then(|| entry.model_name.clone()),
+        quantization: (!variant.quantization.is_empty()).then(|| variant.quantization.clone()),
+        total_size_bytes: (total_bytes > 0).then_some(total_bytes),
+        license: (!entry.license.is_empty()).then(|| entry.license.clone()),
+    };
+
+    let blobs_dir = repo_cache_dir(store.cache_dir(), &variant.repo).join("blobs");
     std::fs::create_dir_all(&blobs_dir)
         .map_err(|err| format!("Failed to create Hugging Face blobs directory: {err}"))?;
 
@@ -321,7 +330,7 @@ pub(crate) async fn download_xet_batch(
     if resumed_bytes > 0 {
         let downloaded = base_bytes.saturating_add(resumed_bytes);
         store.update_progress(
-            &entry.id,
+            &variant.id,
             generation,
             downloaded,
             Some(total_bytes.max(downloaded)),
@@ -334,7 +343,7 @@ pub(crate) async fn download_xet_batch(
         let token_url = format!(
             "{}/api/models/{}/xet-read-token/{}",
             store.endpoint_base().trim_end_matches('/'),
-            entry.repo,
+            variant.repo,
             xet_files[0].commit_hash,
         );
         let transfer_started = Instant::now();
@@ -354,7 +363,7 @@ pub(crate) async fn download_xet_batch(
                     }
                     wait_retry_backoff(
                         store,
-                        &entry.id,
+                        &variant.id,
                         generation,
                         false,
                         &mut stalls_without_progress,
@@ -370,8 +379,11 @@ pub(crate) async fn download_xet_batch(
             // inner handle drops before the final Arc is moved onto a plain OS thread.
             let (runtime, config) = create_owned_xet_runtime().await?;
             let runtime_guard = OwnedXetRuntimeGuard(Some(runtime));
-            if !store.attach_xet_runtime(&entry.id, generation, Arc::clone(runtime_guard.runtime()))
-            {
+            if !store.attach_xet_runtime(
+                &variant.id,
+                generation,
+                Arc::clone(runtime_guard.runtime()),
+            ) {
                 return Err("Download cancelled.".to_string());
             }
 
@@ -396,6 +408,7 @@ pub(crate) async fn download_xet_batch(
                             Arc::clone(&download_session),
                             file,
                             incomplete_path.clone(),
+                            variant_meta.clone(),
                             Arc::clone(&batch_written),
                         )
                         .await?;
@@ -461,7 +474,7 @@ pub(crate) async fn download_xet_batch(
                                     .unwrap_or(rolling)
                             };
                             store.update_progress(
-                                &entry.id,
+                                &variant.id,
                                 generation,
                                 downloaded,
                                 Some(total_bytes.max(downloaded)),
@@ -493,7 +506,7 @@ pub(crate) async fn download_xet_batch(
                     let made_disk_progress = batch_written.load(Ordering::Relaxed) > before_attempt;
                     wait_retry_backoff(
                         store,
-                        &entry.id,
+                        &variant.id,
                         generation,
                         made_disk_progress,
                         &mut stalls_without_progress,
@@ -515,7 +528,7 @@ pub(crate) async fn download_xet_batch(
                 file.filename
             )
         })?;
-        let actual_len = finalize_cached_blob(store.cache_dir(), &entry.repo, file)?;
+        let actual_len = finalize_cached_blob(store.cache_dir(), &variant.repo, file)?;
         batch_bytes = batch_bytes.saturating_add(actual_len);
     }
 
@@ -523,7 +536,7 @@ pub(crate) async fn download_xet_batch(
     let newly_downloaded = final_downloaded.saturating_sub(resumed_bytes);
     let elapsed_secs = started.elapsed().as_secs_f64().max(0.001);
     store.update_progress(
-        &entry.id,
+        &variant.id,
         generation,
         final_downloaded,
         Some(total_bytes.max(final_downloaded)),
@@ -534,13 +547,14 @@ pub(crate) async fn download_xet_batch(
 
 /// Streams all missing byte ranges for one Xet file via
 /// [`FileDownloadSession::download_unordered_stream`] directly to `incomplete_path` at exact file
-/// offsets, persisting `.incomplete.resume` immediately after every written chunk so pausing,
-/// restarting, or retrying never loses completed blocks.
+/// offsets, persisting `.incomplete.resume` immediately after setup and every written chunk so
+/// pausing, restarting, or retrying never loses resumable state or completed blocks.
 async fn download_one_xet_stream(
     runtime: Arc<XetRuntime>,
     download_session: Arc<FileDownloadSession>,
     file: &RemoteFileMeta,
     incomplete_path: PathBuf,
+    variant_meta: ResumeVariantMeta,
     batch_written: Arc<AtomicU64>,
 ) -> Result<(), String> {
     let xet_hash = file
@@ -554,7 +568,9 @@ async fn download_one_xet_stream(
     let (out_file, mut resume) =
         tokio::task::spawn_blocking(move || -> Result<(Arc<std::fs::File>, ResumeMap), String> {
             if let Some(mut existing) = ResumeMap::load_if_valid(&setup_path, expected_size) {
-                existing.ensure_filename(&filename);
+                if existing.ensure_metadata(&filename, &variant_meta) {
+                    let _ = existing.save(&setup_path);
+                }
                 let f = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -569,7 +585,11 @@ async fn download_one_xet_stream(
                 f.set_len(expected_size)
                     .map_err(|err| format!("Failed to size `{filename}`: {err}"))?;
             }
-            Ok((Arc::new(f), ResumeMap::new(filename, expected_size)))
+            let resume = ResumeMap::new(filename, expected_size, variant_meta);
+            if expected_size > 0 {
+                let _ = resume.save(&setup_path);
+            }
+            Ok((Arc::new(f), resume))
         })
         .await
         .map_err(|err| format!("File setup worker panicked for `{}`: {err}", file.filename))??;

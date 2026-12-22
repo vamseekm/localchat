@@ -24,6 +24,7 @@
     active_conversation_id: string | null;
     enable_thinking: boolean;
     enable_web_search?: boolean;
+    enable_python?: boolean;
   };
   type Health = { status: string; weights_name: string; error?: string };
   type Phase = 'loading' | 'idle' | 'saving' | 'preparing' | 'streaming' | 'failed';
@@ -48,6 +49,8 @@
   let webSearch = $state(true);
   let savingWebSearch = $state(false);
   let researchStatus = $state<ResearchStatus | null>(null);
+  let autoRun = $state(true);
+  let savingAuto = $state(false);
   let awayFromBottom = $state(false);
   let weightsMenuOpen = $state(false);
 
@@ -171,6 +174,7 @@
     savingThink = false;
     savingWebSearch = false;
     researchStatus = null;
+    savingAuto = false;
     awayFromBottom = false;
     try {
       const [settings] = await Promise.all([
@@ -180,6 +184,7 @@
       if (signal.aborted) return;
       think = settings.enable_thinking;
       webSearch = settings.enable_web_search ?? true;
+      autoRun = settings.enable_python ?? true;
       savedSelection = settings.active_conversation_id;
       const match = rows.find(row => row.id === (requested || settings.active_conversation_id));
       const row = match ?? (requested ? undefined : rows[0]);
@@ -319,6 +324,21 @@
     finally { if (!signal.aborted) savingWebSearch = false; }
   }
 
+  /** Persist only the Auto Python preference and keep its control locked during the write. */
+  async function toggleAuto() {
+    if (savingAuto) return;
+    const { signal } = session;
+    savingAuto = true;
+    try {
+      const enabled = !autoRun;
+      const saved = await ordered(() => json<Settings>('/api/settings', {
+        method: 'PATCH', body: { enable_python: enabled }
+      }));
+      if (!signal.aborted) autoRun = saved.enable_python ?? enabled;
+    } catch (e) { if (!signal.aborted) error = String(e); }
+    finally { if (!signal.aborted) savingAuto = false; }
+  }
+
   /** Switch active weights in-place via the shared catalog queue and refresh status. */
   function switchWeight(variant: Variant) {
     weightsMenuOpen = false;
@@ -356,7 +376,7 @@
   /** Show the user turn immediately and accept tokens only for this session. */
   async function send() {
     const content = draft.trim();
-    if (!content || phase !== 'idle' || savingThink || savingWebSearch) return;
+    if (!content || phase !== 'idle' || savingThink || savingWebSearch || savingAuto) return;
     const { signal } = session;
     const reply = new AbortController();
     stream = reply;
@@ -586,6 +606,15 @@
         >
           <i class:live={webSearch}></i>Web
         </button>
+        <button
+          type="button"
+          class="think"
+          aria-pressed={autoRun}
+          disabled={savingAuto || phase === 'loading' || phase === 'failed'}
+          onclick={toggleAuto}
+        >
+          <i class:live={autoRun}></i>Auto
+        </button>
       </div>
 
       <div class="composer-right">
@@ -644,7 +673,7 @@
           <button
             type="button"
             class="send"
-            disabled={!draft.trim() || phase !== 'idle' || savingThink || savingWebSearch}
+            disabled={!draft.trim() || phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
             onclick={send}
           >
             Send
@@ -1044,6 +1073,10 @@
     .thread .column { gap: 18px; }
     .user { max-width: 86%; padding: 10px 14px; }
     footer { padding: 6px 14px 14px; }
-    .weights-trigger { max-width: 170px; }
+    .composer-bar { flex-wrap: wrap; row-gap: 8px; }
+    .composer-left { flex: 1 0 100%; }
+    .composer-right { flex: 1 0 100%; justify-content: flex-end; }
+    .weights-menu { max-width: calc(100% - 88px); }
+    .weights-trigger { max-width: 100%; }
   }
 </style>

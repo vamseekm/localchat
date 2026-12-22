@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parseReply, readReply } from '../../src/lib/chat/protocol.js';
+import { parseReply, parseReplySegments, readReply } from '../../src/lib/chat/protocol.js';
 
 test('thinking and answer match the Rust protocol examples', () => {
   const rust = readFileSync(new URL('../../../tests/protocol/tests/protocol.rs', import.meta.url), 'utf8');
@@ -52,5 +52,45 @@ test('delivers research status and cited sources before tokens', async () => {
   assert.deepEqual(research, [
     { type: 'status', status: { phase: 'searching', detail: 'rust 2024' } },
     { type: 'sources', sources: [{ title: 'Rust', url: 'https://www.rust-lang.org' }] }
+  ]);
+});
+
+test('splits multi-step thinking, python_run records, and answer segments', () => {
+  const record = {
+    code: 'print(2 ** 16)',
+    status: 'completed',
+    stdout: '65536\n',
+    stderr: '',
+    result: null,
+    duration_ms: 2,
+    truncated: false
+  };
+  const raw = `<think>Compute power</think>\n<python_run>${JSON.stringify(record)}</python_run>\n<think>Verify</think>\nResult is **65536**.`;
+  const parsed = parseReplySegments(raw);
+  assert.deepEqual(parsed.segments, [
+    { type: 'thinking', text: 'Compute power', open: false },
+    { type: 'python', record },
+    { type: 'thinking', text: 'Verify', open: false },
+    { type: 'answer', text: 'Result is **65536**.' }
+  ]);
+  assert.equal(parsed.answerText, 'Result is **65536**.');
+});
+
+test('hides partial streaming tags and skips malformed python_run blocks', () => {
+  assert.deepEqual(parseReplySegments('<thi').segments, [
+    { type: 'thinking', text: '', open: true }
+  ]);
+  assert.deepEqual(parseReplySegments('Answer<python_r').segments, [
+    { type: 'answer', text: 'Answer' }
+  ]);
+  assert.deepEqual(parseReplySegments('Answer<python_run>{"code":"1+1"').segments, [
+    { type: 'answer', text: 'Answer' }
+  ]);
+  assert.deepEqual(parseReplySegments('<python_run>{bad json}</python_run>Done').segments, [
+    { type: 'answer', text: 'Done' }
+  ]);
+  assert.deepEqual(parseReplySegments('Plan</think>\nFinal').segments, [
+    { type: 'thinking', text: 'Plan', open: false },
+    { type: 'answer', text: 'Final' }
   ]);
 });

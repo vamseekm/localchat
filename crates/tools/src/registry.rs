@@ -129,6 +129,7 @@ impl ToolRegistry {
             top_p: 0.9,
             system_prompt: None,
             enable_thinking: false,
+            enable_python: false,
         };
 
         // Phase 1: Ask the model whether any registered tool is needed for this turn.

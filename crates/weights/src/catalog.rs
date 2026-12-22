@@ -150,9 +150,14 @@ impl VariantEntry {
     }
 }
 
-/// Normalizes a model display name into a case-insensitive grouping key.
+/// Normalizes a model display name into a case-insensitive grouping key so hyphenated Hub names
+/// (`Muse-Glimmer-1.5-30B`) and space-separated cache names (`Muse Glimmer 1.5 30B`) group cleanly.
 pub(crate) fn model_group_key(name: &str) -> String {
-    name.trim().to_ascii_lowercase()
+    name.replace(['-', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 /// Builds a deterministic URL-safe model group ID for a dynamic Hugging Face model name.

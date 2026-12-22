@@ -7,6 +7,7 @@ members = [
     "crates/inference",
     "crates/research",
     "crates/tools",
+    "crates/sandbox",
     "crates/api",
     "crates/backend",
     "tests/protocol",
@@ -15,6 +16,7 @@ members = [
     "tests/inference",
     "tests/research",
     "tests/tools",
+    "tests/sandbox",
     "tests/api",
     "tests/backend",
 ]

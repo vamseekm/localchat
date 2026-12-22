@@ -3,7 +3,40 @@
 use std::fmt::Write as _;
 
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
-use protocol::{ChatMessage, ParsedMessage, Role, THINK_CLOSE_TAG, THINK_OPEN_TAG};
+use protocol::{
+    ChatMessage, ParsedMessage, PythonRunRecord, Role, THINK_CLOSE_TAG, THINK_OPEN_TAG,
+    TOOL_RESPONSE_CLOSE_TAG, TOOL_RESPONSE_OPEN_TAG,
+};
+
+/// Shared tool header and JSON function signature for `run_python`.
+const PYTHON_TOOLS_HEADER: &str = "\
+# Tools
+
+You may call a Python sandbox function to run exact calculations, verify logic, or inspect output.
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{\"type\": \"function\", \"function\": {\"name\": \"run_python\", \"description\": \"Run pure Python code in an isolated sandbox (standard library including math, json, re, datetime, collections, itertools, functools, random, hashlib; no external packages, no network or host file access). Returns printed output and the final expression value.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\", \"description\": \"Pure Python source code to execute.\"}}, \"required\": [\"code\"]}}}
+</tools>
+
+";
+
+/// Native XML call instructions for Qwen3.5 and Qwen4 weights.
+const PYTHON_TOOLS_XML_SYNTAX: &str = "\
+When a calculation or code check helps answer the user, use exactly this format:
+<tool_call>
+<function=run_python>
+<parameter=code>
+<python code>
+</parameter>
+</function>
+</tool_call>";
+
+/// JSON call instructions for standard non-Qwen weights.
+const PYTHON_TOOLS_JSON_SYNTAX: &str = "\
+When a calculation or code check helps answer the user, return a JSON object with function name and arguments inside <tool_call></tool_call> XML tags:
+<tool_call>
+{\"name\": \"run_python\", \"arguments\": {\"code\": \"<python code>\"}}
+</tool_call>";
 
 /// Formatted GGUF prompt string with prefilled thinking-stream metadata and sampling guidance.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,22 +60,24 @@ enum TemplateKind {
 
 impl FormattedPrompt {
     /// Formats `messages` and an optional `system_prompt` according to the GGUF `template`
-    /// metadata and `enable_thinking` flag, reusing `rendered_base` for non-Qwen4 templates or
-    /// falling back to ChatML formatting.
+    /// metadata, `enable_thinking`, and `enable_python` flags, reusing `rendered_base` for
+    /// non-Qwen4 templates or falling back to ChatML formatting.
     pub fn render(
         template: Option<&str>,
         rendered_base: Option<String>,
         messages: &[ChatMessage],
         system_prompt: Option<&str>,
         enable_thinking: bool,
+        enable_python: bool,
     ) -> Self {
-        let cleaned_messages = strip_prior_thinking(messages);
-        let system_text = trim_non_empty(system_prompt);
+        let kind = classify_template(template);
+        let cleaned_messages = sanitize_prior_messages(messages);
+        let system_text = build_system_prompt(system_prompt, kind, enable_python);
         render_cleaned(
-            classify_template(template),
+            kind,
             rendered_base,
             &cleaned_messages,
-            system_text,
+            system_text.as_deref(),
             enable_thinking,
         )
     }
@@ -52,29 +87,30 @@ impl FormattedPrompt {
 /// GGUF weights' embedded chat template when available, falling back to ChatML formatting if the
 /// template is absent or fails to apply.
 ///
-/// Prior assistant turns have any `<think>...</think>` blocks stripped so historical reasoning is
-/// not fed back into subsequent turns.
+/// Prior assistant turns have any `<think>...</think>` blocks stripped and `<python_run>` records
+/// summarized so historical reasoning and UI transport tags are not fed back into subsequent turns.
 pub(crate) fn format_prompt(
     weights: &LlamaModel,
     messages: &[ChatMessage],
     system_prompt: Option<&str>,
     enable_thinking: bool,
+    enable_python: bool,
 ) -> FormattedPrompt {
-    let cleaned_messages = strip_prior_thinking(messages);
-    let system_text = trim_non_empty(system_prompt);
+    let cleaned_messages = sanitize_prior_messages(messages);
     let embedded_template = weights.chat_template(None).ok();
     let kind = classify_template(
         embedded_template
             .as_ref()
             .and_then(|tmpl| tmpl.to_str().ok()),
     );
+    let system_text = build_system_prompt(system_prompt, kind, enable_python);
 
     // Qwen4 formatting is rendered directly because llama.cpp's heuristic ChatML formatter omits
     // the leading reasoning-effort system message and `<think></think>` assistant history tags.
     let rendered_base = if kind == TemplateKind::Qwen4 {
         None
     } else {
-        build_llama_messages(&cleaned_messages, system_text).and_then(|msgs| {
+        build_llama_messages(&cleaned_messages, system_text.as_deref()).and_then(|msgs| {
             let template = embedded_template.as_ref()?;
             weights.apply_chat_template(template, &msgs, true).ok()
         })
@@ -84,7 +120,7 @@ pub(crate) fn format_prompt(
         kind,
         rendered_base,
         &cleaned_messages,
-        system_text,
+        system_text.as_deref(),
         enable_thinking,
     )
 }
@@ -124,18 +160,44 @@ fn render_cleaned(
     }
 }
 
-/// Strips `<think>...</think>` blocks from prior assistant messages.
-fn strip_prior_thinking(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+/// Strips `<think>...</think>` blocks and summarizes `<python_run>` records from prior assistant
+/// messages while preserving active `<tool_call>` turns.
+fn sanitize_prior_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     messages
         .iter()
         .map(|msg| match msg.role {
             Role::User => msg.clone(),
-            Role::Assistant => ChatMessage {
-                role: Role::Assistant,
-                content: ParsedMessage::strip_thinking(&msg.content),
-            },
+            Role::Assistant => {
+                let without_thinking = ParsedMessage::strip_thinking(&msg.content);
+                let cleaned = PythonRunRecord::strip_from_history(&without_thinking);
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: cleaned,
+                }
+            }
         })
         .collect()
+}
+
+/// Combines the optional user `system_prompt` with the template-appropriate `run_python` tool
+/// specification when `enable_python` is enabled.
+fn build_system_prompt(
+    system_prompt: Option<&str>,
+    kind: TemplateKind,
+    enable_python: bool,
+) -> Option<String> {
+    let user = trim_non_empty(system_prompt);
+    if !enable_python {
+        return user.map(ToString::to_string);
+    }
+    let syntax = match kind {
+        TemplateKind::Qwen4 | TemplateKind::QwenThinking => PYTHON_TOOLS_XML_SYNTAX,
+        TemplateKind::Standard => PYTHON_TOOLS_JSON_SYNTAX,
+    };
+    match user {
+        Some(text) => Some(format!("{text}\n\n{PYTHON_TOOLS_HEADER}{syntax}")),
+        None => Some(format!("{PYTHON_TOOLS_HEADER}{syntax}")),
+    }
 }
 
 /// Returns `Some(trimmed)` when `text` is present and non-empty.
@@ -196,7 +258,11 @@ fn format_qwen4(
     for msg in messages {
         match msg.role {
             Role::User => {
-                let _ = write!(out, "<|im_start|>user\n{}<|im_end|>\n", msg.content);
+                if let Some(tool_body) = unwrap_tool_response(&msg.content) {
+                    let _ = write!(out, "<|im_start|>tool\n{tool_body}\n<|im_end|>\n");
+                } else {
+                    let _ = write!(out, "<|im_start|>user\n{}<|im_end|>\n", msg.content);
+                }
             }
             Role::Assistant => {
                 let _ = write!(
@@ -223,6 +289,16 @@ fn format_qwen4(
         thinking_open_prefix,
         presence_penalty,
     }
+}
+
+/// Extracts the trimmed body from a `<tool_response>...</tool_response>` message so Qwen4 can
+/// render it in its native `<|im_start|>tool` turn role.
+fn unwrap_tool_response(content: &str) -> Option<&str> {
+    let trimmed = content.trim();
+    let inner = trimmed
+        .strip_prefix(TOOL_RESPONSE_OPEN_TAG)?
+        .strip_suffix(TOOL_RESPONSE_CLOSE_TAG)?;
+    Some(inner.trim())
 }
 
 /// Formats `messages` (plus optional `system_prompt`) using standard `<|im_start|>` / `<|im_end|>`

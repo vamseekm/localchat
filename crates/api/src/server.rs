@@ -7,6 +7,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use inference::{InferenceEngine, LlamaCppEngine};
+use sandbox::{MontySandbox, SandboxRunner};
 use storage::Storage;
 use tools::ToolRegistry;
 use weights::WeightStore;
@@ -54,12 +55,16 @@ impl ApiServer {
         let tools = config
             .tools
             .unwrap_or_else(|| Arc::new(ToolRegistry::with_default_web_research()));
+        let sandbox: Arc<dyn SandboxRunner> = config
+            .sandbox
+            .unwrap_or_else(|| Arc::new(MontySandbox::new()));
 
         let state = Arc::new(AppState {
             engine,
             weights,
             storage,
             tools,
+            sandbox,
         });
         let restore_state = Arc::clone(&state);
 
@@ -67,6 +72,7 @@ impl ApiServer {
         let router = Router::new()
             .route("/api/health", get(api::health::get::handle))
             .route("/api/chat", post(api::chat::post::handle))
+            .route("/api/sandbox/run", post(api::sandbox::run::post::handle))
             .route("/api/weights", get(api::weights::get::handle))
             .route(
                 "/api/weights/status",
@@ -128,8 +134,10 @@ impl ApiServer {
             )
             .with_state(state);
 
-        // Return the background startup restore task so callers can bind HTTP before loading weights.
+        // Return the background startup restore task so callers can bind HTTP before auto-resuming
+        // persisted downloads and loading the last active weights.
         let restore: StartupTask = Box::pin(async move {
+            restore_state.weights.resume_queued_downloads();
             restore_saved_weights(restore_state).await;
         });
         Ok((router, restore))
