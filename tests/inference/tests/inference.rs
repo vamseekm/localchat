@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use futures::StreamExt;
-use inference::{FormattedPrompt, InferenceEngine, LlamaCppEngine, WeightsTarget};
+use inference::{ChatSession, InferenceEngine, LlamaCppEngine, WeightsTarget};
 use protocol::{
-    ChatMessage, EngineStatus, GenerationParams, ParsedMessage, Role, StreamEvent, WeightsFormat,
+    ChatMessage, EngineStatus, GenerationParams, ParsedMessage, PythonToolCall, Role, StreamEvent,
+    WeightsFormat,
 };
 
 fn gguf_target(name: &str, path: impl Into<PathBuf>) -> WeightsTarget {
@@ -14,29 +15,12 @@ fn gguf_target(name: &str, path: impl Into<PathBuf>) -> WeightsTarget {
     }
 }
 
-/// Checks the thinking boundary in a complete reply from local Qwen4 weights.
-#[tokio::test]
-#[ignore = "requires LCHAT_TEST_QWEN4_GGUF pointing to the first Qwen4 GGUF shard"]
-async fn qwen4_stream_separates_thinking_from_answer() {
-    let engine = LlamaCppEngine::new();
-    let path = std::env::var_os("LCHAT_TEST_QWEN4_GGUF").unwrap();
-    engine
-        .load_weights(gguf_target("Qwen4", path))
-        .await
-        .unwrap();
-    let mut events = engine
-        .stream_chat(
-            vec![ChatMessage {
-                role: Role::User,
-                content: "Say hello.".to_string(),
-            }],
-            GenerationParams {
-                temperature: 0.0,
-                ..GenerationParams::default()
-            },
-        )
-        .unwrap();
-
+async fn collect_stream(
+    engine: &LlamaCppEngine,
+    messages: Vec<ChatMessage>,
+    params: GenerationParams,
+) -> String {
+    let mut events = engine.stream_chat(messages, params).unwrap();
     let mut reply = String::new();
     loop {
         match events.next().await.expect("stream ended before Done") {
@@ -46,13 +30,223 @@ async fn qwen4_stream_separates_thinking_from_answer() {
             StreamEvent::Error(error) => panic!("{error}"),
         }
     }
-    let parsed = ParsedMessage::parse(&reply);
-    assert!(parsed.thinking.is_some());
+    reply
+}
+
+/// Checks thinking on/off and native Python tool calling on local Qwen4 weights.
+#[tokio::test]
+#[ignore = "requires LCHAT_TEST_QWEN4_GGUF pointing to the first Qwen4 GGUF shard"]
+async fn qwen4_stream_separates_thinking_from_answer() {
+    let engine = LlamaCppEngine::new();
+    let path = std::env::var_os("LCHAT_TEST_QWEN4_GGUF").unwrap();
+    engine
+        .load_weights(gguf_target("Qwen4", path))
+        .await
+        .unwrap();
+    assert_live_thinking_on_and_off(&engine, "Qwen4", 0.0).await;
+    assert_live_python_tool_roundtrip(&engine, "Qwen4", 0.0, true).await;
+}
+
+/// Checks thinking-off replies and native Python tool calling on local Qwen3.5 0.8B weights.
+#[tokio::test]
+#[ignore = "requires LCHAT_TEST_QWEN35_GGUF pointing to a Qwen3.5 GGUF file"]
+async fn qwen35_stream_handles_thinking_and_python_tool_call() {
+    let engine = LlamaCppEngine::new();
+    let path = std::env::var_os("LCHAT_TEST_QWEN35_GGUF").unwrap();
+    engine
+        .load_weights(gguf_target("Qwen3.5", path))
+        .await
+        .unwrap();
+    let reply_off = collect_stream(
+        &engine,
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Reply with just the word hello.".to_string(),
+        }],
+        GenerationParams {
+            temperature: 0.0,
+            enable_thinking: false,
+            enable_python: false,
+            ..GenerationParams::default()
+        },
+    )
+    .await;
+    let parsed_off = ParsedMessage::parse(&reply_off);
     assert!(
-        !parsed.thinking_open,
-        "completed reply lost its closing tag"
+        parsed_off.thinking.is_none(),
+        "Qwen3.5: expected no thinking block when thinking is disabled, got: {reply_off:?}"
     );
-    assert!(!parsed.answer.trim().is_empty());
+    assert!(
+        !parsed_off.answer.trim().is_empty(),
+        "Qwen3.5: expected non-empty answer with thinking off, got raw: {reply_off:?}"
+    );
+    assert_live_python_tool_roundtrip(&engine, "Qwen3.5", 0.0, false).await;
+}
+
+async fn assert_live_thinking_on_and_off(engine: &LlamaCppEngine, label: &str, temperature: f32) {
+    let reply_on = collect_stream(
+        engine,
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Reply with just the word hello.".to_string(),
+        }],
+        GenerationParams {
+            temperature,
+            enable_thinking: true,
+            enable_python: false,
+            ..GenerationParams::default()
+        },
+    )
+    .await;
+    let parsed_on = ParsedMessage::parse(&reply_on);
+    assert!(
+        !parsed_on.thinking_open,
+        "{label}: completed thinking-on reply left <think> unclosed: {reply_on:?}"
+    );
+    assert!(
+        !parsed_on.answer.trim().is_empty(),
+        "{label}: expected non-empty answer with thinking on, got raw: {reply_on:?}"
+    );
+
+    let reply_off = collect_stream(
+        engine,
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Reply with just the word hello.".to_string(),
+        }],
+        GenerationParams {
+            temperature,
+            enable_thinking: false,
+            enable_python: false,
+            ..GenerationParams::default()
+        },
+    )
+    .await;
+    let parsed_off = ParsedMessage::parse(&reply_off);
+    assert!(
+        parsed_off.thinking.is_none(),
+        "{label}: expected no thinking block when thinking is disabled, got: {reply_off:?}"
+    );
+    assert!(
+        !parsed_off.answer.trim().is_empty(),
+        "{label}: expected non-empty answer with thinking off, got raw: {reply_off:?}"
+    );
+}
+
+async fn assert_live_python_tool_roundtrip(
+    engine: &LlamaCppEngine,
+    label: &str,
+    temperature: f32,
+    enable_thinking: bool,
+) {
+    const EXACT_ANSWER: &str = "24737353469761476658724836841881695796222347087720495785247379456";
+    let params = GenerationParams {
+        temperature,
+        enable_thinking,
+        enable_python: true,
+        ..GenerationParams::default()
+    };
+    let user_msg = ChatMessage {
+        role: Role::User,
+        content: "What is 232334^12? Use run_python to compute the exact integer.".to_string(),
+    };
+
+    let pass1 = collect_stream(engine, vec![user_msg.clone()], params.clone()).await;
+    let parsed1 = ParsedMessage::parse(&pass1);
+    let call = PythonToolCall::find_first(&parsed1.answer).unwrap_or_else(|| {
+        panic!("{label}: expected native run_python tool call, got raw: {pass1:?}")
+    });
+    assert!(
+        call.code.contains("232334") && call.code.contains("12"),
+        "{label}: unexpected Python code in tool call: {:?}",
+        call.code
+    );
+
+    let pass2 = collect_stream(
+        engine,
+        vec![
+            user_msg,
+            ChatMessage {
+                role: Role::Assistant,
+                content: parsed1.answer[call.start..call.end].to_string(),
+            },
+            ChatMessage {
+                role: Role::User,
+                content: format!(
+                    "<tool_response>\nstdout:\n{EXACT_ANSWER}\nresult: {EXACT_ANSWER}\n</tool_response>"
+                ),
+            },
+        ],
+        params,
+    )
+    .await;
+    let parsed2 = ParsedMessage::parse(&pass2);
+    assert!(
+        parsed2.answer.contains(EXACT_ANSWER),
+        "{label}: expected exact tool result in Pass 2 answer, got raw: {pass2:?}"
+    );
+}
+
+/// Checks both thinking-on and thinking-off replies from local Muse Glimmer weights.
+#[tokio::test]
+#[ignore = "requires LCHAT_TEST_MUSE_GLIMMER_GGUF pointing to a Muse Glimmer GGUF file"]
+async fn muse_glimmer_stream_handles_thinking_on_and_off() {
+    let engine = LlamaCppEngine::new();
+    let path = std::env::var_os("LCHAT_TEST_MUSE_GLIMMER_GGUF").unwrap();
+    engine
+        .load_weights(gguf_target("Muse Glimmer", path))
+        .await
+        .unwrap();
+
+    let reply_on = collect_stream(
+        &engine,
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Reply with just the word hello.".to_string(),
+        }],
+        GenerationParams {
+            temperature: 0.0,
+            enable_thinking: true,
+            enable_python: false,
+            ..GenerationParams::default()
+        },
+    )
+    .await;
+    let parsed_on = ParsedMessage::parse(&reply_on);
+    assert!(
+        !parsed_on.answer.trim().is_empty(),
+        "expected non-empty Muse Glimmer answer with thinking on, got raw: {reply_on:?}"
+    );
+    assert!(!parsed_on.answer.contains("<|message|>"));
+    assert!(!parsed_on.answer.contains("<|eom|>"));
+    assert!(!parsed_on.answer.contains("to=user"));
+
+    let reply_off = collect_stream(
+        &engine,
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Reply with just the word hello.".to_string(),
+        }],
+        GenerationParams {
+            temperature: 0.0,
+            enable_thinking: false,
+            enable_python: false,
+            ..GenerationParams::default()
+        },
+    )
+    .await;
+    let parsed_off = ParsedMessage::parse(&reply_off);
+    assert!(
+        parsed_off.thinking.is_none(),
+        "expected no thinking block when thinking is disabled, got: {reply_off:?}"
+    );
+    assert!(
+        !parsed_off.answer.trim().is_empty(),
+        "expected non-empty Muse Glimmer answer with thinking off, got raw: {reply_off:?}"
+    );
+    assert!(!parsed_off.answer.contains("<|message|>"));
+    assert!(!parsed_off.answer.contains("<|eom|>"));
+    assert!(!parsed_off.answer.contains("to=user"));
 }
 
 #[tokio::test]
@@ -99,68 +293,128 @@ async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
 }
 
 #[test]
-fn formatted_prompt_handles_qwen4_qwen35_and_standard_templates() {
-    const QWEN4_TEMPLATE: &str = "\
-        {%- set enable_thinking = enable_thinking | default(none) -%}\
-        {%- set reasoning_effort = reasoning_effort | default(none) -%}\
-        {{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.<|im_end|>\\n' -}}\
-        <think></think>";
-    const QWEN35_TEMPLATE: &str =
-        "{%- if enable_thinking -%}<think>\n{%- else -%}<think>\n\n</think>\n\n{%- endif -%}";
+fn chat_session_renders_and_parses_muse_glimmer_template() {
+    const MUSE_GLIMMER_TEMPLATE: &str = r#"
+{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
+{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
+    {{- raise_exception('Unsupported reasoning_effort') -}}
+{%- endif -%}
+{{- bos_token -}}
+{{- '<|start|>system<|message|>Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.' -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'system' -%}
+        {{- '\n\n' ~ message['content'] -}}
+    {%- endif -%}
+{%- endfor -%}
+{{- '<|eot|>' -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'user' -%}
+        {{- '<|start|>user<|message|>' ~ message['content'] ~ '<|eot|>' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {{- '<|start|>assistant to=user<|message|>' ~ message['content'] ~ '<|eot|>' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+{%- endif -%}
+{#- <atem:function_calls> <|eom|> -#}
+"#;
 
     let history = vec![
         ChatMessage {
             role: Role::User,
-            content: "First question".to_string(),
+            content: "Who are you?".to_string(),
         },
         ChatMessage {
             role: Role::Assistant,
-            content: "<think>scratchpad</think>\nFirst answer".to_string(),
+            content: "<think>old thought</think>\nI am an assistant.".to_string(),
         },
         ChatMessage {
             role: Role::User,
-            content: "Second question".to_string(),
+            content: "Say hi.".to_string(),
         },
     ];
 
-    // Qwen4 with thinking enabled: effort header, separate user system prompt, stripped history
-    // wrapped in <think></think>, <think> opener, and zero extra presence penalty.
-    let qwen4_on = FormattedPrompt::render(
-        Some(QWEN4_TEMPLATE),
-        None,
+    // Thinking enabled: renders Muse Glimmer markers, preserves `<|eom|>`, strips prior thinking,
+    // and streams `to=self` as `<think>...</think>` followed by `to=user` as answer text.
+    let mut session = ChatSession::new(
+        Some(MUSE_GLIMMER_TEMPLATE),
+        Some("<|begin_of_text|>"),
+        Some("<|end_of_text|>"),
         &history,
         Some("Be concise."),
         true,
         false,
-    );
-    assert_eq!(
-        qwen4_on.prompt,
-        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
-         <|im_start|>system\nBe concise.<|im_end|>\n\
-         <|im_start|>user\nFirst question<|im_end|>\n\
-         <|im_start|>assistant\n<think></think>First answer<|im_end|>\n\
-         <|im_start|>user\nSecond question<|im_end|>\n\
-         <|im_start|>assistant\n<think>"
-    );
-    assert_eq!(qwen4_on.thinking_open_prefix, Some("<think>"));
-    assert_eq!(qwen4_on.presence_penalty, 0.0);
+    )
+    .unwrap();
 
-    // Qwen4 with thinking disabled: effort set to off, closed <think></think>, and 1.5 presence penalty.
-    let qwen4_off =
-        FormattedPrompt::render(Some(QWEN4_TEMPLATE), None, &history, None, false, false);
-    assert_eq!(
-        qwen4_off.prompt,
-        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
-         <|im_start|>user\nFirst question<|im_end|>\n\
-         <|im_start|>assistant\n<think></think>First answer<|im_end|>\n\
-         <|im_start|>user\nSecond question<|im_end|>\n\
-         <|im_start|>assistant\n<think></think>"
-    );
-    assert_eq!(qwen4_off.thinking_open_prefix, None);
-    assert_eq!(qwen4_off.presence_penalty, 1.5);
+    let prompt = session.prompt();
+    assert!(prompt.starts_with("<|begin_of_text|><|start|>system<|message|>"));
+    assert!(prompt.contains("Reasoning strength: 256."));
+    assert!(prompt.contains("Be concise."));
+    assert!(prompt.contains("<|start|>assistant to=user<|message|>I am an assistant.<|eot|>"));
+    assert!(!prompt.contains("old thought"));
+    assert!(prompt.ends_with("<|start|>assistant"));
+    assert!(session.preserved_tokens().contains(&"<|eom|>"));
 
-    // Qwen4 with embedded Python enabled injects the run_python tool schema and summarizes prior
-    // `<python_run>` blocks cleanly.
+    let chunks = [
+        " to=self",
+        "<|message|>",
+        "Let me ",
+        "think.",
+        "<|eom|>",
+        "<|start|>",
+        "assistant to=user",
+        "<|message|>",
+        "Hello ",
+        "there!",
+    ];
+    let mut streamed = String::new();
+    for chunk in chunks {
+        if let Some(piece) = session.feed_formatted(chunk, -1).unwrap() {
+            streamed.push_str(&piece);
+        }
+    }
+    if let Some(tail) = session.finish_formatted().unwrap() {
+        streamed.push_str(&tail);
+    }
+
+    let parsed = ParsedMessage::parse(&streamed);
+    assert_eq!(parsed.thinking.as_deref(), Some("Let me think."));
+    assert!(!parsed.thinking_open);
+    assert_eq!(parsed.answer, "Hello there!");
+
+    // Thinking disabled: selects lowest valid reasoning_effort (`low` -> 8) and omits private
+    // reasoning from the formatted stream while still delivering the user-facing answer.
+    let mut session_off = ChatSession::new(
+        Some(MUSE_GLIMMER_TEMPLATE),
+        Some("<|begin_of_text|>"),
+        Some("<|end_of_text|>"),
+        &history,
+        None,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(session_off.prompt().contains("Reasoning strength: 8."));
+
+    let mut streamed_off = String::new();
+    for chunk in chunks {
+        if let Some(piece) = session_off.feed_formatted(chunk, -1).unwrap() {
+            streamed_off.push_str(&piece);
+        }
+    }
+    if let Some(tail) = session_off.finish_formatted().unwrap() {
+        streamed_off.push_str(&tail);
+    }
+    let parsed_off = ParsedMessage::parse(&streamed_off);
+    assert_eq!(parsed_off.thinking, None);
+    assert_eq!(parsed_off.answer, "Hello there!");
+}
+
+#[test]
+fn chat_session_handles_chatml_fallback_and_python_tool_sanitization() {
     let history_with_run = vec![
         ChatMessage {
             role: Role::User,
@@ -175,90 +429,462 @@ fn formatted_prompt_handles_qwen4_qwen35_and_standard_templates() {
             content: "Double it".to_string(),
         },
     ];
-    let qwen4_python = FormattedPrompt::render(
-        Some(QWEN4_TEMPLATE),
+
+    let mut session = ChatSession::new(
+        None,
+        None,
         None,
         &history_with_run,
         Some("Be concise."),
+        false,
         true,
-        true,
-    );
-    assert!(qwen4_python.prompt.contains("Be concise."));
-    assert!(qwen4_python.prompt.contains("\"name\": \"run_python\""));
-    assert!(qwen4_python.prompt.contains("<function=run_python>"));
-    assert!(qwen4_python.prompt.contains("<parameter=code>"));
-    assert!(qwen4_python.prompt.contains("result: 42"));
-    assert!(!qwen4_python.prompt.contains("<python_run>"));
+    )
+    .unwrap();
+    let prompt = session.prompt();
+    assert!(prompt.contains("Be concise."));
+    assert!(prompt.contains("\"name\": \"run_python\""));
+    assert!(prompt.contains("result: 42"));
+    assert!(!prompt.contains("<python_run>"));
 
-    // Qwen4 formats `<tool_response>` follow-up turns in its native `<|im_start|>tool` role.
-    let qwen4_followup = FormattedPrompt::render(
-        Some(QWEN4_TEMPLATE),
+    let mut streamed = String::new();
+    for chunk in ["84", "."] {
+        if let Some(piece) = session.feed_formatted(chunk, -1).unwrap() {
+            streamed.push_str(&piece);
+        }
+    }
+    if let Some(tail) = session.finish_formatted().unwrap() {
+        streamed.push_str(&tail);
+    }
+    assert_eq!(streamed, "84.");
+}
+
+#[test]
+fn chat_session_handles_muse_glimmer_native_python_tool_roundtrip() {
+    const MUSE_GLIMMER_TOOLS_TEMPLATE: &str = r#"
+{%- set tools = tools | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
+{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+{{- bos_token -}}
+{{- '<|start|>system<|message|>Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.' -}}
+{%- if tools -%}
+    {{- '\n\n// Function schemas' -}}
+    {%- for tool in tools -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {{- '\n{"name": ' ~ (fn.name | tojson) ~ ', "description": ' ~ (fn.description | tojson) ~ '}' -}}
+    {%- endfor -%}
+{%- endif -%}
+{{- '<|eot|>' -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'user' -%}
+        {{- '<|start|>user<|message|>' ~ message['content'] ~ '<|eot|>' -}}
+    {%- elif message['role'] == 'tool' -%}
+        {{- '<|start|>tool ' ~ message['name'] ~ '<|message|><tool_output name="' ~ message['name'] ~ '">\n' ~ message['content'] ~ '\n</tool_output><|eot|>' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {%- if message.get('tool_calls') -%}
+            {%- for tc in message['tool_calls'] -%}
+                {{- '<|start|>assistant to=' ~ tc.function.name ~ '<|message|><atem:function_calls>\n<atem:invoke name="' ~ tc.function.name ~ '">\n' -}}
+                {%- for k, v in tc.function.arguments.items() -%}
+                    {{- '<atem:parameter name="' ~ k ~ '">' ~ v ~ '</atem:parameter>\n' -}}
+                {%- endfor -%}
+                {{- '</atem:invoke>\n</atem:function_calls><|eot|>' -}}
+            {%- endfor -%}
+        {%- else -%}
+            {{- '<|start|>assistant to=user<|message|>' ~ message['content'] ~ '<|eot|>' -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+{%- endif -%}
+{#- <|eom|> -#}
+"#;
+
+    // Pass 1: native tool definition is injected via `tools` (not fallback `<tools>` XML) and
+    // Muse Glimmer's `<atem:function_calls>` output is parsed into canonical `<tool_call>` JSON.
+    let pass1_messages = vec![ChatMessage {
+        role: Role::User,
+        content: "What is 232334^12?".to_string(),
+    }];
+    let mut session = ChatSession::new(
+        Some(MUSE_GLIMMER_TOOLS_TEMPLATE),
+        Some("<|begin_of_text|>"),
+        Some("<|end_of_text|>"),
+        &pass1_messages,
         None,
-        &[
-            ChatMessage {
-                role: Role::User,
-                content: "Compute 334343^5".to_string(),
-            },
+        true,
+        true,
+    )
+    .unwrap();
+    let prompt1 = session.prompt();
+    assert!(prompt1.contains("// Function schemas"));
+    assert!(prompt1.contains("\"name\": \"run_python\""));
+    assert!(!prompt1.contains("<tools>"));
+    assert!(session.grammar().is_some());
+    assert!(!session.grammar_lazy());
+
+    let tool_chunks = [
+        " to=self",
+        "<|message|>",
+        "Need exact power.",
+        "<|eom|>",
+        "<|start|>",
+        "assistant to=run_python",
+        "<|message|>",
+        "<atem:function_calls>\n<atem:invoke name=\"run_python\">\n",
+        "<atem:parameter name=\"code\">232334**12</atem:parameter>\n",
+        "</atem:invoke>\n</atem:function_calls>",
+    ];
+    let mut streamed = String::new();
+    for chunk in tool_chunks {
+        if let Some(piece) = session.feed_formatted(chunk, -1).unwrap() {
+            streamed.push_str(&piece);
+        }
+    }
+    if let Some(tail) = session.finish_formatted().unwrap() {
+        streamed.push_str(&tail);
+    }
+
+    let parsed = ParsedMessage::parse(&streamed);
+    assert_eq!(parsed.thinking.as_deref(), Some("Need exact power."));
+    assert!(!parsed.thinking_open);
+    let call = PythonToolCall::find_first(&parsed.answer)
+        .unwrap_or_else(|| panic!("expected PythonToolCall in streamed output, got: {streamed:?}"));
+    assert_eq!(call.code, "232334**12");
+
+    // Pass 2: tool-loop's `<tool_call>` + `<tool_response>` messages translate into Muse Glimmer's
+    // native `to=run_python` + `<|start|>tool run_python` turn format.
+    let pass2_messages = vec![
+        ChatMessage {
+            role: Role::User,
+            content: "What is 232334^12?".to_string(),
+        },
+        ChatMessage {
+            role: Role::Assistant,
+            content: parsed.answer.clone(),
+        },
+        ChatMessage {
+            role: Role::User,
+            content: "<tool_response>\nresult: 42\n</tool_response>".to_string(),
+        },
+    ];
+    let session2 = ChatSession::new(
+        Some(MUSE_GLIMMER_TOOLS_TEMPLATE),
+        Some("<|begin_of_text|>"),
+        Some("<|end_of_text|>"),
+        &pass2_messages,
+        None,
+        true,
+        true,
+    )
+    .unwrap();
+    let prompt2 = session2.prompt();
+    assert!(prompt2.contains("<|start|>assistant to=run_python<|message|><atem:function_calls>"));
+    assert!(prompt2.contains("<atem:parameter name=\"code\">232334**12</atem:parameter>"));
+    assert!(prompt2.contains("<|start|>tool run_python<|message|><tool_output name=\"run_python\">\nresult: 42\n</tool_output><|eot|>"));
+}
+
+/// Checks native Python tool calling and Pass-2 tool-response answering on local Muse Glimmer.
+#[tokio::test]
+#[ignore = "requires LCHAT_TEST_MUSE_GLIMMER_GGUF pointing to a Muse Glimmer GGUF file"]
+async fn muse_glimmer_stream_emits_native_python_tool_call() {
+    let engine = LlamaCppEngine::new();
+    let path = std::env::var_os("LCHAT_TEST_MUSE_GLIMMER_GGUF").unwrap();
+    engine
+        .load_weights(gguf_target("Muse Glimmer", path))
+        .await
+        .unwrap();
+    assert_live_python_tool_roundtrip(&engine, "Muse Glimmer", 0.0, true).await;
+}
+
+fn load_bundled_template(file_name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../third_party/llama-cpp-sys-2/llama.cpp/models/templates")
+        .join(file_name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("failed to read bundled template {}: {err}", path.display()))
+}
+
+fn stream_session_chunks(session: &mut ChatSession, chunks: &[&str]) -> String {
+    let mut out = String::new();
+    for chunk in chunks {
+        if let Some(piece) = session.feed_formatted(chunk, -1).unwrap() {
+            out.push_str(&piece);
+        }
+    }
+    if let Some(tail) = session.finish_formatted().unwrap() {
+        out.push_str(&tail);
+    }
+    out
+}
+
+/// Verifies prompt rendering, thinking on/off parsing, native tool-call extraction, and Pass-2
+/// tool-response translation across real upstream templates shipped with `llama.cpp`.
+#[test]
+fn chat_session_matrix_covers_native_models_thinking_and_tool_roundtrips() {
+    struct ModelCase {
+        name: &'static str,
+        template_file: &'static str,
+        bos: Option<&'static str>,
+        eos: Option<&'static str>,
+        answer_chunks_on: &'static [&'static str],
+        answer_chunks_off: &'static [&'static str],
+        expected_thinking: Option<&'static str>,
+        tool_call_chunks: &'static [&'static str],
+        expected_pass2_tool_markers: &'static [&'static str],
+    }
+
+    let cases = [
+        ModelCase {
+            name: "Muse Glimmer",
+            template_file: "muse-glimmer.jinja",
+            bos: Some("<|begin_of_text|>"),
+            eos: Some("<|end_of_text|>"),
+            answer_chunks_on: &[
+                " to=self",
+                "<|message|>",
+                "Checking math.",
+                "<|eom|>",
+                "<|start|>",
+                "assistant to=user",
+                "<|message|>",
+                "Hello!",
+            ],
+            answer_chunks_off: &[
+                " to=self",
+                "<|message|>",
+                "Hidden thought.",
+                "<|eom|>",
+                "<|start|>",
+                "assistant to=user",
+                "<|message|>",
+                "Hello!",
+            ],
+            expected_thinking: Some("Checking math."),
+            tool_call_chunks: &[
+                " to=self",
+                "<|message|>",
+                "Use python.",
+                "<|eom|>",
+                "<|start|>",
+                "assistant to=run_python",
+                "<|message|>",
+                "<atem:function_calls>\n<atem:invoke name=\"run_python\">\n",
+                "<atem:parameter name=\"code\">232334**12</atem:parameter>\n",
+                "</atem:invoke>\n</atem:function_calls>",
+            ],
+            expected_pass2_tool_markers: &[
+                "<|start|>assistant to=run_python<|message|><atem:function_calls>",
+                "<|start|>tool run_python<|message|><tool_output name=\"run_python\">",
+            ],
+        },
+        ModelCase {
+            name: "Qwen4",
+            template_file: "Qwen4-35B-A3B.jinja",
+            bos: None,
+            eos: Some("<|im_end|>"),
+            answer_chunks_on: &["Checking math.", "</think>", "\nHello!"],
+            answer_chunks_off: &["Hello!"],
+            expected_thinking: Some("Checking math."),
+            tool_call_chunks: &[
+                "Use python.",
+                "</think>",
+                "\n<tool_call>\n<function=run_python>\n<parameter=code>\n232334**12\n</parameter>\n</function>\n</tool_call>",
+            ],
+            expected_pass2_tool_markers: &[
+                "<function=run_python>",
+                "<|im_start|>tool\nresult: 42\n<|im_end|>",
+            ],
+        },
+        ModelCase {
+            name: "Qwen3.5",
+            template_file: "Qwen3.5-4B.jinja",
+            bos: None,
+            eos: Some("<|im_end|>"),
+            answer_chunks_on: &["Checking math.", "</think>", "\nHello!"],
+            answer_chunks_off: &["Hello!"],
+            expected_thinking: Some("Checking math."),
+            tool_call_chunks: &[
+                "Use python.",
+                "</think>",
+                "\n<tool_call>\n<function=run_python>\n<parameter=code>\n232334**12\n</parameter>\n</function>\n</tool_call>",
+            ],
+            expected_pass2_tool_markers: &[
+                "<function=run_python>",
+                "<tool_response>\nresult: 42\n</tool_response>",
+            ],
+        },
+        ModelCase {
+            name: "Gemma 4",
+            template_file: "google-gemma-4-31B-it.jinja",
+            bos: Some("<bos>"),
+            eos: Some("<eos>"),
+            answer_chunks_on: &[
+                "<|channel>",
+                "thought\n",
+                "Checking math.",
+                "<channel|>",
+                "Hello!",
+            ],
+            answer_chunks_off: &["Hello!"],
+            expected_thinking: Some("Checking math."),
+            tool_call_chunks: &[
+                "<|channel>",
+                "thought\n",
+                "Use python.",
+                "<channel|>",
+                "<|tool_call>",
+                "call:run_python{code:<|\"|>232334**12<|\"|>}",
+                "<tool_call|>",
+            ],
+            expected_pass2_tool_markers: &["<|tool_call>call:run_python{", "result: 42"],
+        },
+        ModelCase {
+            name: "Llama 3.1",
+            template_file: "meta-llama-Llama-3.1-8B-Instruct.jinja",
+            bos: Some("<|begin_of_text|>"),
+            eos: Some("<|eot_id|>"),
+            answer_chunks_on: &["Hello!"],
+            answer_chunks_off: &["Hello!"],
+            expected_thinking: None,
+            tool_call_chunks: &[
+                "{\"name\": \"run_python\", \"parameters\": {\"code\": \"232334**12\"}}",
+            ],
+            expected_pass2_tool_markers: &["\"name\": \"run_python\"", "result: 42"],
+        },
+    ];
+
+    let user_turn = vec![ChatMessage {
+        role: Role::User,
+        content: "What is 232334^12?".to_string(),
+    }];
+
+    for case in cases {
+        let tmpl = load_bundled_template(case.template_file);
+
+        // 1. Thinking on: answer text is present and thinking matches expectation.
+        let mut session_on = ChatSession::new(
+            Some(&tmpl),
+            case.bos,
+            case.eos,
+            &user_turn,
+            Some("Be concise."),
+            true,
+            false,
+        )
+        .unwrap_or_else(|err| panic!("{}: thinking-on init failed: {err}", case.name));
+        let streamed_on = stream_session_chunks(&mut session_on, case.answer_chunks_on);
+        let parsed_on = ParsedMessage::parse(&streamed_on);
+        assert_eq!(
+            parsed_on.thinking.as_deref(),
+            case.expected_thinking,
+            "{}: thinking mismatch in {streamed_on:?}",
+            case.name
+        );
+        assert!(
+            !parsed_on.thinking_open,
+            "{}: unclosed think tag",
+            case.name
+        );
+        assert_eq!(
+            parsed_on.answer.trim(),
+            "Hello!",
+            "{}: unexpected thinking-on answer in {streamed_on:?}",
+            case.name
+        );
+
+        // 2. Thinking off: no reasoning block is emitted and answer text is intact.
+        let mut session_off = ChatSession::new(
+            Some(&tmpl),
+            case.bos,
+            case.eos,
+            &user_turn,
+            Some("Be concise."),
+            false,
+            false,
+        )
+        .unwrap_or_else(|err| panic!("{}: thinking-off init failed: {err}", case.name));
+        if case.name == "Qwen4" {
+            assert!(
+                session_off
+                    .prompt()
+                    .contains("Reasoning effort is set to off."),
+                "Qwen4 thinking-off prompt should keep Jinja mode and set effort=off, got:\n{}",
+                session_off.prompt()
+            );
+        }
+        let streamed_off = stream_session_chunks(&mut session_off, case.answer_chunks_off);
+        let parsed_off = ParsedMessage::parse(&streamed_off);
+        assert_eq!(
+            parsed_off.thinking, None,
+            "{}: thinking should be hidden when disabled, got {streamed_off:?}",
+            case.name
+        );
+        assert_eq!(
+            parsed_off.answer.trim(),
+            "Hello!",
+            "{}: unexpected thinking-off answer in {streamed_off:?}",
+            case.name
+        );
+
+        // 3. Native Python tool call Pass 1: template receives `run_python` and parser extracts it.
+        let mut tool_session = ChatSession::new(
+            Some(&tmpl),
+            case.bos,
+            case.eos,
+            &user_turn,
+            None,
+            true,
+            true,
+        )
+        .unwrap_or_else(|err| panic!("{}: tool Pass-1 init failed: {err}", case.name));
+        assert!(
+            tool_session.prompt().contains("run_python"),
+            "{}: Pass-1 prompt missing run_python tool definition",
+            case.name
+        );
+        let tool_stream = stream_session_chunks(&mut tool_session, case.tool_call_chunks);
+        let parsed_tool = ParsedMessage::parse(&tool_stream);
+        let call = PythonToolCall::find_first(&parsed_tool.answer).unwrap_or_else(|| {
+            panic!(
+                "{}: expected PythonToolCall from native tool output, got {tool_stream:?}",
+                case.name
+            )
+        });
+        assert_eq!(
+            call.code, "232334**12",
+            "{}: extracted code mismatch",
+            case.name
+        );
+
+        // 4. Native Python tool call Pass 2: `<tool_call>` + `<tool_response>` render natively.
+        let pass2_history = vec![
+            user_turn[0].clone(),
             ChatMessage {
                 role: Role::Assistant,
-                content: "<tool_call>\n<function=run_python>\n<parameter=code>\nprint(334343**5)\n</parameter>\n</function>\n</tool_call>".to_string(),
+                content: parsed_tool.answer[call.start..call.end].to_string(),
             },
             ChatMessage {
                 role: Role::User,
-                content: "<tool_response>\nstdout:\n4179088855741086200450174843\n</tool_response>"
-                    .to_string(),
+                content: "<tool_response>\nresult: 42\n</tool_response>".to_string(),
             },
-        ],
-        None,
-        true,
-        true,
-    );
-    assert!(
-        qwen4_followup
-            .prompt
-            .contains("<|im_start|>tool\nstdout:\n4179088855741086200450174843\n<|im_end|>\n")
-    );
-    assert!(!qwen4_followup.prompt.contains("<tool_response>"));
-
-    // Standard templates advertise JSON tool syntax when embedded Python is enabled.
-    let standard_python = FormattedPrompt::render(None, None, &history, None, false, true);
-    assert!(
-        standard_python
-            .prompt
-            .contains("{\"name\": \"run_python\", \"arguments\": {\"code\": \"<python code>\"}}")
-    );
-
-    // Qwen3.5 thinking on/off behavior stays unchanged.
-    let qwen35_on =
-        FormattedPrompt::render(Some(QWEN35_TEMPLATE), None, &history, None, true, false);
-    assert!(
-        qwen35_on
-            .prompt
-            .ends_with("<|im_start|>assistant\n<think>\n")
-    );
-    assert_eq!(qwen35_on.thinking_open_prefix, Some("<think>\n"));
-    assert_eq!(qwen35_on.presence_penalty, 1.5);
-
-    let qwen35_off =
-        FormattedPrompt::render(Some(QWEN35_TEMPLATE), None, &history, None, false, false);
-    assert!(
-        qwen35_off
-            .prompt
-            .ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-    );
-    assert_eq!(qwen35_off.thinking_open_prefix, None);
-    assert_eq!(qwen35_off.presence_penalty, 0.0);
-
-    // Standard templates preserve the base prompt verbatim without thinking metadata.
-    let standard = FormattedPrompt::render(
-        Some("{{ bos_token }}{{ messages }}"),
-        Some("BASE_PROMPT".to_string()),
-        &history,
-        None,
-        true,
-        false,
-    );
-    assert_eq!(standard.prompt, "BASE_PROMPT");
-    assert_eq!(standard.thinking_open_prefix, None);
-    assert_eq!(standard.presence_penalty, 0.0);
+        ];
+        let pass2_session = ChatSession::new(
+            Some(&tmpl),
+            case.bos,
+            case.eos,
+            &pass2_history,
+            None,
+            true,
+            true,
+        )
+        .unwrap_or_else(|err| panic!("{}: tool Pass-2 init failed: {err}", case.name));
+        let prompt2 = pass2_session.prompt();
+        for marker in case.expected_pass2_tool_markers {
+            assert!(
+                prompt2.contains(marker),
+                "{}: Pass-2 prompt missing expected marker {marker:?}\nprompt:\n{prompt2}",
+                case.name
+            );
+        }
+    }
 }

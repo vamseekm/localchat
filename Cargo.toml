@@ -38,7 +38,7 @@ serde_json = "1"
 [profile.dev.package."*"]
 opt-level = 2
 
-# Patch llama-cpp-sys-2 locally to bundle llama.cpp v1.1.1 (tag b12977) for Qwen4 (`qwen4exp` +
-# `qwen4` pre-tokenizer) support until upstream llama-cpp-rs ships v1.1.1.
+# Patch llama-cpp-sys-2 locally to bundle llama.cpp v1.2.0 (tag b13368) for Qwen4 (`qwen4exp` +
+# `qwen4` pre-tokenizer) and Muse Glimmer support until upstream llama-cpp-rs ships v1.2.0.
 [patch."https://github.com/ocavue-forks/llama-cpp-rs"]
 llama-cpp-sys-2 = { path = "third_party/llama-cpp-sys-2" }

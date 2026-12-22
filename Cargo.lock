@@ -1704,7 +1704,10 @@ dependencies = [
  "anyhow",
  "futures",
  "llama-cpp-2",
+ "llama-cpp-sys-2",
  "protocol",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

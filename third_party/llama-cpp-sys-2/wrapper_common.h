@@ -95,6 +95,73 @@ llama_rs_status llama_rs_mtp_speculative_accept(
 
 void llama_rs_string_free(char * ptr);
 
+struct llama_rs_chat_session;
+
+struct llama_rs_chat_tool {
+    const char * name;
+    const char * description;
+    const char * parameters_json;
+};
+
+struct llama_rs_chat_tool_call {
+    const char * id;
+    const char * name;
+    const char * arguments_json;
+};
+
+struct llama_rs_chat_message {
+    const char * role;
+    const char * content;
+    const char * tool_name;
+    const char * tool_call_id;
+    const struct llama_rs_chat_tool_call * tool_calls;
+    size_t num_tool_calls;
+};
+
+struct llama_rs_chat_session * llama_rs_chat_session_init(
+    const char * chat_template,
+    const char * bos_token,
+    const char * eos_token,
+    const struct llama_rs_chat_message * messages,
+    size_t num_messages,
+    const struct llama_rs_chat_tool * tools,
+    size_t num_tools,
+    const char * fallback_tools_prompt,
+    bool enable_thinking,
+    bool add_generation_prompt,
+    char ** out_error);
+
+void llama_rs_chat_session_free(struct llama_rs_chat_session * session);
+
+const char * llama_rs_chat_session_prompt(const struct llama_rs_chat_session * session);
+
+const char * llama_rs_chat_session_grammar(const struct llama_rs_chat_session * session);
+
+bool llama_rs_chat_session_grammar_lazy(const struct llama_rs_chat_session * session);
+
+size_t llama_rs_chat_session_preserved_tokens_count(
+    const struct llama_rs_chat_session * session);
+
+const char * llama_rs_chat_session_preserved_token(
+    const struct llama_rs_chat_session * session,
+    size_t index);
+
+size_t llama_rs_chat_session_additional_stops_count(
+    const struct llama_rs_chat_session * session);
+
+const char * llama_rs_chat_session_additional_stop(
+    const struct llama_rs_chat_session * session,
+    size_t index);
+
+llama_rs_status llama_rs_chat_session_feed(
+    struct llama_rs_chat_session * session,
+    const char * text,
+    llama_token token,
+    bool is_final,
+    char ** out_reasoning_delta,
+    char ** out_content_delta,
+    char ** out_tool_calls_json);
+
 #ifdef __cplusplus
 }
 #endif

@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <vector>
 
+#include "llama.cpp/common/chat.h"
 #include "llama.cpp/common/common.h"
 #include "llama.cpp/common/fit.h"
 #include "llama.cpp/common/json.h"
@@ -341,6 +342,384 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_accept(
         spec->last_draft_len = 0;
         spec->draft_pending = false;
         return LLAMA_RS_STATUS_OK;
+    } catch (...) {
+        return LLAMA_RS_STATUS_EXCEPTION;
+    }
+}
+
+struct llama_rs_chat_session {
+    common_chat_templates_ptr tmpls;
+    common_chat_params params;
+    common_chat_parser_params parser_params;
+    common_chat_input input;
+    std::string prompt;
+    std::string emitted_reasoning;
+    std::string emitted_content;
+    bool finished = false;
+};
+
+static std::string llama_rs_select_reasoning_effort(
+    const common_chat_templates * tmpls,
+    bool enable_thinking) {
+    const auto caps = common_chat_templates_get_caps(tmpls);
+    if (!caps.contains("reasoning_effort_levels") || !caps["reasoning_effort_levels"].is_array()) {
+        return std::string();
+    }
+    std::vector<std::string> levels;
+    for (const auto & item : caps["reasoning_effort_levels"]) {
+        if (item.is_string()) {
+            levels.push_back(item.get<std::string>());
+        }
+    }
+    if (levels.empty()) {
+        return std::string();
+    }
+    const auto has = [&](const char * needle) {
+        for (const auto & level : levels) {
+            if (level == needle) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (enable_thinking) {
+        if (has("high")) {
+            return "high";
+        }
+        if (has("medium")) {
+            return "medium";
+        }
+        return levels.back();
+    }
+    if (has("off")) {
+        return "off";
+    }
+    if (has("none")) {
+        return "none";
+    }
+    if (has("low")) {
+        return "low";
+    }
+    return levels.front();
+}
+
+static std::string llama_rs_monotonic_delta(std::string & emitted, const std::string & current) {
+    if (current.size() > emitted.size() && current.compare(0, emitted.size(), emitted) == 0) {
+        std::string delta = current.substr(emitted.size());
+        emitted = current;
+        return delta;
+    }
+    return std::string();
+}
+
+static std::string llama_rs_format_fallback_tool_call(const common_chat_tool_call & tc) {
+    common_json obj = common_json::object();
+    obj["name"] = tc.name;
+    try {
+        obj["arguments"] = common_json::parse(tc.arguments);
+    } catch (const std::exception &) {
+        obj["arguments"] = tc.arguments;
+    }
+    return std::string("<tool_call>\n") + obj.dump() + "\n</tool_call>";
+}
+
+extern "C" struct llama_rs_chat_session * llama_rs_chat_session_init(
+    const char * chat_template,
+    const char * bos_token,
+    const char * eos_token,
+    const struct llama_rs_chat_message * messages,
+    size_t num_messages,
+    const struct llama_rs_chat_tool * tools,
+    size_t num_tools,
+    const char * fallback_tools_prompt,
+    bool enable_thinking,
+    bool add_generation_prompt,
+    char ** out_error) {
+    if (out_error) {
+        *out_error = nullptr;
+    }
+    if (num_messages > 0 && !messages) {
+        if (out_error) {
+            *out_error = llama_rs_dup_string("messages pointer was null");
+        }
+        return nullptr;
+    }
+    if (num_tools > 0 && !tools) {
+        if (out_error) {
+            *out_error = llama_rs_dup_string("tools pointer was null");
+        }
+        return nullptr;
+    }
+
+    try {
+        std::string tmpl_str = chat_template ? std::string(chat_template) : std::string();
+        if (tmpl_str.empty()) {
+            tmpl_str = "chatml";
+        }
+        std::string bos_str = bos_token ? std::string(bos_token) : std::string();
+        std::string eos_str = eos_token ? std::string(eos_token) : std::string();
+
+        auto session = std::make_unique<llama_rs_chat_session>();
+        session->tmpls = common_chat_templates_init(nullptr, tmpl_str, bos_str, eos_str);
+
+        const auto caps = common_chat_templates_get_caps(session->tmpls.get());
+        const bool supports_tools =
+            caps.contains("supports_tools") &&
+            caps["supports_tools"].is_boolean() &&
+            caps["supports_tools"].get<bool>();
+
+        common_chat_templates_inputs inputs;
+        inputs.use_jinja = true;
+        inputs.add_generation_prompt = add_generation_prompt;
+        inputs.enable_thinking = enable_thinking;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+
+        if (num_tools > 0 && supports_tools) {
+            inputs.tools.reserve(num_tools);
+            for (size_t i = 0; i < num_tools; ++i) {
+                common_chat_tool tool;
+                tool.name = tools[i].name ? std::string(tools[i].name) : std::string();
+                tool.description =
+                    tools[i].description ? std::string(tools[i].description) : std::string();
+                tool.parameters =
+                    tools[i].parameters_json ? std::string(tools[i].parameters_json) : std::string("{}");
+                inputs.tools.push_back(std::move(tool));
+            }
+            inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+            inputs.parallel_tool_calls = false;
+        }
+
+        inputs.messages.reserve(num_messages + 1);
+        for (size_t i = 0; i < num_messages; ++i) {
+            common_chat_msg msg;
+            msg.role = messages[i].role ? std::string(messages[i].role) : std::string();
+            msg.content = messages[i].content ? std::string(messages[i].content) : std::string();
+            if (messages[i].tool_name) {
+                msg.tool_name = std::string(messages[i].tool_name);
+            }
+            if (messages[i].tool_call_id) {
+                msg.tool_call_id = std::string(messages[i].tool_call_id);
+            }
+            if (messages[i].num_tool_calls > 0 && messages[i].tool_calls) {
+                msg.tool_calls.reserve(messages[i].num_tool_calls);
+                for (size_t j = 0; j < messages[i].num_tool_calls; ++j) {
+                    common_chat_tool_call tc;
+                    tc.id = messages[i].tool_calls[j].id
+                        ? std::string(messages[i].tool_calls[j].id)
+                        : std::string();
+                    tc.name = messages[i].tool_calls[j].name
+                        ? std::string(messages[i].tool_calls[j].name)
+                        : std::string();
+                    tc.arguments = messages[i].tool_calls[j].arguments_json
+                        ? std::string(messages[i].tool_calls[j].arguments_json)
+                        : std::string("{}");
+                    msg.tool_calls.push_back(std::move(tc));
+                }
+            }
+
+            if (!supports_tools) {
+                if (msg.role == "tool") {
+                    msg.role = "user";
+                    msg.content = std::string("<tool_response>\n") + msg.content + "\n</tool_response>";
+                    msg.tool_name.clear();
+                    msg.tool_call_id.clear();
+                } else if (!msg.tool_calls.empty()) {
+                    for (const auto & tc : msg.tool_calls) {
+                        if (!msg.content.empty()) {
+                            msg.content.push_back('\n');
+                        }
+                        msg.content += llama_rs_format_fallback_tool_call(tc);
+                    }
+                    msg.tool_calls.clear();
+                }
+            }
+
+            inputs.messages.push_back(std::move(msg));
+        }
+
+        if (num_tools > 0 && !supports_tools && fallback_tools_prompt && fallback_tools_prompt[0] != '\0') {
+            if (!inputs.messages.empty() && inputs.messages.front().role == "system") {
+                if (!inputs.messages.front().content.empty()) {
+                    inputs.messages.front().content += "\n\n";
+                }
+                inputs.messages.front().content += fallback_tools_prompt;
+            } else {
+                common_chat_msg sys_msg;
+                sys_msg.role = "system";
+                sys_msg.content = fallback_tools_prompt;
+                inputs.messages.insert(inputs.messages.begin(), std::move(sys_msg));
+            }
+        }
+
+        const std::string effort = llama_rs_select_reasoning_effort(session->tmpls.get(), enable_thinking);
+        if (!effort.empty()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = std::string("\"") + effort + "\"";
+        }
+
+        try {
+            session->params = common_chat_templates_apply(session->tmpls.get(), inputs);
+        } catch (const std::exception &) {
+            if (!inputs.chat_template_kwargs.empty()) {
+                inputs.chat_template_kwargs.erase("reasoning_effort");
+                try {
+                    session->params = common_chat_templates_apply(session->tmpls.get(), inputs);
+                } catch (const std::exception &) {
+                    inputs.use_jinja = false;
+                    session->params = common_chat_templates_apply(session->tmpls.get(), inputs);
+                }
+            } else {
+                inputs.use_jinja = false;
+                session->params = common_chat_templates_apply(session->tmpls.get(), inputs);
+            }
+        }
+
+        session->prompt = session->params.prompt.str();
+        session->parser_params.format = session->params.format;
+        session->parser_params.debug = false;
+        session->parser_params.parser = session->params.parser;
+        session->parser_params.generation_prompt = common_chat_input(session->params.generation_prompt);
+        return session.release();
+    } catch (const std::exception & err) {
+        if (out_error) {
+            *out_error = llama_rs_dup_string(err.what());
+        }
+        return nullptr;
+    } catch (...) {
+        if (out_error) {
+            *out_error = llama_rs_dup_string("unknown C++ exception in llama_rs_chat_session_init");
+        }
+        return nullptr;
+    }
+}
+
+extern "C" void llama_rs_chat_session_free(struct llama_rs_chat_session * session) {
+    delete session;
+}
+
+extern "C" const char * llama_rs_chat_session_prompt(const struct llama_rs_chat_session * session) {
+    if (!session) {
+        return nullptr;
+    }
+    return session->prompt.c_str();
+}
+
+extern "C" const char * llama_rs_chat_session_grammar(const struct llama_rs_chat_session * session) {
+    if (!session || session->params.grammar.empty()) {
+        return nullptr;
+    }
+    return session->params.grammar.c_str();
+}
+
+extern "C" bool llama_rs_chat_session_grammar_lazy(const struct llama_rs_chat_session * session) {
+    if (!session) {
+        return false;
+    }
+    return session->params.grammar_lazy;
+}
+
+extern "C" size_t llama_rs_chat_session_preserved_tokens_count(
+    const struct llama_rs_chat_session * session) {
+    if (!session) {
+        return 0;
+    }
+    return session->params.preserved_tokens.size();
+}
+
+extern "C" const char * llama_rs_chat_session_preserved_token(
+    const struct llama_rs_chat_session * session,
+    size_t index) {
+    if (!session || index >= session->params.preserved_tokens.size()) {
+        return nullptr;
+    }
+    return session->params.preserved_tokens[index].c_str();
+}
+
+extern "C" size_t llama_rs_chat_session_additional_stops_count(
+    const struct llama_rs_chat_session * session) {
+    if (!session) {
+        return 0;
+    }
+    return session->params.additional_stops.size();
+}
+
+extern "C" const char * llama_rs_chat_session_additional_stop(
+    const struct llama_rs_chat_session * session,
+    size_t index) {
+    if (!session || index >= session->params.additional_stops.size()) {
+        return nullptr;
+    }
+    return session->params.additional_stops[index].c_str();
+}
+
+extern "C" llama_rs_status llama_rs_chat_session_feed(
+    struct llama_rs_chat_session * session,
+    const char * text,
+    llama_token token,
+    bool is_final,
+    char ** out_reasoning_delta,
+    char ** out_content_delta,
+    char ** out_tool_calls_json) {
+    if (!session || !out_reasoning_delta || !out_content_delta || !out_tool_calls_json) {
+        return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+    }
+    *out_reasoning_delta = nullptr;
+    *out_content_delta = nullptr;
+    *out_tool_calls_json = nullptr;
+
+    try {
+        if (text && text[0] != '\0') {
+            session->input.append(std::string(text), token);
+        }
+        if (is_final) {
+            session->finished = true;
+        }
+        const common_chat_msg parsed = common_chat_parse(
+            session->input,
+            !is_final,
+            session->parser_params);
+
+        const std::string reasoning_delta =
+            llama_rs_monotonic_delta(session->emitted_reasoning, parsed.reasoning_content);
+        const std::string content_delta =
+            llama_rs_monotonic_delta(session->emitted_content, parsed.content);
+
+        if (!reasoning_delta.empty()) {
+            *out_reasoning_delta = llama_rs_dup_string(reasoning_delta);
+            if (!*out_reasoning_delta) {
+                return LLAMA_RS_STATUS_ALLOCATION_FAILED;
+            }
+        }
+        if (!content_delta.empty()) {
+            *out_content_delta = llama_rs_dup_string(content_delta);
+            if (!*out_content_delta) {
+                llama_rs_string_free(*out_reasoning_delta);
+                *out_reasoning_delta = nullptr;
+                return LLAMA_RS_STATUS_ALLOCATION_FAILED;
+            }
+        }
+        if (is_final && !parsed.tool_calls.empty()) {
+            common_json calls = common_json::array();
+            for (const auto & tc : parsed.tool_calls) {
+                common_json entry = common_json::object();
+                entry["name"] = tc.name;
+                entry["arguments"] = tc.arguments;
+                if (!tc.id.empty()) {
+                    entry["id"] = tc.id;
+                }
+                calls.push_back(std::move(entry));
+            }
+            *out_tool_calls_json = llama_rs_dup_string(calls.dump());
+            if (!*out_tool_calls_json) {
+                llama_rs_string_free(*out_reasoning_delta);
+                llama_rs_string_free(*out_content_delta);
+                *out_reasoning_delta = nullptr;
+                *out_content_delta = nullptr;
+                return LLAMA_RS_STATUS_ALLOCATION_FAILED;
+            }
+        }
+        return LLAMA_RS_STATUS_OK;
+    } catch (const std::exception &) {
+        return LLAMA_RS_STATUS_EXCEPTION;
     } catch (...) {
         return LLAMA_RS_STATUS_EXCEPTION;
     }

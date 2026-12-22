@@ -116,3 +116,96 @@ extern "C" {
 extern "C" {
     pub fn llama_rs_string_free(ptr: *mut ::std::os::raw::c_char);
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct llama_rs_chat_session {
+    _unused: [u8; 0],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct llama_rs_chat_tool {
+    pub name: *const ::std::os::raw::c_char,
+    pub description: *const ::std::os::raw::c_char,
+    pub parameters_json: *const ::std::os::raw::c_char,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct llama_rs_chat_tool_call {
+    pub id: *const ::std::os::raw::c_char,
+    pub name: *const ::std::os::raw::c_char,
+    pub arguments_json: *const ::std::os::raw::c_char,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct llama_rs_chat_message {
+    pub role: *const ::std::os::raw::c_char,
+    pub content: *const ::std::os::raw::c_char,
+    pub tool_name: *const ::std::os::raw::c_char,
+    pub tool_call_id: *const ::std::os::raw::c_char,
+    pub tool_calls: *const llama_rs_chat_tool_call,
+    pub num_tool_calls: usize,
+}
+extern "C" {
+    pub fn llama_rs_chat_session_init(
+        chat_template: *const ::std::os::raw::c_char,
+        bos_token: *const ::std::os::raw::c_char,
+        eos_token: *const ::std::os::raw::c_char,
+        messages: *const llama_rs_chat_message,
+        num_messages: usize,
+        tools: *const llama_rs_chat_tool,
+        num_tools: usize,
+        fallback_tools_prompt: *const ::std::os::raw::c_char,
+        enable_thinking: bool,
+        add_generation_prompt: bool,
+        out_error: *mut *mut ::std::os::raw::c_char,
+    ) -> *mut llama_rs_chat_session;
+}
+extern "C" {
+    pub fn llama_rs_chat_session_free(session: *mut llama_rs_chat_session);
+}
+extern "C" {
+    pub fn llama_rs_chat_session_prompt(
+        session: *const llama_rs_chat_session,
+    ) -> *const ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn llama_rs_chat_session_grammar(
+        session: *const llama_rs_chat_session,
+    ) -> *const ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn llama_rs_chat_session_grammar_lazy(session: *const llama_rs_chat_session) -> bool;
+}
+extern "C" {
+    pub fn llama_rs_chat_session_preserved_tokens_count(
+        session: *const llama_rs_chat_session,
+    ) -> usize;
+}
+extern "C" {
+    pub fn llama_rs_chat_session_preserved_token(
+        session: *const llama_rs_chat_session,
+        index: usize,
+    ) -> *const ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn llama_rs_chat_session_additional_stops_count(
+        session: *const llama_rs_chat_session,
+    ) -> usize;
+}
+extern "C" {
+    pub fn llama_rs_chat_session_additional_stop(
+        session: *const llama_rs_chat_session,
+        index: usize,
+    ) -> *const ::std::os::raw::c_char;
+}
+extern "C" {
+    pub fn llama_rs_chat_session_feed(
+        session: *mut llama_rs_chat_session,
+        text: *const ::std::os::raw::c_char,
+        token: llama_token,
+        is_final: bool,
+        out_reasoning_delta: *mut *mut ::std::os::raw::c_char,
+        out_content_delta: *mut *mut ::std::os::raw::c_char,
+        out_tool_calls_json: *mut *mut ::std::os::raw::c_char,
+    ) -> llama_rs_status;
+}

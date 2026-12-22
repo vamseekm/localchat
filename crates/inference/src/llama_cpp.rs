@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,8 +17,7 @@ use protocol::{
 };
 
 use crate::{
-    BoxFuture, InferenceEngine, WeightsTarget,
-    prompt::format_prompt,
+    BoxFuture, ChatSession, InferenceEngine, WeightsTarget,
     state::{WeightsLifecycle, validate_target},
     utf8::Utf8StreamDecoder,
 };
@@ -152,28 +152,62 @@ impl InferenceEngine for LlamaCppEngine {
 /// Exits early with `Ok(())` if `tx` is closed by the caller.
 ///
 /// # Errors
-/// Returns an error if backend initialization fails, the prompt tokenizes to zero tokens or
-/// exceeds the configured context window, context creation fails, or batch decoding fails.
+/// Returns an error if backend initialization fails, chat template initialization fails, the
+/// prompt tokenizes to zero tokens or exceeds the configured context window, context creation
+/// fails, or batch decoding fails.
 fn run_generation(
     weights: &LlamaModel,
     messages: &[ChatMessage],
     params: &GenerationParams,
     tx: &UnboundedSender<StreamEvent>,
 ) -> Result<()> {
-    // Format the conversation history and tokenize it against the loaded vocabulary.
+    // Initialize the model-agnostic `llama.cpp` chat template and streaming parser session.
     let backend = global_llama_backend()?;
-    let formatted = format_prompt(
-        weights,
+    let vocab = weights.vocab();
+    let embedded_template = weights.chat_template(None).ok();
+    let template_str = embedded_template
+        .as_ref()
+        .and_then(|tmpl| tmpl.to_str().ok());
+    let bos_text = special_token_text(&vocab, vocab.bos());
+    let eos_text = special_token_text(&vocab, vocab.eos());
+    let mut session = ChatSession::new(
+        template_str,
+        bos_text.as_deref(),
+        eos_text.as_deref(),
         messages,
         params.system_prompt.as_deref(),
         params.enable_thinking,
         params.enable_python,
-    );
-    let vocab = weights.vocab();
-    let prompt_tokens = vocab.tokenize(formatted.prompt.as_bytes(), true, true);
+    )?;
+
+    // Tokenize the rendered prompt without duplicating BOS when the template already emitted it.
+    let prompt = session.prompt();
+    let add_special = bos_text
+        .as_deref()
+        .is_none_or(|bos| bos.is_empty() || !prompt.starts_with(bos));
+    let prompt_tokens = vocab.tokenize(prompt.as_bytes(), add_special, true);
     if prompt_tokens.is_empty() {
         anyhow::bail!("prompt produced zero tokens");
     }
+
+    // Collect control token texts that must be preserved verbatim during detokenization so the
+    // streaming parser and Python tool loop see structural boundaries.
+    let mut preserved_tokens: HashSet<String> = session
+        .preserved_tokens()
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    preserved_tokens.insert(THINK_OPEN_TAG.to_string());
+    preserved_tokens.insert(THINK_CLOSE_TAG.to_string());
+    if params.enable_python {
+        preserved_tokens.insert(TOOL_CALL_OPEN_TAG.to_string());
+        preserved_tokens.insert(TOOL_CALL_CLOSE_TAG.to_string());
+    }
+    let additional_stops: Vec<String> = session
+        .additional_stops()
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
 
     // Size the inference context window to fit the prompt plus headroom without exceeding n_ctx_train.
     let train_ctx = weights.n_ctx_train().max(512);
@@ -217,38 +251,33 @@ fn run_generation(
             .context("failed to evaluate prompt batch")?;
     }
 
-    // Configure greedy or temperature/top-p sampling from persisted generation settings.
-    // Apply template-guided presence penalty when requested (Qwen3.5 thinking mode and Qwen4
-    // non-thinking mode) alongside top-k to prevent repetition loops.
+    // Configure optional grammar constraint plus greedy or temperature/top-p sampling.
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(42);
-    let mut sampler = if params.temperature <= 0.0 {
-        LlamaSampler::greedy()
+    let mut samplers = Vec::new();
+    if let Some(grammar) = session.grammar()
+        && !session.grammar_lazy()
+        && let Ok(grammar_sampler) = LlamaSampler::grammar(weights, grammar, "root")
+    {
+        samplers.push(grammar_sampler);
+    }
+    if params.temperature <= 0.0 {
+        samplers.push(LlamaSampler::greedy());
     } else {
-        let mut chain = Vec::with_capacity(5);
-        if formatted.presence_penalty > 0.0 {
-            chain.push(LlamaSampler::penalties(
-                vocab.n_tokens(),
-                256,
-                1.0,
-                0.0,
-                formatted.presence_penalty,
-            ));
-        }
-        chain.extend([
-            LlamaSampler::top_k(20),
-            LlamaSampler::top_p(params.top_p, 1),
-            LlamaSampler::temp(params.temperature),
-            LlamaSampler::dist(seed),
-        ]);
-        LlamaSampler::chain_simple(chain)
-    };
+        samplers.push(LlamaSampler::top_k(20));
+        samplers.push(LlamaSampler::top_p(params.top_p, 1));
+        samplers.push(LlamaSampler::temp(params.temperature));
+        samplers.push(LlamaSampler::dist(seed));
+    }
+    let mut sampler = LlamaSampler::chain_simple(samplers);
 
-    // Sample and stream UTF-8-safe token pieces until end-of-generation, context limit, or cancel.
+    // Sample and stream parsed UTF-8 chunks until end-of-generation, stop string, context limit,
+    // or client cancellation.
     let mut utf8 = Utf8StreamDecoder::default();
-    let mut emitted_think_open = false;
+    let mut raw_tail = String::new();
+    let max_stop_len = additional_stops.iter().map(String::len).max().unwrap_or(0);
     let mut last_idx = batch.n_tokens() - 1;
     let max_pos = target_ctx as i32;
 
@@ -256,38 +285,36 @@ fn run_generation(
         if tx.is_closed() {
             return Ok(());
         }
+        // `LlamaSampler::sample` already invokes `llama_sampler_accept` internally.
         let token = sampler.sample(&ctx, last_idx);
-        sampler.accept(token);
 
         if vocab.is_eog(token) {
             break;
         }
 
-        // Qwen4/Qwen3.5 store thinking and tool-call tags as control tokens. Keep these delimiters
-        // in the reply so thinking and tool-call parsers see balanced boundaries.
         let render_tag = vocab.is_control(token)
-            && match vocab.text(token).and_then(|text| text.to_str().ok()) {
-                Some(THINK_OPEN_TAG | THINK_CLOSE_TAG) => true,
-                Some(TOOL_CALL_OPEN_TAG | TOOL_CALL_CLOSE_TAG) => params.enable_python,
-                _ => false,
-            };
+            && vocab
+                .text(token)
+                .and_then(|text| text.to_str().ok())
+                .is_some_and(|text| preserved_tokens.contains(text));
         let bytes = vocab.token_to_piece(token, render_tag, None);
         if let Some(text) = utf8.push(&bytes)
             && !text.is_empty()
         {
-            // The prefilled opening tag belongs before the first generated text.
-            if let Some(prefix) = formatted.thinking_open_prefix
-                && !emitted_think_open
-            {
-                emitted_think_open = true;
-                if tx
-                    .unbounded_send(StreamEvent::Token(prefix.to_string()))
-                    .is_err()
-                {
-                    return Ok(());
+            if max_stop_len > 0 {
+                raw_tail.push_str(&text);
+                if additional_stops.iter().any(|stop| raw_tail.ends_with(stop)) {
+                    break;
+                }
+                if raw_tail.len() > max_stop_len * 2 {
+                    let keep_from = raw_tail.len() - max_stop_len;
+                    let boundary = raw_tail.ceil_char_boundary(keep_from);
+                    raw_tail.drain(..boundary);
                 }
             }
-            if tx.unbounded_send(StreamEvent::Token(text)).is_err() {
+            if let Some(emitted) = session.feed_formatted(&text, token.0)?
+                && tx.unbounded_send(StreamEvent::Token(emitted)).is_err()
+            {
                 return Ok(());
             }
         }
@@ -302,12 +329,30 @@ fn run_generation(
         last_idx = 0;
     }
 
-    // Flush any remaining buffered UTF-8 bytes and emit the terminal Done event.
+    // Flush any remaining buffered UTF-8 bytes, finalize the chat parser, and emit Done.
     if let Some(tail) = utf8.finish()
         && !tail.is_empty()
+        && let Some(emitted) = session.feed_formatted(&tail, -1)?
+        && tx.unbounded_send(StreamEvent::Token(emitted)).is_err()
     {
-        let _ = tx.unbounded_send(StreamEvent::Token(tail));
+        return Ok(());
+    }
+    if let Some(emitted) = session.finish_formatted()? {
+        let _ = tx.unbounded_send(StreamEvent::Token(emitted));
     }
     let _ = tx.unbounded_send(StreamEvent::Done);
     Ok(())
+}
+
+/// Decodes a single special vocabulary token to its UTF-8 piece when valid (`token.0 >= 0`).
+fn special_token_text(
+    vocab: &llama_cpp_2::vocab::LlamaVocab<'_>,
+    token: llama_cpp_2::token::LlamaToken,
+) -> Option<String> {
+    if token.0 < 0 {
+        return None;
+    }
+    let bytes = vocab.token_to_piece(token, true, None);
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.is_empty()).then_some(text)
 }
