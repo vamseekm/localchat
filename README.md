@@ -58,3 +58,7 @@ For browser tests, run `just web-install` and `npx playwright install chromium` 
 - `LCHAT_HOST` / `--host` and `LCHAT_PORT` / `--port`: Server bind address and port (default `127.0.0.1:8080`; `just dev` binds `0.0.0.0`).
 
 For crate boundaries, subsystem notes, and architecture details, see [`_ks/project/README.md`](_ks/project/README.md).
+
+## License
+
+`lchat` is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full text.

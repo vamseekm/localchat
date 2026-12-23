@@ -24,7 +24,7 @@ exclude = ["third_party/llama-cpp-sys-2"]
 
 [workspace.package]
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
