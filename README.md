@@ -1,86 +1,60 @@
 # lchat
 
-Local LLM chat with GGUF inference, model downloads, and a SvelteKit browser interface. The Rust executable serves the app and runs inference locally.
+Local LLM chat with GGUF inference, Hugging Face model downloads, and an embedded SvelteKit browser interface. A single Rust binary serves the app and runs inference locally.
 
 ## Features
-- **Self-contained binary**: The Rust backend embeds the SvelteKit build and runs GGUF inference with `llama.cpp`. Apple Metal accelerates inference on macOS.
-- **Hugging Face GGUF search and shared cache (`hf-hub 1.0` + Xet)**: Open the **Weights** page to search Hugging Face for any GGUF model by name or URL, sort by downloads, trending, likes, or recent updates, inspect the model card in Split View, and download any available bit precision (`IQ2_XXS` through `BF16`/`F16`, merged across uploaders including multi-part split GGUFs) into the shared Hugging Face cache (`$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`), automatically reusing cached weights across restarts with cancel, delete, and **Use in chat**.
-- **Local SQLite storage (`crates/storage`)**: Automatically saves settings (last loaded weights, startup auto-load toggle, thinking mode toggle, Auto Python toggle, system prompt, temperature, top-p) and full conversation history (create, switch, rename, delete, and partial-reply persistence on stop) in one local `lchat.db` file shared across desktop and browser sessions.
-- **Embedded Python sandbox (`crates/sandbox`)**: Runs pure Python scripts inside a self-contained `monty` VM with no external Python install and no host file or network access. Supports manual `Run` buttons on Python code blocks in chat replies and automatic model tool calls (`run_python`) gated by the persisted `Auto` toggle.
-- **Browser interface**: Chat, Weights, and Settings share a unified full-height dark workspace rail on desktop and a compact drawer on narrow screens. Chat renders formatted Markdown replies with code-block `Copy` and Python `Run` actions, collapsible `Auto` run disclosures, selectable thinking sections, conversation filtering, inline weights switching, and interrupted-reply persistence.
-- **Modular deep-crate architecture** (crate roots export only types and modules; mirror test crates under `tests/<crate>/` testing only public interfaces):
-  - `crates/protocol` — Shared wire DTOs (`Settings`, `Conversation`, `WeightsFormat`, `WeightRecord`, `HealthResponse`, `WeightHealthResponse`, `StreamEvent`) and `sse` line-parsing module for streaming replies.
-  - `crates/storage` — Async embedded SQLite (`diesel` + `diesel-async` + `diesel_migrations` + bundled SQLite, WAL mode) persistence crate exporting `Storage` and `StorageError` for settings and conversations.
-  - `crates/weights` — Weights domain crate powered by `hf-hub 1.0` (with Xet) owning the Hugging Face catalog (`CatalogWeight`), shared HF cache and GGUF downloads (`WeightStore`), loadable path descriptors (`ResolvedWeights`), and domain errors (`WeightError`).
-  - `crates/inference` — Embedded in-process GGUF inference exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, and `LlamaCppEngine` (`llama-cpp-2`).
-  - `crates/research` — Online research domain crate exporting `ResearchClient`, `SearchResult`, `PageContent`, and `ResearchError` for DuckDuckGo web search (with official Instant Answer and Wikipedia fallbacks) and SSRF-guarded page reading.
-  - `crates/tools` — Reusable LLM tools domain crate exporting `Tool`, `ToolCall`, `ToolOutput`, `ToolFuture`, `ToolError`, `ToolPrompt`, `ToolRegistry`, and `WebSearchTool`.
-  - `crates/sandbox`: Pure-Rust embedded Python sandbox (`monty`) exporting `SandboxRunner`, `MontySandbox`, `SandboxLimits`, `SandboxError`, and `BoxFuture`.
-  - `crates/api` — Thin HTTP/SSE adapter organized by real HTTP path and verb (`handlers/api/.../<verb>.rs`) for `/api/health`, `/api/chat`, `/api/settings`, `/api/conversations/*`, `/api/weights/*`, and `/api/sandbox/run`, exporting `ApiConfig`, `ApiServer`, and `StartupTask`.
-  - `crates/backend` — Thin self-contained server binary mounting `crates/api`, spawning optional startup weights restore, and embedding the built web app (`WebAssets`, `build.rs`).
-  - `web/` contains the SvelteKit routes and browser tests.
-  - `tests/{protocol,storage,weights,inference,research,tools,sandbox,api,backend}` — Mirror test crates verifying each crate strictly through its public interface.
-- **Commercial-safe license audit**: `deny.toml` enforces permissive + unmodified file-level `MPL-2.0` licenses (`just licenses`).
 
-## Quick Start (`just`)
+- **Local GGUF chat**: Embedded SvelteKit UI with in-process `llama.cpp` inference and Apple Metal GPU acceleration on macOS.
+- **Hugging Face weights manager**: Search Hugging Face for GGUF models, inspect model cards, pick bit precisions (including split shards), and queue resumable downloads that reuse the shared Hugging Face cache.
+- **Thinking mode and tool calling**: Toggle `Think` with collapsible reasoning sections, model-agnostic Jinja chat templates, and native tool calling.
+- **Embedded Python sandbox**: Pure-Rust `monty` VM (no external Python install, no host file or network access) with manual `Run` on code blocks and automatic `run_python` (`Auto`).
+- **Web research**: On-demand DuckDuckGo search (with official Instant Answer and Wikipedia fallbacks) and cited sources in chat.
+- **Local SQLite storage**: Stores conversations, drafts, settings, and active weights in one local `lchat.db` file.
 
-List all available recipes:
+## Supported & Tested Models
+
+| Model | Coverage | Verified capabilities |
+| --- | --- | --- |
+| `Qwen4 35B A3B` (starter catalog: `Q4_K`, `Q8_0` 3-shard split) | Live tested | Thinking on/off, native Python tool calling |
+| `Qwen3.5` (`0.8B` starter catalog: `Q4_K_M`, `Q8_0`; `4B` template) | Live tested | Thinking, native Python tool calling |
+| `Muse Glimmer` | Live tested | Thinking on/off, native Python tool calling |
+| `Gemma 4` | Template tested | Thinking on/off, native Python tool calling |
+| `Llama 3.1` | Template tested | Chat, native Python tool calling |
+
+Any GGUF model supported by `llama.cpp` (`v1.2.0`) can be searched and downloaded from Hugging Face in the **Weights** tab.
+
+## Quick Start
+
+**Prerequisites:** Python 3.11+ and Node.js with npm.
+
 ```bash
-just
+just dev              # build embedded web UI and start server on port 8080
+just build-release    # build standalone binary at target/release/backend
+just desktop          # open the app in your default browser
+just web 9090         # run web + backend on a custom port
+just backend 9090     # run backend on a custom port without rebuilding web UI
+just warm-rust-cache  # prebuild Rust dependencies for faster worktree builds
 ```
 
-Builds require Python 3.11 or later, Node.js and npm. This build was tested with Node.js 25.3.0 and npm 11.7.0. The web build installs locked packages. Run `just warm-rust-cache` to build the backend and prepare compiled dependencies for new worktrees. Successful checks, tests, and app builds also add dependencies to the cache. Each worktree builds its own binaries in its `target/` directory. The recipes use `sccache` when installed.
+Run `just` with no arguments to list all recipes.
 
-### 1. Run the self-contained web app and server
+## Development & Tests
+
 ```bash
-just dev
-```
-This builds the production SvelteKit app, embeds it into the server binary, and starts listening (default port `8080`, override with `LCHAT_PORT`). Open `http://127.0.0.1:8080`, switch to **Weights**, and click **Download** when you want to fetch weights.
-
-Downloaded weights are stored in the shared Hugging Face Hub cache (`$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`) automatically via `hf-hub`.
-
-### 2. Build one standalone release binary
-```bash
-just build-release
-```
-Produces `target/release/backend` containing embedded inference and the embedded browser interface.
-
-### 3. Run the dev server or backend on a custom port
-```bash
-just web 9090
-```
-Or run `just backend 9090` to launch the backend binary without rebuilding the web app.
-
-### 4. Open the app in your default browser
-```bash
-just desktop
-```
-Opens the default browser at `http://127.0.0.1:8080`. Pass a server URL to reuse an existing instance. If the launcher starts a local server, stop the launcher to stop that server.
-
-### 5. Lint, detect dead code, test, and install Git hooks
-```bash
-just install-hooks   # sets git core.hooksPath to .githooks (runs `just check-all` on commit)
-just lint            # runs cargo fmt --check, Clippy + dead-code checks (workspace), and cargo machete
-just dead-code       # runs dead-code, unused-item, and unused-dependency checks
-just check-all       # runs lint, dead-code, check, licenses, and test (also aliased as `just verify`)
-just web-build       # web app into web/build/
-just web-build-release
+just install-hooks    # install Git pre-commit hook (runs `just check-all`)
+just check-all        # run lint, dead-code, check, licenses, and tests
+just lint             # run cargo fmt --check, Clippy, and cargo machete
+just dead-code        # check for dead code and unused dependencies
+just web-routes       # run Playwright route tests against controlled API responses
+just verify-browser   # run full checks plus embedded browser and launcher tests
 ```
 
-### Browser route tests
-
-Run `just web-install`, then run `npx playwright install chromium` from `web/`.
-On Linux, use `npx playwright install --with-deps chromium` to install the system libraries too.
-To use an installed Google Chrome instead, set `LCHAT_TEST_BROWSER=chrome`.
-
-Run `just web-routes` for the route tests or `just verify-browser` for the full checks with a browser.
-The route tests start a local web server and use controlled API responses.
-To test the assets from a running embedded server, set `LCHAT_TEST_URL` to its URL.
-Run `just web-routes-embedded` for the route tests against a temporary local server and SQLite database.
-It also checks that the desktop launcher opens and stops its server. `just verify-browser` includes this run.
-The regular `just check-all` command does not require a browser.
+For browser tests, run `just web-install` and `npx playwright install chromium` from `web/` (add `--with-deps` on Linux). Set `LCHAT_TEST_BROWSER=chrome` to use installed Google Chrome, or `LCHAT_TEST_URL` to test against a running server.
 
 ## Configuration
-- `HF_HUB_CACHE` / `HF_HOME` / `HF_TOKEN` / `HF_ENDPOINT`: Standard Hugging Face Hub environment variables honored directly by `hf-hub` for cache location, authentication, and Hub endpoint.
-- `LCHAT_DATA_DIR` / `--data-dir`: Directory for the local SQLite database (`lchat.db`; defaults to the platform local app data folder, such as `~/Library/Application Support/lchat`).
-- `LCHAT_HOST` / `--host` and `LCHAT_PORT` / `--port`: Bind address and port (default `127.0.0.1:8080`; `just dev` defaults host to `0.0.0.0`).
+
+- `HF_HUB_CACHE` / `HF_HOME` / `HF_TOKEN` / `HF_ENDPOINT`: Standard Hugging Face Hub cache, auth, and endpoint settings honored by `hf-hub`.
+- `LCHAT_DATA_DIR` / `--data-dir`: Directory for `lchat.db` (defaults to the platform app data folder, such as `~/Library/Application Support/lchat`).
+- `LCHAT_HOST` / `--host` and `LCHAT_PORT` / `--port`: Server bind address and port (default `127.0.0.1:8080`; `just dev` binds `0.0.0.0`).
+
+For crate boundaries, subsystem notes, and architecture details, see [`_ks/project/README.md`](_ks/project/README.md).
