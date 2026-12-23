@@ -61,32 +61,60 @@ def clean_git_env(root, env):
     return {key: value for key, value in env.items() if key not in local_vars}
 
 
+def configured_submodules(root, env):
+    """Return submodule paths declared in .gitmodules, preserving spaces in paths."""
+    result = subprocess.run(
+        ["git", "config", "--file", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 1:
+        return []
+    result.check_returncode()
+    return [line.split(" ", 1)[1] for line in result.stdout.splitlines()]
+
+
+def has_checkout_files(path):
+    """Return True when a submodule directory exists and contains files other than .git."""
+    return path.is_dir() and any(entry.name != ".git" for entry in path.iterdir())
+
+
 def ensure_submodules(root, target, env):
-    """Initialize uninitialized Git submodules before running Cargo in fresh clones or worktrees."""
+    """Initialize uninitialized or incomplete Git submodules before running Cargo."""
     if not (root / ".gitmodules").is_file():
         return
     target.mkdir(parents=True, exist_ok=True)
     git_env = clean_git_env(root, env)
     with locked(target / ".lchat-submodule-lock"):
+        # Collect uninitialized submodules ('-') and configured submodules with no checked-out files.
         status = subprocess.check_output(
             ["git", "submodule", "status", "--"], cwd=root, env=git_env, text=True
         )
-        missing = [
+        uninitialized = [
             line[1:].split(" ", 1)[1]
             for line in status.splitlines()
             if line.startswith("-")
         ]
+        incomplete = [
+            path
+            for path in configured_submodules(root, git_env)
+            if not has_checkout_files(root / path)
+        ]
+        missing = list(dict.fromkeys([*uninitialized, *incomplete]))
         if not missing:
             return
         # Prefer a fast shallow fetch, falling back to full fetch if the remote rejects shallow SHAs.
+        # Pass --force so an incomplete clone already on the pinned commit still checks out its files.
         shallow = subprocess.run(
-            ["git", "submodule", "update", "--init", "--depth", "1", "--", *missing],
+            ["git", "submodule", "update", "--init", "--force", "--depth", "1", "--", *missing],
             cwd=root,
             env=git_env,
         )
         if shallow.returncode != 0:
             subprocess.run(
-                ["git", "submodule", "update", "--init", "--", *missing],
+                ["git", "submodule", "update", "--init", "--force", "--", *missing],
                 cwd=root,
                 env=git_env,
                 check=True,
