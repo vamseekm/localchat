@@ -7,17 +7,17 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use axum::response::sse::Event;
-use futures::Stream;
-use protocol::{Role, StoredMessage, StreamEvent, WebSource};
-use storage::{Storage, StorageError};
+use futures::{FutureExt, Stream};
+use protocol::{Role, StreamEvent, WebSource};
+use storage::{Storage, StorageError, UserMessageEdit};
 
 use crate::{sse::to_axum_event, tool_loop::ChatEventStream};
 
-type SaveFuture =
-    Pin<Box<dyn Future<Output = Result<StoredMessage, StorageError>> + Send + 'static>>;
+type SaveFuture = Pin<Box<dyn Future<Output = Result<(), StorageError>> + Send + 'static>>;
 
-/// Persistence target selecting whether [`PersistingStream`] appends a new assistant message or
-/// atomically soft-deletes and replaces the latest assistant reply via compare-and-swap.
+/// Persistence target selecting whether [`PersistingStream`] appends a new assistant message,
+/// replaces the latest assistant reply, or atomically replaces an edited user message and all
+/// later turns via compare-and-swap.
 pub(crate) enum PersistTarget {
     Append {
         conversation_id: String,
@@ -25,6 +25,12 @@ pub(crate) enum PersistTarget {
     ReplaceLastAssistant {
         conversation_id: String,
         expected_message_id: i64,
+    },
+    ReplaceFromUserMessage {
+        conversation_id: String,
+        target_message_id: i64,
+        expected_last_message_id: i64,
+        user_content: String,
     },
 }
 
@@ -88,25 +94,52 @@ impl PersistingStream {
         if buffered.trim().is_empty() {
             return false;
         }
-        let save = match &self.target {
-            PersistTarget::Append { conversation_id } => self.storage.spawn_append_message(
-                conversation_id.clone(),
-                Role::Assistant,
-                buffered,
-                Some(self.weights_name.clone()),
-                self.weight_id.clone(),
-                sources,
+        let save: SaveFuture = match &self.target {
+            PersistTarget::Append { conversation_id } => Box::pin(
+                self.storage
+                    .spawn_append_message(
+                        conversation_id.clone(),
+                        Role::Assistant,
+                        buffered,
+                        Some(self.weights_name.clone()),
+                        self.weight_id.clone(),
+                        sources,
+                    )
+                    .map(|res| res.map(|_| ())),
             ),
             PersistTarget::ReplaceLastAssistant {
                 conversation_id,
                 expected_message_id,
-            } => self.storage.spawn_replace_last_assistant_message(
-                conversation_id.clone(),
-                *expected_message_id,
-                buffered,
-                Some(self.weights_name.clone()),
-                self.weight_id.clone(),
-                sources,
+            } => Box::pin(
+                self.storage
+                    .spawn_replace_last_assistant_message(
+                        conversation_id.clone(),
+                        *expected_message_id,
+                        buffered,
+                        Some(self.weights_name.clone()),
+                        self.weight_id.clone(),
+                        sources,
+                    )
+                    .map(|res| res.map(|_| ())),
+            ),
+            PersistTarget::ReplaceFromUserMessage {
+                conversation_id,
+                target_message_id,
+                expected_last_message_id,
+                user_content,
+            } => Box::pin(
+                self.storage
+                    .spawn_replace_from_user_message(UserMessageEdit {
+                        conversation_id: conversation_id.clone(),
+                        target_message_id: *target_message_id,
+                        expected_last_message_id: *expected_last_message_id,
+                        user_content: user_content.clone(),
+                        assistant_content: buffered,
+                        weights_name: Some(self.weights_name.clone()),
+                        weight_id: self.weight_id.clone(),
+                        sources,
+                    })
+                    .map(|res| res.map(|_| ())),
             ),
         };
         self.persist = PersistState::Flushing {

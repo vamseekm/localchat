@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use protocol::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, Role, SettingsPatch, WebSource};
-use storage::{Storage, StorageError};
+use storage::{Storage, StorageError, UserMessageEdit};
 
 #[tokio::test]
 async fn settings_defaults_patch_validation_and_reload_preserve_state() {
@@ -612,6 +612,335 @@ async fn replace_last_assistant_message_soft_deletes_atomically_and_enforces_cas
     assert!(matches!(
         reopened
             .replace_last_assistant_message(&conv_id, third_id, "After delete", None, None, &[])
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn replace_from_user_message_soft_deletes_downstream_enforces_cas_and_syncs_auto_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("localchat.db");
+
+    let (conv_id, custom_conv_id, final_user_id, final_assistant_id) = {
+        let store = Arc::new(Storage::open(&db_path).await.unwrap());
+        let empty = store.create_conversation(None, None).await.unwrap();
+
+        let make_edit = |conversation_id: &str,
+                         target_message_id: i64,
+                         expected_last_message_id: i64,
+                         user_content: &str,
+                         assistant_content: &str| UserMessageEdit {
+            conversation_id: conversation_id.to_string(),
+            target_message_id,
+            expected_last_message_id,
+            user_content: user_content.to_string(),
+            assistant_content: assistant_content.to_string(),
+            weights_name: Some("Edited Weights".to_string()),
+            weight_id: Some("edited-weight".to_string()),
+            sources: Vec::new(),
+        };
+
+        // Reject invalid IDs and blank contents before mutating SQLite.
+        for bad in [
+            make_edit(&empty.id, 0, 1, "Hi", "Hello"),
+            make_edit(&empty.id, -2, 1, "Hi", "Hello"),
+            make_edit(&empty.id, 1, 0, "Hi", "Hello"),
+            make_edit(&empty.id, 1, -4, "Hi", "Hello"),
+            make_edit(&empty.id, 1, 1, "   \n ", "Hello"),
+            make_edit(&empty.id, 1, 1, "Hi", "   \t "),
+        ] {
+            assert!(matches!(
+                store.replace_from_user_message(&bad).await,
+                Err(StorageError::InvalidInput(_))
+            ));
+        }
+
+        // Missing conversation returns NotFound; empty conversation fails CAS with Conflict.
+        assert!(matches!(
+            store
+                .replace_from_user_message(&make_edit("missing-conv", 1, 1, "Hi", "Hello"))
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .replace_from_user_message(&make_edit(&empty.id, 1, 1, "Hi", "Hello"))
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+
+        // Build a 3-turn auto-titled conversation: [u1, a1, u2, a2, u3, a3].
+        let conv = store
+            .create_conversation(None, Some("old-weight"))
+            .await
+            .unwrap();
+        let u1 = store
+            .append_message(
+                &conv.id,
+                Role::User,
+                "First prompt",
+                None,
+                Some("old-weight"),
+            )
+            .await
+            .unwrap();
+        let a1 = store
+            .append_message(&conv.id, Role::Assistant, "First reply", Some("Old"), None)
+            .await
+            .unwrap();
+        let u2 = store
+            .append_message(&conv.id, Role::User, "Second prompt", None, None)
+            .await
+            .unwrap();
+        let a2 = store
+            .append_message(&conv.id, Role::Assistant, "Second reply", Some("Old"), None)
+            .await
+            .unwrap();
+        let u3 = store
+            .append_message(&conv.id, Role::User, "Third prompt", None, None)
+            .await
+            .unwrap();
+        let a3 = store
+            .append_message(&conv.id, Role::Assistant, "Third reply", Some("Old"), None)
+            .await
+            .unwrap();
+
+        // Reject assistant target, missing target, and stale expected_last_message_id.
+        assert!(matches!(
+            store
+                .replace_from_user_message(&make_edit(&conv.id, a2.id, a3.id, "Edit", "Reply"))
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .replace_from_user_message(&make_edit(&conv.id, a3.id + 50, a3.id, "Edit", "Reply"))
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .replace_from_user_message(&make_edit(&conv.id, u2.id, a2.id, "Edit", "Reply"))
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+        assert_eq!(
+            store
+                .get_conversation(&conv.id)
+                .await
+                .unwrap()
+                .messages
+                .len(),
+            6
+        );
+
+        // 1. Edit the last user turn (u3): preserves u1..a2, trims user text, keeps assistant whitespace & sources.
+        let new_sources = vec![WebSource {
+            title: "SQLite WAL".to_string(),
+            url: "https://www.sqlite.org/wal.html".to_string(),
+            snippet: Some("WAL guide".to_string()),
+        }];
+        let after_last = store
+            .replace_from_user_message(&UserMessageEdit {
+                conversation_id: conv.id.clone(),
+                target_message_id: u3.id,
+                expected_last_message_id: a3.id,
+                user_content: "  Third prompt revised  ".to_string(),
+                assistant_content: "  Third reply revised".to_string(),
+                weights_name: Some("New Weights".to_string()),
+                weight_id: Some("new-weight".to_string()),
+                sources: new_sources.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_last.title, "First prompt");
+        assert_eq!(after_last.weight_id.as_deref(), Some("new-weight"));
+        assert_eq!(after_last.messages.len(), 6);
+        assert_eq!(after_last.messages[0], u1);
+        assert_eq!(after_last.messages[1], a1);
+        assert_eq!(after_last.messages[2], u2);
+        assert_eq!(after_last.messages[3], a2);
+        assert!(after_last.messages[4].id > a3.id);
+        assert_eq!(after_last.messages[4].role, Role::User);
+        assert_eq!(after_last.messages[4].content, "Third prompt revised");
+        assert!(after_last.messages[5].id > after_last.messages[4].id);
+        assert_eq!(after_last.messages[5].role, Role::Assistant);
+        assert_eq!(after_last.messages[5].content, "  Third reply revised");
+        assert_eq!(
+            after_last.messages[5].weights_name.as_deref(),
+            Some("New Weights")
+        );
+        assert_eq!(after_last.messages[5].sources, new_sources);
+        assert_eq!(store.get_settings().await.unwrap().message_count, 6);
+
+        // Stale CAS using pre-edit last ID fails with Conflict even for an earlier target.
+        assert!(matches!(
+            store
+                .replace_from_user_message(&make_edit(&conv.id, u3.id, a3.id, "Stale", "Reply"))
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+
+        // 2. Edit a middle user turn (u2): soft-deletes u2, a2, u3', a3', reducing count from 6 to 4.
+        let latest_before_mid = after_last.messages[5].id;
+        let after_mid = store
+            .replace_from_user_message(&UserMessageEdit {
+                conversation_id: conv.id.clone(),
+                target_message_id: u2.id,
+                expected_last_message_id: latest_before_mid,
+                user_content: "Second prompt revised".to_string(),
+                assistant_content: "Second reply revised".to_string(),
+                weights_name: Some("Mid Weights".to_string()),
+                weight_id: None,
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_mid.title, "First prompt");
+        assert_eq!(after_mid.weight_id.as_deref(), Some("new-weight"));
+        assert_eq!(after_mid.messages.len(), 4);
+        assert_eq!(after_mid.messages[0], u1);
+        assert_eq!(after_mid.messages[1], a1);
+        assert_eq!(after_mid.messages[2].content, "Second prompt revised");
+        assert_eq!(after_mid.messages[3].content, "Second reply revised");
+        assert!(after_mid.messages[3].sources.is_empty());
+        assert_eq!(store.get_settings().await.unwrap().message_count, 4);
+        let mid_summary = store
+            .list_conversations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == conv.id)
+            .unwrap();
+        assert_eq!(mid_summary.message_count, 4);
+
+        // Soft-deleted earlier user message is no longer addressable with the new last ID.
+        assert!(matches!(
+            store
+                .replace_from_user_message(&make_edit(
+                    &conv.id,
+                    after_last.messages[4].id,
+                    after_mid.messages[3].id,
+                    "Ghost",
+                    "Reply",
+                ))
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+
+        // 3. Edit the first user turn (u1) via detached spawn: updates auto-derived title and leaves 2 messages.
+        let after_first = store
+            .spawn_replace_from_user_message(UserMessageEdit {
+                conversation_id: conv.id.clone(),
+                target_message_id: u1.id,
+                expected_last_message_id: after_mid.messages[3].id,
+                user_content: "  Renamed via first prompt  ".to_string(),
+                assistant_content: "Brand new opening reply".to_string(),
+                weights_name: Some("Fresh Weights".to_string()),
+                weight_id: None,
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_first.title, "Renamed via first prompt");
+        assert_eq!(after_first.messages.len(), 2);
+        assert_eq!(after_first.messages[0].content, "Renamed via first prompt");
+        assert_eq!(after_first.messages[1].content, "Brand new opening reply");
+        assert_eq!(store.get_settings().await.unwrap().message_count, 2);
+
+        // 4. Editing a dangling final user message (no assistant reply yet) commits cleanly.
+        let dangling = store
+            .append_message(&conv.id, Role::User, "Dangling prompt", None, None)
+            .await
+            .unwrap();
+        let after_dangling = store
+            .replace_from_user_message(&UserMessageEdit {
+                conversation_id: conv.id.clone(),
+                target_message_id: dangling.id,
+                expected_last_message_id: dangling.id,
+                user_content: "Fixed dangling prompt".to_string(),
+                assistant_content: "Answered dangling prompt".to_string(),
+                weights_name: Some("Fresh Weights".to_string()),
+                weight_id: None,
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_dangling.messages.len(), 4);
+        assert_eq!(after_dangling.messages[2].content, "Fixed dangling prompt");
+        assert_eq!(
+            after_dangling.messages[3].content,
+            "Answered dangling prompt"
+        );
+
+        // 5. Editing the first user turn on a manually titled conversation preserves the custom title.
+        let custom = store
+            .create_conversation(Some("Custom Title"), None)
+            .await
+            .unwrap();
+        let custom_u1 = store
+            .append_message(&custom.id, Role::User, "Original first", None, None)
+            .await
+            .unwrap();
+        let custom_a1 = store
+            .append_message(&custom.id, Role::Assistant, "Original reply", None, None)
+            .await
+            .unwrap();
+        let after_custom = store
+            .replace_from_user_message(&UserMessageEdit {
+                conversation_id: custom.id.clone(),
+                target_message_id: custom_u1.id,
+                expected_last_message_id: custom_a1.id,
+                user_content: "Completely different prompt".to_string(),
+                assistant_content: "New reply".to_string(),
+                weights_name: None,
+                weight_id: None,
+                sources: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_custom.title, "Custom Title");
+
+        (
+            conv.id,
+            custom.id,
+            after_dangling.messages[2].id,
+            after_dangling.messages[3].id,
+        )
+    };
+
+    // Reopening from disk preserves the edited active history, titles, and exact counts.
+    let reopened = Storage::open(&db_path).await.unwrap();
+    let persisted = reopened.get_conversation(&conv_id).await.unwrap();
+    assert_eq!(persisted.title, "Renamed via first prompt");
+    assert_eq!(persisted.messages.len(), 4);
+    assert_eq!(persisted.messages[2].id, final_user_id);
+    assert_eq!(persisted.messages[3].id, final_assistant_id);
+    assert_eq!(
+        reopened
+            .get_conversation(&custom_conv_id)
+            .await
+            .unwrap()
+            .title,
+        "Custom Title"
+    );
+    assert_eq!(reopened.get_settings().await.unwrap().message_count, 6);
+
+    // Soft-deleting the conversation causes edit replacement to return NotFound.
+    reopened.delete_conversation(&conv_id).await.unwrap();
+    assert!(matches!(
+        reopened
+            .replace_from_user_message(&UserMessageEdit {
+                conversation_id: conv_id,
+                target_message_id: final_user_id,
+                expected_last_message_id: final_assistant_id,
+                user_content: "After delete".to_string(),
+                assistant_content: "Reply".to_string(),
+                weights_name: None,
+                weight_id: None,
+                sources: Vec::new(),
+            })
             .await,
         Err(StorageError::NotFound(_))
     ));

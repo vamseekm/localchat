@@ -5,7 +5,7 @@ Mirror tests: `tests/storage/tests/storage.rs`.
 
 ## Ownership and Exports
 - Pure async SQLite persistence crate using `diesel`, `diesel-async`, `diesel_migrations`, and bundled `libsqlite3-sys` (zero HTTP server or UI coupling).
-- `src/lib.rs` (facade) exports only `Storage` and `StorageError`.
+- `src/lib.rs` (facade) exports only `Storage`, `StorageError`, and `UserMessageEdit`.
 - Internal modules: `error.rs`, `schema.rs`, `models.rs`, `db.rs`, `settings.rs`, `conversations.rs`, `store.rs`.
 
 ## Database Setup and Defaults
@@ -27,3 +27,4 @@ Mirror tests: `tests/storage/tests/storage.rs`.
   - Uses canonical `protocol::Role` conversions and `DEFAULT_CONVERSATION_TITLE` (`"New chat"`), auto-titling default conversations from the first user message.
   - Enforces soft deletes per [`_ks/code/general/rules/soft-delete.md`](../../code/general/rules/soft-delete.md): sets `deleted_at` (Unix epoch ms) atomically on `conversations` and child `messages`, clears `settings.active_conversation_id` when the active conversation is deleted, and filters `deleted_at.is_null()` on all active queries so deleted records return `NotFound` / `InvalidInput`.
   - Supports atomic reply regeneration via `Storage::replace_last_assistant_message` and detached `Storage::spawn_replace_last_assistant_message`: verifies the active conversation exists, checks that `expected_message_id` is still the latest active assistant row (returning `StorageError::Conflict` otherwise), stamps `deleted_at` on the superseded row, inserts the replacement row with current `weights_name` and optional `sources`, and updates `conversations.updated_at` and `weight_id` while preserving `title` and active message counts.
+  - Supports atomic editing of any past user message via `Storage::replace_from_user_message` and detached `Storage::spawn_replace_from_user_message` taking `UserMessageEdit`: validates positive IDs and non-blank contents, verifies the active conversation exists, checks `expected_last_message_id` against the latest active row first (returning `StorageError::Conflict` on concurrent edits), confirms the target row is an active `user` message, stamps `deleted_at` on all active rows with `id >= target_message_id`, inserts the trimmed edited user message and its replacement assistant reply, refreshes `updated_at` and optional `weight_id`, and updates `title` only when editing the first message of a default or auto-titled conversation (preserving manual custom titles).

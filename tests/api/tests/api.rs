@@ -19,9 +19,9 @@ use futures::channel::mpsc::{self, UnboundedReceiver};
 use inference::{ActivityGuard, BoxFuture, InferenceEngine, UnloadError, WeightsTarget};
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse,
-    HubWeightFilesResponse, HubWeightSearchResponse, RegenerateReplyRequest, ResearchPhase, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
+    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus, GenerationParams,
+    HealthResponse, HubWeightFilesResponse, HubWeightSearchResponse, RegenerateReplyRequest,
+    ResearchPhase, Role, SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
     UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightsFormat,
     WeightsResponse, sse::decode_sse_data_line,
 };
@@ -2277,57 +2277,170 @@ async fn idle_unloaded_weights_auto_reload_on_next_chat_but_manual_unload_does_n
     assert!(matches!(after_manual.as_slice(), [StreamEvent::Error(_)]));
 }
 
+struct CapturingEngine {
+    weights_name: Mutex<String>,
+    replies: Mutex<Vec<String>>,
+    seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
+    seen_params: Mutex<Vec<GenerationParams>>,
+}
+
+impl InferenceEngine for CapturingEngine {
+    fn status(&self) -> WeightHealthResponse {
+        WeightHealthResponse {
+            status: EngineStatus::Ready,
+            weights_name: self.weights_name.lock().unwrap().clone(),
+            error: None,
+        }
+    }
+
+    fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move { Ok(target.name) })
+    }
+
+    fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn acquire_activity_guard(&self) -> ActivityGuard {
+        ActivityGuard::default()
+    }
+
+    fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+
+    fn was_idle_unloaded(&self) -> bool {
+        false
+    }
+
+    fn stream_chat(
+        &self,
+        messages: Vec<ChatMessage>,
+        params: GenerationParams,
+    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        self.seen_messages.lock().unwrap().push(messages);
+        self.seen_params.lock().unwrap().push(params);
+        let reply = self.replies.lock().unwrap().remove(0);
+        let (tx, rx) = mpsc::unbounded();
+        let _ = tx.unbounded_send(StreamEvent::Token(reply));
+        let _ = tx.unbounded_send(StreamEvent::Done);
+        Ok(rx)
+    }
+}
+
+struct PreTokenStatusEngine {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl InferenceEngine for PreTokenStatusEngine {
+    fn status(&self) -> WeightHealthResponse {
+        WeightHealthResponse {
+            status: EngineStatus::Ready,
+            weights_name: "Research Weights".to_string(),
+            error: None,
+        }
+    }
+
+    fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move { Ok(target.name) })
+    }
+
+    fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn acquire_activity_guard(&self) -> ActivityGuard {
+        ActivityGuard::default()
+    }
+
+    fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+
+    fn was_idle_unloaded(&self) -> bool {
+        false
+    }
+
+    fn stream_chat(
+        &self,
+        _messages: Vec<ChatMessage>,
+        _params: GenerationParams,
+    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        let (tx, rx) = mpsc::unbounded();
+        let cancelled = Arc::clone(&self.cancelled);
+        tokio::spawn(async move {
+            let _ = tx.unbounded_send(StreamEvent::Sources(vec![WebSource {
+                title: "Draft Source".to_string(),
+                url: "https://example.com/draft".to_string(),
+                snippet: None,
+            }]));
+            loop {
+                if tx.is_closed()
+                    || tx
+                        .unbounded_send(StreamEvent::ResearchStatus(protocol::ResearchStatus {
+                            phase: ResearchPhase::Searching,
+                            detail: "waiting for tokens".to_string(),
+                        }))
+                        .is_err()
+                {
+                    cancelled.store(true, Ordering::SeqCst);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        Ok(rx)
+    }
+}
+
+struct GatedEngine {
+    token_sent: Arc<tokio::sync::Notify>,
+    release_done: Arc<tokio::sync::Notify>,
+}
+
+impl InferenceEngine for GatedEngine {
+    fn status(&self) -> WeightHealthResponse {
+        WeightHealthResponse {
+            status: EngineStatus::Ready,
+            weights_name: "Gated Weights".to_string(),
+            error: None,
+        }
+    }
+
+    fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+        Box::pin(async move { Ok(target.name) })
+    }
+
+    fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn acquire_activity_guard(&self) -> ActivityGuard {
+        ActivityGuard::default()
+    }
+
+    fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+
+    fn was_idle_unloaded(&self) -> bool {
+        false
+    }
+
+    fn stream_chat(
+        &self,
+        _messages: Vec<ChatMessage>,
+        _params: GenerationParams,
+    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        let (tx, rx) = mpsc::unbounded();
+        let token_sent = Arc::clone(&self.token_sent);
+        let release_done = Arc::clone(&self.release_done);
+        tokio::spawn(async move {
+            let _ = tx.unbounded_send(StreamEvent::Token("Late draft".to_string()));
+            token_sent.notify_one();
+            release_done.notified().await;
+            let _ = tx.unbounded_send(StreamEvent::Done);
+        });
+        Ok(rx)
+    }
+}
+
 #[tokio::test]
 async fn regenerate_endpoint_replaces_reply_validates_inputs_and_applies_updated_settings() {
-    struct CapturingEngine {
-        weights_name: Mutex<String>,
-        replies: Mutex<Vec<String>>,
-        seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
-        seen_params: Mutex<Vec<GenerationParams>>,
-    }
-
-    impl InferenceEngine for CapturingEngine {
-        fn status(&self) -> WeightHealthResponse {
-            WeightHealthResponse {
-                status: EngineStatus::Ready,
-                weights_name: self.weights_name.lock().unwrap().clone(),
-                error: None,
-            }
-        }
-
-        fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
-            Box::pin(async move { Ok(target.name) })
-        }
-
-        fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
-            Box::pin(async { Ok(()) })
-        }
-
-        fn acquire_activity_guard(&self) -> ActivityGuard {
-            ActivityGuard::default()
-        }
-
-        fn set_idle_unload(&self, _timeout: Option<Duration>) {}
-
-        fn was_idle_unloaded(&self) -> bool {
-            false
-        }
-
-        fn stream_chat(
-            &self,
-            messages: Vec<ChatMessage>,
-            params: GenerationParams,
-        ) -> Result<UnboundedReceiver<StreamEvent>, String> {
-            self.seen_messages.lock().unwrap().push(messages);
-            self.seen_params.lock().unwrap().push(params);
-            let reply = self.replies.lock().unwrap().remove(0);
-            let (tx, rx) = mpsc::unbounded();
-            let _ = tx.unbounded_send(StreamEvent::Token(reply));
-            let _ = tx.unbounded_send(StreamEvent::Done);
-            Ok(rx)
-        }
-    }
-
     let storage = Arc::new(Storage::in_memory().await.unwrap());
     let engine = Arc::new(CapturingEngine {
         weights_name: Mutex::new("First Weights".to_string()),
@@ -2555,62 +2668,6 @@ async fn regenerate_preserves_old_reply_on_unloaded_or_pre_token_abort_and_commi
     assert_eq!(intact.messages[1], original);
 
     // 2. Pre-token disconnect (even after ResearchStatus + Sources) leaves the saved reply untouched.
-    struct PreTokenStatusEngine {
-        cancelled: Arc<AtomicBool>,
-    }
-    impl InferenceEngine for PreTokenStatusEngine {
-        fn status(&self) -> WeightHealthResponse {
-            WeightHealthResponse {
-                status: EngineStatus::Ready,
-                weights_name: "Research Weights".to_string(),
-                error: None,
-            }
-        }
-        fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
-            Box::pin(async move { Ok(target.name) })
-        }
-        fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn acquire_activity_guard(&self) -> ActivityGuard {
-            ActivityGuard::default()
-        }
-        fn set_idle_unload(&self, _timeout: Option<Duration>) {}
-        fn was_idle_unloaded(&self) -> bool {
-            false
-        }
-        fn stream_chat(
-            &self,
-            _messages: Vec<ChatMessage>,
-            _params: GenerationParams,
-        ) -> Result<UnboundedReceiver<StreamEvent>, String> {
-            let (tx, rx) = mpsc::unbounded();
-            let cancelled = Arc::clone(&self.cancelled);
-            tokio::spawn(async move {
-                let _ = tx.unbounded_send(StreamEvent::Sources(vec![WebSource {
-                    title: "Draft Source".to_string(),
-                    url: "https://example.com/draft".to_string(),
-                    snippet: None,
-                }]));
-                loop {
-                    if tx.is_closed()
-                        || tx
-                            .unbounded_send(StreamEvent::ResearchStatus(protocol::ResearchStatus {
-                                phase: ResearchPhase::Searching,
-                                detail: "waiting for tokens".to_string(),
-                            }))
-                            .is_err()
-                    {
-                        cancelled.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            });
-            Ok(rx)
-        }
-    }
-
     let pre_cancelled = Arc::new(AtomicBool::new(false));
     let pre_api = TestApi::spawn(
         ApiConfig::new()
@@ -2699,49 +2756,6 @@ async fn regenerate_preserves_old_reply_on_unloaded_or_pre_token_abort_and_commi
 #[tokio::test]
 async fn regenerate_surfaces_concurrent_cas_conflict_via_sse_error_and_supports_tools() {
     // 1. Concurrent CAS conflict while streaming emits StreamEvent::Error instead of Done.
-    struct GatedEngine {
-        token_sent: Arc<tokio::sync::Notify>,
-        release_done: Arc<tokio::sync::Notify>,
-    }
-    impl InferenceEngine for GatedEngine {
-        fn status(&self) -> WeightHealthResponse {
-            WeightHealthResponse {
-                status: EngineStatus::Ready,
-                weights_name: "Gated Weights".to_string(),
-                error: None,
-            }
-        }
-        fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
-            Box::pin(async move { Ok(target.name) })
-        }
-        fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn acquire_activity_guard(&self) -> ActivityGuard {
-            ActivityGuard::default()
-        }
-        fn set_idle_unload(&self, _timeout: Option<Duration>) {}
-        fn was_idle_unloaded(&self) -> bool {
-            false
-        }
-        fn stream_chat(
-            &self,
-            _messages: Vec<ChatMessage>,
-            _params: GenerationParams,
-        ) -> Result<UnboundedReceiver<StreamEvent>, String> {
-            let (tx, rx) = mpsc::unbounded();
-            let token_sent = Arc::clone(&self.token_sent);
-            let release_done = Arc::clone(&self.release_done);
-            tokio::spawn(async move {
-                let _ = tx.unbounded_send(StreamEvent::Token("Late draft".to_string()));
-                token_sent.notify_one();
-                release_done.notified().await;
-                let _ = tx.unbounded_send(StreamEvent::Done);
-            });
-            Ok(rx)
-        }
-    }
-
     let storage = Arc::new(Storage::in_memory().await.unwrap());
     let conv = storage.create_conversation(None, None).await.unwrap();
     storage
@@ -2859,5 +2873,610 @@ async fn regenerate_surfaces_concurrent_cas_conflict_via_sse_error_and_supports_
     assert!(saved_tool_conv.messages[1].id > old_tool_reply.id);
     assert!(saved_tool_conv.messages[1].content.contains("<python_run>"));
     assert!(saved_tool_conv.messages[1].content.contains("6 * 7 = 42."));
+    assert!(saved_tool_conv.messages[1].sources.is_empty());
+}
+
+#[tokio::test]
+async fn edit_user_message_endpoint_truncates_downstream_validates_inputs_and_syncs_auto_title() {
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    let engine = Arc::new(CapturingEngine {
+        weights_name: Mutex::new("First Weights".to_string()),
+        replies: Mutex::new(vec![
+            "Reply 1".to_string(),
+            "Reply 2".to_string(),
+            "Reply 3".to_string(),
+            "Reply 3 edited".to_string(),
+            "Reply 2 edited".to_string(),
+            "Reply 1 edited".to_string(),
+        ]),
+        seen_messages: Mutex::new(Vec::new()),
+        seen_params: Mutex::new(Vec::new()),
+    });
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>)
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+
+    let edit_req =
+        |content: &str, expected_last_message_id: Option<i64>| EditConversationMessageRequest {
+            content: content.to_string(),
+            expected_last_message_id,
+        };
+
+    // 404 on unknown conversation; 400 on non-positive message_id, blank content, or invalid CAS id.
+    let missing_conv = post_json_resp!(
+        api,
+        "/api/conversations/missing/messages/1/edit",
+        &edit_req("Updated", None)
+    );
+    assert_eq!(missing_conv.status(), StatusCode::NOT_FOUND);
+
+    let created_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest::default()
+    );
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created: Conversation = created_resp.json().await.unwrap();
+    let msg_path = format!("/api/conversations/{}/messages", created.id);
+    let conv_path = format!("/api/conversations/{}", created.id);
+
+    for (msg_id, body) in [
+        (0, edit_req("Valid", None)),
+        (-2, edit_req("Valid", None)),
+        (1, edit_req("   \n ", None)),
+        (1, edit_req("Valid", Some(0))),
+    ] {
+        let resp = post_json_resp!(api, &format!("{msg_path}/{msg_id}/edit"), &body);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 404 for unknown message_id in empty conversation; 409 when CAS id mismatches empty history.
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &format!("{msg_path}/99/edit"),
+            &edit_req("Updated", None)
+        )
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &format!("{msg_path}/99/edit"),
+            &edit_req("Updated", Some(1))
+        )
+        .status(),
+        StatusCode::CONFLICT
+    );
+
+    // Seed three turns: [u1, a1, u2, a2, u3, a3].
+    for prompt in ["Prompt 1", "Prompt 2", "Prompt 3"] {
+        let events = post_sse!(
+            api,
+            &msg_path,
+            &SendConversationMessageRequest {
+                content: prompt.to_string(),
+            }
+        );
+        assert!(matches!(events.last(), Some(StreamEvent::Done)));
+    }
+    let seeded: Conversation = get_json!(api, &conv_path);
+    assert_eq!(seeded.messages.len(), 6);
+    assert_eq!(seeded.title, "Prompt 1");
+    let u1_id = seeded.messages[0].id;
+    let u2_id = seeded.messages[2].id;
+    let a2_id = seeded.messages[3].id;
+    let u3_id = seeded.messages[4].id;
+    let a3_id = seeded.messages[5].id;
+
+    // 400 when targeting an assistant message; 404 when targeting unknown id; 409 on stale CAS id.
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &format!("{msg_path}/{a2_id}/edit"),
+            &edit_req("Cannot edit assistant", Some(a3_id))
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &format!("{msg_path}/{}/edit", a3_id + 50),
+            &edit_req("Missing", Some(a3_id))
+        )
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &format!("{msg_path}/{u2_id}/edit"),
+            &edit_req("Stale", Some(a2_id))
+        )
+        .status(),
+        StatusCode::CONFLICT
+    );
+
+    // Update settings and active weights name before editing the last user turn (u3).
+    let _: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            system_prompt: Some(Some("Be direct.".to_string())),
+            temperature: Some(0.3),
+            enable_thinking: Some(false),
+            ..Default::default()
+        }
+    );
+    *engine.weights_name.lock().unwrap() = "Second Weights".to_string();
+
+    // 1. Edit last user turn (u3): prompt includes [u1, a1, u2, a2, edited_u3].
+    let last_edit_events = post_sse!(
+        api,
+        &format!("{msg_path}/{u3_id}/edit"),
+        &edit_req("  Prompt 3 edited  ", Some(a3_id))
+    );
+    assert_eq!(
+        last_edit_events,
+        vec![
+            StreamEvent::Token("Reply 3 edited".to_string()),
+            StreamEvent::Done,
+        ]
+    );
+    {
+        let seen_msgs = engine.seen_messages.lock().unwrap();
+        assert_eq!(seen_msgs.len(), 4);
+        assert_eq!(
+            seen_msgs[3],
+            vec![
+                ChatMessage {
+                    role: Role::User,
+                    content: "Prompt 1".to_string()
+                },
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: "Reply 1".to_string()
+                },
+                ChatMessage {
+                    role: Role::User,
+                    content: "Prompt 2".to_string()
+                },
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: "Reply 2".to_string()
+                },
+                ChatMessage {
+                    role: Role::User,
+                    content: "Prompt 3 edited".to_string()
+                },
+            ]
+        );
+        let seen_params = engine.seen_params.lock().unwrap();
+        assert_eq!(seen_params[3].system_prompt.as_deref(), Some("Be direct."));
+        assert!((seen_params[3].temperature - 0.3).abs() < 1e-6);
+        assert!(!seen_params[3].enable_thinking);
+    }
+
+    let after_last: Conversation = get_json!(api, &conv_path);
+    assert_eq!(after_last.title, "Prompt 1");
+    assert_eq!(after_last.messages.len(), 6);
+    assert!(after_last.messages[4].id > a3_id);
+    assert_eq!(after_last.messages[4].content, "Prompt 3 edited");
+    assert_eq!(after_last.messages[5].content, "Reply 3 edited");
+    assert_eq!(
+        after_last.messages[5].weights_name.as_deref(),
+        Some("Second Weights")
+    );
+
+    // Stale CAS with pre-edit last id (a3_id) returns 409 even when targeting soft-deleted u3_id.
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &format!("{msg_path}/{u3_id}/edit"),
+            &edit_req("Stale", Some(a3_id))
+        )
+        .status(),
+        StatusCode::CONFLICT
+    );
+
+    // 2. Edit middle user turn (u2): truncates [u2..a3'] down to 4 messages and sends [u1, a1, edited_u2].
+    let mid_events = post_sse!(
+        api,
+        &format!("{msg_path}/{u2_id}/edit"),
+        &edit_req("Prompt 2 edited", Some(after_last.messages[5].id))
+    );
+    assert_eq!(
+        mid_events,
+        vec![
+            StreamEvent::Token("Reply 2 edited".to_string()),
+            StreamEvent::Done,
+        ]
+    );
+    assert_eq!(
+        engine.seen_messages.lock().unwrap()[4],
+        vec![
+            ChatMessage {
+                role: Role::User,
+                content: "Prompt 1".to_string()
+            },
+            ChatMessage {
+                role: Role::Assistant,
+                content: "Reply 1".to_string()
+            },
+            ChatMessage {
+                role: Role::User,
+                content: "Prompt 2 edited".to_string()
+            },
+        ]
+    );
+    let after_mid: Conversation = get_json!(api, &conv_path);
+    assert_eq!(after_mid.title, "Prompt 1");
+    assert_eq!(after_mid.messages.len(), 4);
+    assert_eq!(after_mid.messages[2].content, "Prompt 2 edited");
+    assert_eq!(after_mid.messages[3].content, "Reply 2 edited");
+    let mid_settings: Settings = get_json!(api, "/api/settings");
+    assert_eq!(mid_settings.message_count, 4);
+
+    // 3. Edit first user turn (u1) without expected_last_message_id: truncates to 2 messages and syncs auto-title.
+    let first_events = post_sse!(
+        api,
+        &format!("{msg_path}/{u1_id}/edit"),
+        &edit_req("Fresh opening topic", None)
+    );
+    assert_eq!(
+        first_events,
+        vec![
+            StreamEvent::Token("Reply 1 edited".to_string()),
+            StreamEvent::Done,
+        ]
+    );
+    assert_eq!(
+        engine.seen_messages.lock().unwrap()[5],
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Fresh opening topic".to_string(),
+        }]
+    );
+    let after_first: Conversation = get_json!(api, &conv_path);
+    assert_eq!(after_first.title, "Fresh opening topic");
+    assert_eq!(after_first.messages.len(), 2);
+    assert_eq!(after_first.messages[0].content, "Fresh opening topic");
+    assert_eq!(after_first.messages[1].content, "Reply 1 edited");
+
+    // Soft-deleted conversation returns 404.
+    assert_eq!(api.delete_status(&conv_path).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &format!("{msg_path}/{}/edit", after_first.messages[0].id),
+            &edit_req("After delete", None)
+        )
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn edit_user_message_preserves_history_on_unloaded_or_pre_token_abort_and_commits_partial_on_post_token_abort()
+ {
+    // 1. Unloaded weights emits SSE Error and performs zero SQLite writes.
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    let conv = storage.create_conversation(None, None).await.unwrap();
+    let u1 = storage
+        .append_message(&conv.id, Role::User, "First question", None, None)
+        .await
+        .unwrap();
+    let a1 = storage
+        .append_message(&conv.id, Role::Assistant, "First answer", None, None)
+        .await
+        .unwrap();
+    let u2 = storage
+        .append_message(&conv.id, Role::User, "Second question", None, None)
+        .await
+        .unwrap();
+    let a2 = storage
+        .append_message(&conv.id, Role::Assistant, "Second answer", None, None)
+        .await
+        .unwrap();
+    let edit_path = format!("/api/conversations/{}/messages/{}/edit", conv.id, u1.id);
+
+    let unloaded_api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(Arc::new(MockEngine::unloaded())),
+    )
+    .await;
+    let err_events = post_sse!(
+        unloaded_api,
+        &edit_path,
+        &EditConversationMessageRequest {
+            content: "Changed while unloaded".to_string(),
+            expected_last_message_id: Some(a2.id),
+        }
+    );
+    assert!(matches!(err_events.as_slice(), [StreamEvent::Error(_)]));
+    let intact = storage.get_conversation(&conv.id).await.unwrap();
+    assert_eq!(intact.title, "First question");
+    assert_eq!(
+        intact.messages,
+        vec![u1.clone(), a1.clone(), u2.clone(), a2.clone()]
+    );
+
+    // 2. Pre-token disconnect (even after ResearchStatus + Sources) performs zero SQLite writes.
+    let pre_cancelled = Arc::new(AtomicBool::new(false));
+    let pre_api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(Arc::new(PreTokenStatusEngine {
+                cancelled: Arc::clone(&pre_cancelled),
+            }))
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+    let pre_resp = post_json_resp!(
+        pre_api,
+        &edit_path,
+        &EditConversationMessageRequest {
+            content: "Aborted before tokens".to_string(),
+            expected_last_message_id: Some(a2.id),
+        }
+    );
+    assert_eq!(pre_resp.status(), StatusCode::OK);
+    let mut pre_bytes = pre_resp.bytes_stream();
+    let pre_first = pre_bytes.next().await.unwrap().unwrap();
+    assert!(!pre_first.is_empty());
+    drop(pre_bytes);
+    wait_until(
+        2,
+        "pre-token edit stream should cancel on disconnect",
+        || async { pre_cancelled.load(Ordering::SeqCst) },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let after_pre = storage.get_conversation(&conv.id).await.unwrap();
+    assert_eq!(after_pre.title, "First question");
+    assert_eq!(
+        after_pre.messages,
+        vec![u1.clone(), a1.clone(), u2.clone(), a2.clone()]
+    );
+
+    // 3. Post-token disconnect holds ActivityGuard (409 on unload while active), atomically
+    // commits edited user prompt + partial assistant reply, truncates downstream turns, and
+    // releases ActivityGuard on drop.
+    let post_cancelled = Arc::new(AtomicBool::new(false));
+    let post_api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(Arc::new(MockEngine::infinite_stream(Arc::clone(
+                &post_cancelled,
+            ))))
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+    let post_resp = post_json_resp!(
+        post_api,
+        &edit_path,
+        &EditConversationMessageRequest {
+            content: "Edited with partial reply".to_string(),
+            expected_last_message_id: Some(a2.id),
+        }
+    );
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let mut bytes = post_resp.bytes_stream();
+    let first_chunk = bytes.next().await.unwrap().unwrap();
+    assert!(!first_chunk.is_empty());
+    assert_eq!(
+        post_api.post_status("/api/weights/unload").await,
+        StatusCode::CONFLICT
+    );
+    drop(bytes);
+
+    wait_until(
+        2,
+        "post-token disconnect should atomically commit edited prompt and partial reply",
+        || async {
+            let loaded = storage.get_conversation(&conv.id).await.unwrap();
+            loaded.messages.len() == 2
+                && loaded.messages[0].id > a2.id
+                && loaded.messages[0].content == "Edited with partial reply"
+                && loaded.messages[1].content.contains("tok0")
+                && loaded.title == "Edited with partial reply"
+        },
+    )
+    .await;
+    wait_until(
+        2,
+        "unload should succeed after edit stream closes",
+        || async { post_api.post_status("/api/weights/unload").await == StatusCode::OK },
+    )
+    .await;
+    assert_eq!(storage.get_settings().await.unwrap().message_count, 2);
+
+    // 4. Idle-unloaded weights auto-reload cleanly on edit.
+    let dir = tempfile::tempdir().unwrap();
+    let payload = b"fake-gguf-bytes";
+    seed_cached_weight(
+        dir.path(),
+        "test--idle-edit-gguf",
+        "idle-edit-blob",
+        "idle-edit.gguf",
+        payload,
+    );
+    let weight = test_weight(
+        "idle-edit-gguf",
+        "Idle Edit Model",
+        "test/idle-edit-gguf",
+        "idle-edit.gguf",
+        payload.len() as u64,
+    );
+    let idle_storage = Arc::new(Storage::in_memory().await.unwrap());
+    let idle_conv = idle_storage.create_conversation(None, None).await.unwrap();
+    let idle_u = idle_storage
+        .append_message(&idle_conv.id, Role::User, "Before idle", None, None)
+        .await
+        .unwrap();
+    let idle_a = idle_storage
+        .append_message(&idle_conv.id, Role::Assistant, "Old reply", None, None)
+        .await
+        .unwrap();
+    let idle_engine = Arc::new(MockEngine::unloaded());
+    let idle_api = TestApi::spawn(
+        ApiConfig::new()
+            .with_weights(Arc::new(WeightStore::new(
+                dir.path().to_path_buf(),
+                vec![weight],
+            )))
+            .with_engine(Arc::clone(&idle_engine) as Arc<dyn InferenceEngine>)
+            .with_storage(Arc::clone(&idle_storage)),
+    )
+    .await;
+    let _: WeightsResponse = post_ok_json!(idle_api, "/api/weights/idle-edit-gguf/load");
+    idle_engine.simulate_idle_unload();
+    let idle_events = post_sse!(
+        idle_api,
+        &format!(
+            "/api/conversations/{}/messages/{}/edit",
+            idle_conv.id, idle_u.id
+        ),
+        &EditConversationMessageRequest {
+            content: "Wake up on edit".to_string(),
+            expected_last_message_id: Some(idle_a.id),
+        }
+    );
+    assert_eq!(idle_events, mock_reply_events());
+    assert_eq!(idle_engine.load_call_count(), 2);
+}
+
+#[tokio::test]
+async fn edit_user_message_surfaces_concurrent_cas_conflict_via_sse_error_and_supports_tools() {
+    // 1. Mid-stream concurrent write wins the CAS race and emits StreamEvent::Error instead of Done.
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    let conv = storage.create_conversation(None, None).await.unwrap();
+    let u1 = storage
+        .append_message(&conv.id, Role::User, "Original prompt", None, None)
+        .await
+        .unwrap();
+    let a1 = storage
+        .append_message(&conv.id, Role::Assistant, "Original reply", None, None)
+        .await
+        .unwrap();
+
+    let token_sent = Arc::new(tokio::sync::Notify::new());
+    let release_done = Arc::new(tokio::sync::Notify::new());
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(Arc::new(GatedEngine {
+                token_sent: Arc::clone(&token_sent),
+                release_done: Arc::clone(&release_done),
+            }))
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+
+    let edit_path = format!("/api/conversations/{}/messages/{}/edit", conv.id, u1.id);
+    let sse_task = tokio::spawn({
+        let url = api.url(&edit_path);
+        let client = api.client.clone();
+        let last_id = a1.id;
+        async move {
+            let resp = client
+                .post(url)
+                .json(&EditConversationMessageRequest {
+                    content: "Losing edit".to_string(),
+                    expected_last_message_id: Some(last_id),
+                })
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.text()
+                .await
+                .unwrap()
+                .lines()
+                .filter_map(|line| decode_sse_data_line(line).unwrap())
+                .collect::<Vec<_>>()
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), token_sent.notified())
+        .await
+        .expect("edit stream should emit first token");
+    let appended_u2 = storage
+        .append_message(&conv.id, Role::User, "Concurrent follow-up", None, None)
+        .await
+        .unwrap();
+    release_done.notify_one();
+
+    let events = sse_task.await.unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [StreamEvent::Token(t), StreamEvent::Error(msg)]
+            if t == "Late draft" && msg.contains("changed")
+    ));
+    let final_conv = storage.get_conversation(&conv.id).await.unwrap();
+    assert_eq!(final_conv.messages, vec![u1, a1, appended_u2]);
+
+    // 2. Edit executes the embedded Python tool loop and clears stale sources.
+    let tool_storage = Arc::new(Storage::in_memory().await.unwrap());
+    let tool_conv = tool_storage.create_conversation(None, None).await.unwrap();
+    let old_u = tool_storage
+        .append_message(&tool_conv.id, Role::User, "Compute 2 * 3", None, None)
+        .await
+        .unwrap();
+    let old_a = tool_storage
+        .append_message_with_sources(
+            &tool_conv.id,
+            Role::Assistant,
+            "Old result",
+            None,
+            None,
+            &[WebSource {
+                title: "Stale".to_string(),
+                url: "https://example.com/stale".to_string(),
+                snippet: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let tool_engine = Arc::new(ScriptedToolEngine::new(vec![
+        vec![
+            "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"print(9 * 9)\"}}</tool_call>"
+                .to_string(),
+        ],
+        vec!["9 * 9 = 81.".to_string()],
+    ]));
+    let tool_api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&tool_storage))
+            .with_engine(Arc::clone(&tool_engine) as Arc<dyn InferenceEngine>)
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+
+    let tool_events = post_sse!(
+        tool_api,
+        &format!(
+            "/api/conversations/{}/messages/{}/edit",
+            tool_conv.id, old_u.id
+        ),
+        &EditConversationMessageRequest {
+            content: "Compute 9 * 9".to_string(),
+            expected_last_message_id: Some(old_a.id),
+        }
+    );
+    assert!(matches!(tool_events.last(), Some(StreamEvent::Done)));
+    let saved_tool_conv = tool_storage.get_conversation(&tool_conv.id).await.unwrap();
+    assert_eq!(saved_tool_conv.messages.len(), 2);
+    assert_eq!(saved_tool_conv.messages[0].content, "Compute 9 * 9");
+    assert!(saved_tool_conv.messages[1].content.contains("<python_run>"));
+    assert!(saved_tool_conv.messages[1].content.contains("9 * 9 = 81."));
     assert!(saved_tool_conv.messages[1].sources.is_empty());
 }

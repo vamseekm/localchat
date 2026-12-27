@@ -54,8 +54,11 @@
   let awayFromBottom = $state(false);
   let weightsMenuOpen = $state(false);
   let unloading = $state(false);
+  let editingIndex = $state<number | null>(null);
+  let editDraft = $state('');
 
   let prompt = $state<HTMLTextAreaElement>();
+  let editTextarea = $state<HTMLTextAreaElement>();
   let thread = $state<HTMLElement>();
   let renameInput = $state<HTMLInputElement>();
   let weightsMenuRef = $state<HTMLElement>();
@@ -153,6 +156,8 @@
     stream?.abort();
     stream = undefined;
     weightsMenuOpen = false;
+    editingIndex = null;
+    editDraft = '';
   }
   beforeNavigate(leave);
   afterNavigate(({ to }) => {
@@ -278,6 +283,8 @@
     }
     phase = 'saving';
     error = '';
+    editingIndex = null;
+    editDraft = '';
     try {
       if (action === 'new') {
         const conv = await create('new', signal);
@@ -350,7 +357,8 @@
       clearTimeout(switchTimer);
       switchTimer = setTimeout(() => pollNow?.(), 250);
     }
-    prompt?.focus();
+    if (editingIndex !== null) editTextarea?.focus();
+    else prompt?.focus();
   }
 
   /** Unload active weights via the shared catalog queue and refresh status immediately. */
@@ -368,7 +376,8 @@
       if (!signal.aborted) {
         unloading = false;
         pollNow?.();
-        prompt?.focus();
+        if (editingIndex !== null) editTextarea?.focus();
+        else prompt?.focus();
       }
     }
   }
@@ -393,6 +402,35 @@
     if (phase !== 'preparing') return;
     stream = undefined;
     phase = 'idle';
+    if (editingIndex !== null) editTextarea?.focus();
+    else prompt?.focus();
+  }
+
+  /** Focus the active inline edit textarea and move the caret to the end of its text. */
+  async function focusEditTextarea() {
+    await tick();
+    if (!editTextarea) return;
+    editTextarea.focus();
+    const end = editTextarea.value.length;
+    editTextarea.setSelectionRange(end, end);
+  }
+
+  /** Open the Option A inline edit card for a persisted user turn. */
+  async function startEdit(index: number) {
+    if (phase !== 'idle' || savingThink || savingWebSearch || savingAuto) return;
+    const target = messages[index];
+    if (!target || target.role !== 'user' || target.id === undefined) return;
+    editingIndex = index;
+    editDraft = target.content;
+    error = '';
+    await focusEditTextarea();
+  }
+
+  /** Close the inline edit card without changing history and return focus to the composer. */
+  function cancelEdit() {
+    if (phase === 'preparing') return;
+    editingIndex = null;
+    editDraft = '';
     prompt?.focus();
   }
 
@@ -426,29 +464,34 @@
     );
   }
 
-  /** Sync the persisted ID of the newest assistant message in place without remounting Reply. */
-  async function syncLastAssistantId(
-    targetIndex: number,
-    excludedId: number | undefined,
+  /** Sync persisted IDs onto the newest tail messages in place without remounting Reply. */
+  async function syncTailMessageIds(
+    tailCount: number,
+    excludedMaxId: number | undefined,
     signal: AbortSignal
   ) {
     try {
       const detail = await json<Conversation>(path(), { signal });
       if (signal.aborted || !Array.isArray(detail.messages)) return;
-      const saved = detail.messages.at(-1);
-      const current = messages[targetIndex];
-      if (
-        saved?.id !== undefined &&
-        saved.id !== excludedId &&
-        saved.role === 'assistant' &&
-        current &&
-        current.role === 'assistant' &&
-        targetIndex === messages.length - 1
-      ) {
-        current.id = saved.id;
+      if (detail.messages.length !== messages.length || detail.messages.length < tailCount) return;
+      const start = messages.length - tailCount;
+      for (let idx = start; idx < messages.length; idx++) {
+        const saved = detail.messages[idx];
+        const current = messages[idx];
+        if (
+          saved?.id === undefined ||
+          saved.role !== current?.role ||
+          (saved.role === 'user' && saved.content !== current.content) ||
+          (excludedMaxId !== undefined && saved.id <= excludedMaxId)
+        ) {
+          return;
+        }
+      }
+      for (let idx = start; idx < messages.length; idx++) {
+        messages[idx].id = detail.messages[idx].id;
       }
     } catch {
-      // Leave id unset when syncing fails so a subsequent Regenerate falls back cleanly.
+      // Leave ids unset when syncing fails so later actions stay safely gated or fall back cleanly.
     }
   }
 
@@ -459,12 +502,13 @@
     const { signal } = session;
     const reply = new AbortController();
     const previousLastId = messages.at(-1)?.id;
-    let completed = false;
     stream = reply;
     phase = 'preparing';
     error = '';
     researchStatus = null;
     weightsMenuOpen = false;
+    editingIndex = null;
+    editDraft = '';
     try {
       if (!id) {
         const conv = await create('send', reply.signal);
@@ -486,7 +530,6 @@
         body: JSON.stringify({ content }), signal: reply.signal
       });
       await streamInto(response, targetIndex, reply.signal, signal);
-      completed = true;
     } catch (e) { if (!reply.signal.aborted && !signal.aborted) error = String(e); }
     finally {
       if (!signal.aborted && stream === reply) {
@@ -495,8 +538,8 @@
           const hadReply = Boolean(messages.at(-1)?.content.trim());
           if (!hadReply) messages.pop();
           try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
-          if (hadReply && !signal.aborted && (completed || reply.signal.aborted)) {
-            await syncLastAssistantId(messages.length - 1, previousLastId, signal);
+          if (!signal.aborted) {
+            await syncTailMessageIds(hadReply ? 2 : 1, previousLastId, signal);
           }
         }
         if (!signal.aborted && stream === reply) { stream = undefined; phase = 'idle'; prompt?.focus(); }
@@ -529,6 +572,8 @@
     error = '';
     researchStatus = null;
     weightsMenuOpen = false;
+    editingIndex = null;
+    editDraft = '';
     try {
       await select(id, reply.signal, 'send');
       if (reply.signal.aborted) return;
@@ -557,7 +602,7 @@
           } else {
             try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
             if (!signal.aborted && (completed || reply.signal.aborted)) {
-              await syncLastAssistantId(lastIndex, previous.id, signal);
+              await syncTailMessageIds(1, previous.id, signal);
             }
           }
         }
@@ -566,12 +611,106 @@
     }
   }
 
-  /** Close the weights switcher on Escape or outside clicks without blocking other keys. */
+  /** Edit a past user prompt in place and stream a fresh reply, restoring prior turns on pre-token stop or error. */
+  async function editAndResend(targetIndex: number) {
+    const editedText = editDraft.trim();
+    const target = messages[targetIndex];
+    if (
+      !editedText ||
+      phase !== 'idle' ||
+      savingThink ||
+      savingWebSearch ||
+      savingAuto ||
+      !id ||
+      editingIndex !== targetIndex ||
+      !target ||
+      target.role !== 'user' ||
+      target.id === undefined
+    ) {
+      return;
+    }
+    const { signal } = session;
+    const reply = new AbortController();
+    const previousMessages = messages.slice();
+    const previousLastId = previousMessages.at(-1)?.id;
+    let replaced = false;
+    let completed = false;
+    stream = reply;
+    phase = 'preparing';
+    error = '';
+    researchStatus = null;
+    weightsMenuOpen = false;
+    try {
+      await select(id, reply.signal, 'send');
+      if (reply.signal.aborted) return;
+      // Truncate downstream turns and mount the edited user + blank assistant pair on dispatch.
+      phase = 'streaming';
+      replaced = true;
+      editingIndex = null;
+      editDraft = '';
+      messages = [
+        ...previousMessages.slice(0, targetIndex),
+        { role: 'user', content: editedText },
+        { role: 'assistant', content: '', sources: [] }
+      ];
+      const assistantIndex = messages.length - 1;
+      void scrollDown();
+      const body: { content: string; expected_last_message_id?: number } = { content: editedText };
+      if (previousLastId !== undefined) body.expected_last_message_id = previousLastId;
+      const response = await fetch(
+        `${path()}/messages/${encodeURIComponent(String(target.id))}/edit`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+          body: JSON.stringify(body),
+          signal: reply.signal
+        }
+      );
+      await streamInto(response, assistantIndex, reply.signal, signal);
+      completed = true;
+    } catch (e) { if (!reply.signal.aborted && !signal.aborted) error = String(e); }
+    finally {
+      if (!signal.aborted && stream === reply) {
+        researchStatus = null;
+        let reopenEditor = false;
+        if (replaced) {
+          const hadTokens = Boolean(messages.at(-1)?.content.trim());
+          if (!hadTokens) {
+            // Preserve prior messages and reopen the inline editor with the draft on pre-token stop or error.
+            messages = previousMessages;
+            editingIndex = targetIndex;
+            editDraft = editedText;
+            reopenEditor = true;
+          } else {
+            try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
+            if (!signal.aborted && (completed || reply.signal.aborted)) {
+              await syncTailMessageIds(2, previousLastId, signal);
+            }
+          }
+        } else if (editingIndex === targetIndex) {
+          reopenEditor = true;
+        }
+        if (!signal.aborted && stream === reply) {
+          stream = undefined;
+          phase = 'idle';
+          if (reopenEditor) await focusEditTextarea();
+          else prompt?.focus();
+        }
+      }
+    }
+  }
+
+  /** Close the weights switcher or cancel inline edit on Escape without blocking other keys. */
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.key === 'Escape' && weightsMenuOpen) {
+    if (event.key !== 'Escape') return;
+    if (weightsMenuOpen) {
       event.preventDefault();
       weightsMenuOpen = false;
-      prompt?.focus();
+      if (editingIndex !== null) editTextarea?.focus();
+      else prompt?.focus();
+    } else if (editingIndex !== null && phase === 'idle') {
+      event.preventDefault();
+      cancelEdit();
     }
   }
 
@@ -583,6 +722,12 @@
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} onclick={handleWindowClick} />
+
+{#snippet editIcon()}
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M11.5 2.5l2 2-8 8H3.5v-2l8-8z" />
+  </svg>
+{/snippet}
 
 {#snippet mobileAction()}
   <button
@@ -847,18 +992,78 @@
           <button class="retry" onclick={() => load(decodeURIComponent(location.pathname.split('/')[2] ?? ''), id)}>Retry</button>
         {/if}
         {#each messages as message, i (message)}
+          {@const isDimmed = editingIndex !== null && i > editingIndex}
           {#if message.role === 'user'}
-            <div class="user">{message.content}</div>
+            {#if editingIndex === i}
+              <div class="edit-card">
+                <textarea
+                  aria-label="Edit message"
+                  rows="1"
+                  readonly={phase === 'preparing'}
+                  bind:this={editTextarea}
+                  bind:value={editDraft}
+                  onkeydown={e => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelEdit();
+                    } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                      e.preventDefault();
+                      void editAndResend(i);
+                    }
+                  }}
+                ></textarea>
+                <div class="edit-actions">
+                  <button
+                    type="button"
+                    class="edit-cancel"
+                    disabled={phase === 'preparing'}
+                    onclick={cancelEdit}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    class="send"
+                    disabled={!editDraft.trim() || phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
+                    onclick={() => void editAndResend(i)}
+                  >
+                    Send
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M8 12.5V3.5M4 7.5l4-4 4 4" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            {:else}
+              <div class="user-turn" class:dimmed={isDimmed} inert={isDimmed}>
+                <div class="user">{message.content}</div>
+                <div class="user-actions">
+                  <button
+                    type="button"
+                    class="copy-btn"
+                    aria-label="Edit message"
+                    disabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || message.id === undefined}
+                    onclick={() => void startEdit(i)}
+                  >
+                    {@render editIcon()}
+                    Edit
+                  </button>
+                </div>
+              </div>
+            {/if}
           {:else}
-            <Reply
-              content={message.content}
-              live={phase === 'streaming' && i === messages.length - 1}
-              sources={message.sources}
-              researchStatus={phase === 'streaming' && i === messages.length - 1 ? researchStatus : null}
-              canRegenerate={i === messages.length - 1 && i > 0 && messages[i - 1]?.role === 'user'}
-              regenerateDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
-              onRegenerate={regenerate}
-            />
+            <div class="reply-turn" class:dimmed={isDimmed} inert={isDimmed}>
+              <Reply
+                content={message.content}
+                live={phase === 'streaming' && i === messages.length - 1}
+                sources={message.sources}
+                researchStatus={phase === 'streaming' && i === messages.length - 1 ? researchStatus : null}
+                canRegenerate={i === messages.length - 1 && i > 0 && messages[i - 1]?.role === 'user'}
+                regenerateDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
+                onRegenerate={regenerate}
+              />
+            </div>
           {/if}
         {/each}
       </div>
@@ -1072,9 +1277,16 @@
   .retry { background: var(--elevated); color: var(--text); font-weight: 600; padding: 7px 14px; box-shadow: var(--shadow-raise-md); }
   .retry:hover { background: var(--selected); }
   [role=alert] { width: 100%; background: var(--surface); border-radius: var(--card-radius); padding: 12px 16px; box-shadow: var(--shadow-raise-md); }
-  .user {
+  .user-turn {
     align-self: flex-end;
     max-width: 76%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+  }
+  .user {
+    max-width: 100%;
     background: var(--surface);
     border-radius: var(--card-radius);
     box-shadow: var(--shadow-raise-md);
@@ -1082,6 +1294,68 @@
     line-height: 1.6;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .user-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+  .copy-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-size: var(--text-meta);
+    font-weight: 600;
+  }
+  .copy-btn:hover:enabled { background: var(--elevated); color: var(--text); }
+  .copy-btn:disabled { opacity: 0.45; cursor: default; }
+
+  .edit-card {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 14px 10px 16px;
+    border-radius: var(--composer-radius);
+    background: var(--surface);
+    box-shadow: var(--shadow-raise-lg), inset 0 0 0 1px var(--hairline-focus);
+  }
+  .edit-card textarea {
+    max-height: 220px;
+  }
+  .edit-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .edit-cancel {
+    height: 34px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--elevated);
+    color: var(--text);
+    box-shadow: var(--shadow-raise-md);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .edit-cancel:hover:enabled { background: var(--selected); }
+  .edit-cancel:disabled { opacity: 0.45; cursor: default; }
+
+  .reply-turn { width: 100%; }
+  .dimmed {
+    opacity: 0.38;
+    pointer-events: none;
   }
 
   /* Docked composer, jump button, and inline weights switcher */
@@ -1249,7 +1523,9 @@
     .centered-stage { padding: 14px; }
     .thread { padding: 12px 14px 14px; }
     .thread .column { gap: 18px; }
-    .user { max-width: 86%; padding: 10px 14px; }
+    .user-turn { max-width: 86%; }
+    .user { padding: 10px 14px; }
+    .edit-card { padding: 12px 12px 10px 14px; }
     footer { padding: 6px 14px 16px; }
     .composer-bar { flex-wrap: wrap; row-gap: 8px; }
     .composer-left { flex: 1 0 100%; }

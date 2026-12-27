@@ -4,14 +4,15 @@ use garde::Validate;
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
     DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH,
-    DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse, HubAuxiliaryFile,
-    HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
-    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
-    IDLE_UNLOAD_MINUTES_MIN, ParsedMessage, RegenerateReplyRequest, ResearchPhase, ResearchStatus,
-    Role, SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
-    TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
-    UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord,
-    WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus, GenerationParams,
+    HealthResponse, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse,
+    HubWeightRepo, HubWeightSearchResponse, HubWeightSort, HubWeightVariant,
+    IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, ParsedMessage, RegenerateReplyRequest,
+    ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest, Settings, SettingsPatch,
+    StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG,
+    TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, WebSource, WeightDownloadState,
+    WeightHealthResponse, WeightRecord, WeightVariant, WeightsFormat, WeightsResponse,
+    sse::decode_sse_data_line,
 };
 
 #[test]
@@ -341,6 +342,53 @@ fn garde_validates_all_inbound_io_request_payloads() {
     assert!(
         RegenerateReplyRequest {
             expected_message_id: Some(-5),
+        }
+        .validate()
+        .is_err()
+    );
+
+    let plain_edit = EditConversationMessageRequest {
+        content: "Revised prompt".to_string(),
+        expected_last_message_id: None,
+    };
+    assert!(plain_edit.validate().is_ok());
+    let encoded_plain_edit = serde_json::to_string(&plain_edit).unwrap();
+    assert_eq!(encoded_plain_edit, r#"{"content":"Revised prompt"}"#);
+    assert_eq!(
+        serde_json::from_str::<EditConversationMessageRequest>(&encoded_plain_edit).unwrap(),
+        plain_edit
+    );
+
+    let keyed_edit = EditConversationMessageRequest {
+        content: "Revised prompt".to_string(),
+        expected_last_message_id: Some(42),
+    };
+    assert!(keyed_edit.validate().is_ok());
+    let encoded_keyed_edit = serde_json::to_string(&keyed_edit).unwrap();
+    assert_eq!(
+        serde_json::from_str::<EditConversationMessageRequest>(&encoded_keyed_edit).unwrap(),
+        keyed_edit
+    );
+    assert!(
+        EditConversationMessageRequest {
+            content: "   \t\n ".to_string(),
+            expected_last_message_id: Some(1),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        EditConversationMessageRequest {
+            content: "Valid".to_string(),
+            expected_last_message_id: Some(0),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        EditConversationMessageRequest {
+            content: "Valid".to_string(),
+            expected_last_message_id: Some(-3),
         }
         .validate()
         .is_err()

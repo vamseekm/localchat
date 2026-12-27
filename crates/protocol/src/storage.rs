@@ -246,3 +246,13 @@ pub struct RegenerateReplyRequest {
     #[garde(range(min = 1))]
     pub expected_message_id: Option<i64>,
 }
+
+/// Request body accepted by `POST /api/conversations/{id}/messages/{message_id}/edit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct EditConversationMessageRequest {
+    #[garde(custom(validate::non_blank))]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(range(min = 1))]
+    pub expected_last_message_id: Option<i64>,
+}

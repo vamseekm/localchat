@@ -137,6 +137,10 @@ impl ApiServer {
                 post(api::conversations::_id::messages::post::handle),
             )
             .route(
+                "/api/conversations/{id}/messages/{message_id}/edit",
+                post(api::conversations::_id::messages::_message_id::edit::post::handle),
+            )
+            .route(
                 "/api/conversations/{id}/regenerate",
                 post(api::conversations::_id::regenerate::post::handle),
             )

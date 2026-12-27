@@ -24,6 +24,22 @@ use crate::{
 const MAX_AUTO_TITLE_CHARS: usize = 60;
 const LAST_REPLY_CHANGED_MSG: &str =
     "The last assistant reply changed before saving. Reload the chat and try again.";
+const CONVERSATION_CHANGED_MSG: &str =
+    "The conversation changed before saving. Reload the chat and try again.";
+
+/// Parameters for atomically replacing an active user message and all later turns via
+/// [`Storage::replace_from_user_message`] or [`Storage::spawn_replace_from_user_message`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserMessageEdit {
+    pub conversation_id: String,
+    pub target_message_id: i64,
+    pub expected_last_message_id: i64,
+    pub user_content: String,
+    pub assistant_content: String,
+    pub weights_name: Option<String>,
+    pub weight_id: Option<String>,
+    pub sources: Vec<WebSource>,
+}
 
 impl Storage {
     /// Lists all active (non-deleted) persisted conversations ordered by most recently updated first.
@@ -504,6 +520,187 @@ impl Storage {
         .await
     }
 
+    /// Atomically soft-deletes an active user message (`edit.target_message_id`) and every later
+    /// active message in `edit.conversation_id`, inserts the edited user message and its
+    /// replacement assistant reply, refreshes `updated_at` and optional `weight_id`, and updates
+    /// an auto-derived title when editing the first message of the conversation.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidInput`] if either ID is non-positive, either message body is
+    /// blank, or the target row is not a user message; [`StorageError::NotFound`] if the
+    /// conversation or target message does not exist or is soft-deleted;
+    /// [`StorageError::Conflict`] if `edit.expected_last_message_id` is no longer the latest active
+    /// message in the conversation; or [`StorageError::Internal`] on SQLite or serialization
+    /// failure.
+    pub async fn replace_from_user_message(
+        &self,
+        edit: &UserMessageEdit,
+    ) -> Result<Conversation, StorageError> {
+        // Guard input bounds and serialize optional sources before opening a SQLite transaction.
+        if edit.target_message_id <= 0 {
+            return Err(StorageError::InvalidInput(
+                "target message id must be positive".to_string(),
+            ));
+        }
+        if edit.expected_last_message_id <= 0 {
+            return Err(StorageError::InvalidInput(
+                "expected last message id must be positive".to_string(),
+            ));
+        }
+        let trimmed_user = edit.user_content.trim();
+        if trimmed_user.is_empty() || edit.assistant_content.trim().is_empty() {
+            return Err(StorageError::InvalidInput(
+                "message content must not be empty".to_string(),
+            ));
+        }
+        let sources_json = encode_sources(&edit.sources)?;
+
+        // Soft-delete the edited user turn and downstream turns, insert replacements, and refresh
+        // conversation metadata inside one atomic SQLite transaction.
+        let mut conn = self.conn.lock().await;
+        conn.transaction(async |tx| {
+            // Verify the parent conversation exists and is active, reading its title and weight_id.
+            let (current_title, current_weight_id) = conversations::table
+                .filter(conversations::id.eq(&edit.conversation_id))
+                .filter(conversations::deleted_at.is_null())
+                .select((conversations::title, conversations::weight_id))
+                .first::<(String, Option<String>)>(tx)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to check conversation"))?
+                .ok_or_else(|| StorageError::conv_not_found(&edit.conversation_id))?;
+
+            // Enforce compare-and-swap against the latest active message before looking up the
+            // target row so concurrent edits report Conflict even if the target was soft-deleted.
+            let latest_id = messages::table
+                .filter(messages::conversation_id.eq(&edit.conversation_id))
+                .filter(messages::deleted_at.is_null())
+                .order(messages::id.desc())
+                .select(messages::id)
+                .first::<i64>(tx)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to check latest message"))?;
+            if latest_id != Some(edit.expected_last_message_id) {
+                return Err(StorageError::Conflict(CONVERSATION_CHANGED_MSG.to_string()));
+            }
+
+            // Confirm the target row is active in this conversation and belongs to the user role.
+            let (target_role, old_user_content) = messages::table
+                .filter(messages::id.eq(edit.target_message_id))
+                .filter(messages::conversation_id.eq(&edit.conversation_id))
+                .filter(messages::deleted_at.is_null())
+                .select((messages::role, messages::content))
+                .first::<(String, String)>(tx)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to load target message"))?
+                .ok_or_else(|| {
+                    StorageError::NotFound(format!(
+                        "message `{}` was not found",
+                        edit.target_message_id
+                    ))
+                })?;
+            if target_role != Role::User.as_str() {
+                return Err(StorageError::InvalidInput(
+                    "only user messages can be edited".to_string(),
+                ));
+            }
+
+            // Detect whether any active message precedes the edited turn so auto-title updates only
+            // trigger when editing the first message of the conversation.
+            let has_earlier = messages::table
+                .filter(messages::conversation_id.eq(&edit.conversation_id))
+                .filter(messages::deleted_at.is_null())
+                .filter(messages::id.lt(edit.target_message_id))
+                .select(messages::id)
+                .first::<i64>(tx)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to check earlier messages"))?
+                .is_some();
+
+            // Soft-delete the target message and every later active message with one timestamp.
+            let now = now_millis();
+            let affected = diesel::update(
+                messages::table
+                    .filter(messages::conversation_id.eq(&edit.conversation_id))
+                    .filter(messages::id.ge(edit.target_message_id))
+                    .filter(messages::deleted_at.is_null()),
+            )
+            .set(messages::deleted_at.eq(Some(now)))
+            .execute(tx)
+            .await
+            .map_err(StorageError::db_err(
+                "failed to soft-delete replaced messages",
+            ))?;
+            if affected == 0 {
+                return Err(StorageError::Conflict(CONVERSATION_CHANGED_MSG.to_string()));
+            }
+
+            // Insert the edited user message first, then its replacement assistant reply so
+            // autoincrement IDs preserve strict chronological order after kept turns.
+            let new_user = NewMessageRow {
+                conversation_id: &edit.conversation_id,
+                role: Role::User.as_str(),
+                content: trimmed_user,
+                weights_name: None,
+                sources_json: None,
+                created_at: now,
+            };
+            diesel::insert_into(messages::table)
+                .values(&new_user)
+                .execute(tx)
+                .await
+                .map_err(StorageError::db_err("failed to insert edited user message"))?;
+
+            let new_assistant = NewMessageRow {
+                conversation_id: &edit.conversation_id,
+                role: Role::Assistant.as_str(),
+                content: &edit.assistant_content,
+                weights_name: edit.weights_name.as_deref(),
+                sources_json: sources_json.as_deref(),
+                created_at: now,
+            };
+            diesel::insert_into(messages::table)
+                .values(&new_assistant)
+                .execute(tx)
+                .await
+                .map_err(StorageError::db_err(
+                    "failed to insert replacement assistant message",
+                ))?;
+
+            // Keep manual custom titles intact; refresh only default or auto-derived first-turn titles.
+            let next_title = if !has_earlier
+                && (current_title == DEFAULT_CONVERSATION_TITLE
+                    || current_title == derive_title(&old_user_content))
+            {
+                derive_title(trimmed_user)
+            } else {
+                current_title
+            };
+            let next_weight_id = edit.weight_id.clone().or(current_weight_id);
+            diesel::update(
+                conversations::table
+                    .filter(conversations::id.eq(&edit.conversation_id))
+                    .filter(conversations::deleted_at.is_null()),
+            )
+            .set((
+                conversations::title.eq(&next_title),
+                conversations::weight_id.eq(&next_weight_id),
+                conversations::updated_at.eq(now),
+            ))
+            .execute(tx)
+            .await
+            .map_err(StorageError::db_err(
+                "failed to update conversation metadata",
+            ))?;
+
+            load_conversation(tx, &edit.conversation_id).await
+        })
+        .await
+    }
+
     /// Spawns [`Storage::append_message_with_sources`] onto the async runtime so callers can
     /// either await completion or detach on stream drop without cancelling the in-flight SQLite
     /// write.
@@ -565,6 +762,22 @@ impl Storage {
             handle
                 .await
                 .map_err(StorageError::db_err("detached message replace task failed"))?
+        })
+    }
+
+    /// Spawns [`Storage::replace_from_user_message`] onto the async runtime so callers can either
+    /// await completion or detach on stream drop without cancelling the in-flight SQLite
+    /// replacement write.
+    pub fn spawn_replace_from_user_message(
+        self: &Arc<Self>,
+        edit: UserMessageEdit,
+    ) -> Pin<Box<dyn Future<Output = Result<Conversation, StorageError>> + Send + 'static>> {
+        let storage = Arc::clone(self);
+        let handle = tokio::spawn(async move { storage.replace_from_user_message(&edit).await });
+        Box::pin(async move {
+            handle.await.map_err(StorageError::db_err(
+                "detached user message edit task failed",
+            ))?
         })
     }
 }
