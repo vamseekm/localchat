@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use protocol::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, Role, SettingsPatch, WebSource};
+use protocol::{
+    CreateConversationRequest, CreatePromptPresetRequest, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, Role,
+    SettingsPatch, UpdateConversationRequest, UpdatePromptPresetRequest, WebSource,
+};
 use storage::{Storage, StorageError, UserMessageEdit};
 
 #[tokio::test]
@@ -319,11 +322,25 @@ async fn conversations_crud_auto_title_ordering_and_soft_delete() {
 
     // Rename validation and persistence.
     assert!(matches!(
-        store.rename_conversation(&first.id, "   ").await,
+        store
+            .update_conversation(
+                &first.id,
+                UpdateConversationRequest {
+                    title: Some("   ".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await,
         Err(StorageError::InvalidInput(_))
     ));
     let renamed = store
-        .rename_conversation(&first.id, "SQLite WAL checklist")
+        .update_conversation(
+            &first.id,
+            UpdateConversationRequest {
+                title: Some("SQLite WAL checklist".to_string()),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(renamed.title, "SQLite WAL checklist");
@@ -340,7 +357,15 @@ async fn conversations_crud_auto_title_ordering_and_soft_delete() {
         Err(StorageError::NotFound(_))
     ));
     assert!(matches!(
-        store.rename_conversation(&first.id, "Should fail").await,
+        store
+            .update_conversation(
+                &first.id,
+                UpdateConversationRequest {
+                    title: Some("Should fail".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await,
         Err(StorageError::NotFound(_))
     ));
     assert!(matches!(
@@ -1299,5 +1324,423 @@ async fn open_in_dir_creates_localchat_db() {
     assert_eq!(
         store.get_settings().await.unwrap().storage_path,
         expected.display().to_string()
+    );
+}
+
+#[tokio::test]
+async fn prompt_presets_crud_resolution_and_soft_delete_preservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("localchat.db");
+
+    let (kept_preset_id, preserved_conv_id, custom_conv_id, default_conv_id) = {
+        let store = Storage::open(&db_path).await.unwrap();
+
+        // Starts with zero pre-seeded presets.
+        assert!(store.list_prompt_presets().await.unwrap().is_empty());
+
+        // Create presets, verifying trimming, case-insensitive ordering, and duplicate rejection.
+        let writer = store
+            .create_prompt_preset(CreatePromptPresetRequest {
+                name: "  writer  ".to_string(),
+                prompt: "  Write clearly in plain English.  ".to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(writer.name, "writer");
+        assert_eq!(writer.prompt, "Write clearly in plain English.");
+
+        let reviewer = store
+            .create_prompt_preset(CreatePromptPresetRequest {
+                name: "Code reviewer".to_string(),
+                prompt: "Find bugs and edge cases first.".to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .create_prompt_preset(CreatePromptPresetRequest {
+                    name: "CODE REVIEWER".to_string(),
+                    prompt: "Duplicate name".to_string(),
+                })
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+
+        let listed = store.list_prompt_presets().await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, reviewer.id);
+        assert_eq!(listed[1].id, writer.id);
+
+        // Partial updates work, empty patches fail, case-only self-rename succeeds, collisions 409.
+        assert!(matches!(
+            store
+                .update_prompt_preset(&writer.id, UpdatePromptPresetRequest::default())
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .update_prompt_preset(
+                    &writer.id,
+                    UpdatePromptPresetRequest {
+                        name: Some("code reviewer".to_string()),
+                        prompt: None,
+                    },
+                )
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+        let renamed_writer = store
+            .update_prompt_preset(
+                &writer.id,
+                UpdatePromptPresetRequest {
+                    name: Some("Writer".to_string()),
+                    prompt: Some("Edit text concisely.".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed_writer.name, "Writer");
+        assert_eq!(renamed_writer.prompt, "Edit text concisely.");
+
+        // Global default prompt applies when conversation prompt is unset.
+        store
+            .patch_settings(SettingsPatch {
+                system_prompt: Some(Some("Global default prompt.".to_string())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let default_conv = store
+            .create_conversation(Some("Default"), None)
+            .await
+            .unwrap();
+        assert_eq!(default_conv.prompt_preset_id, None);
+        assert_eq!(default_conv.system_prompt, None);
+        assert_eq!(
+            store
+                .resolve_conversation_system_prompt(&default_conv.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Global default prompt.")
+        );
+
+        // Creating conversations rejects mutually exclusive prompts and unknown presets.
+        assert!(matches!(
+            store
+                .create_conversation_with_key(
+                    CreateConversationRequest {
+                        title: Some("Bad".to_string()),
+                        prompt_preset_id: Some(reviewer.id.clone()),
+                        system_prompt: Some("Custom".to_string()),
+                    },
+                    None,
+                    None,
+                )
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .create_conversation_with_key(
+                    CreateConversationRequest {
+                        prompt_preset_id: Some("missing-preset".to_string()),
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                )
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+
+        // Preset-backed conversation resolves active preset text live.
+        let preset_conv = store
+            .create_conversation_with_key(
+                CreateConversationRequest {
+                    title: Some("Review chat".to_string()),
+                    prompt_preset_id: Some(reviewer.id.clone()),
+                    system_prompt: None,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preset_conv.prompt_preset_id.as_deref(),
+            Some(reviewer.id.as_str())
+        );
+        assert_eq!(preset_conv.system_prompt, None);
+        assert_eq!(
+            store
+                .resolve_conversation_system_prompt(&preset_conv.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Find bugs and edge cases first.")
+        );
+
+        // Editing the preset updates resolution immediately.
+        store
+            .update_prompt_preset(
+                &reviewer.id,
+                UpdatePromptPresetRequest {
+                    name: None,
+                    prompt: Some("Review for bugs, races, and security.".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .resolve_conversation_system_prompt(&preset_conv.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Review for bugs, races, and security.")
+        );
+
+        // Title-only update preserves linked preset; switching states enforces mutual exclusivity.
+        let retitled = store
+            .update_conversation(
+                &preset_conv.id,
+                UpdateConversationRequest {
+                    title: Some("Review PR #12".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(retitled.title, "Review PR #12");
+        assert_eq!(
+            retitled.prompt_preset_id.as_deref(),
+            Some(reviewer.id.as_str())
+        );
+
+        let custom_conv = store
+            .create_conversation_with_key(
+                CreateConversationRequest {
+                    title: Some("Custom chat".to_string()),
+                    prompt_preset_id: None,
+                    system_prompt: Some("  Speak in haiku.  ".to_string()),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom_conv.prompt_preset_id, None);
+        assert_eq!(
+            custom_conv.system_prompt.as_deref(),
+            Some("Speak in haiku.")
+        );
+        assert_eq!(
+            store
+                .resolve_conversation_system_prompt(&custom_conv.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Speak in haiku.")
+        );
+
+        // Switching Custom -> Preset -> Default -> Custom works cleanly.
+        let to_preset = store
+            .update_conversation(
+                &custom_conv.id,
+                UpdateConversationRequest {
+                    prompt_preset_id: Some(Some(writer.id.clone())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            to_preset.prompt_preset_id.as_deref(),
+            Some(writer.id.as_str())
+        );
+        assert_eq!(to_preset.system_prompt, None);
+
+        let to_default = store
+            .update_conversation(
+                &custom_conv.id,
+                UpdateConversationRequest {
+                    system_prompt: Some(Some("   ".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_default.prompt_preset_id, None);
+        assert_eq!(to_default.system_prompt, None);
+
+        let back_to_custom = store
+            .update_conversation(
+                &custom_conv.id,
+                UpdateConversationRequest {
+                    system_prompt: Some(Some("Keep replies to 3 bullets.".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(back_to_custom.prompt_preset_id, None);
+        assert_eq!(
+            back_to_custom.system_prompt.as_deref(),
+            Some("Keep replies to 3 bullets.")
+        );
+
+        // Also create and soft-delete a conversation referencing `reviewer` to test full cascade.
+        let deleted_conv = store
+            .create_conversation_with_key(
+                CreateConversationRequest {
+                    prompt_preset_id: Some(reviewer.id.clone()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        store.delete_conversation(&deleted_conv.id).await.unwrap();
+
+        // Soft-deleting `reviewer` preserves its text on active `preset_conv` WITHOUT bumping updated_at.
+        let before_delete = store.get_conversation(&preset_conv.id).await.unwrap();
+        store.delete_prompt_preset(&reviewer.id).await.unwrap();
+
+        let after_delete = store.get_conversation(&preset_conv.id).await.unwrap();
+        assert_eq!(after_delete.prompt_preset_id, None);
+        assert_eq!(
+            after_delete.system_prompt.as_deref(),
+            Some("Review for bugs, races, and security.")
+        );
+        assert_eq!(after_delete.updated_at, before_delete.updated_at);
+        assert_eq!(
+            store
+                .resolve_conversation_system_prompt(&preset_conv.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Review for bugs, races, and security.")
+        );
+
+        // Deleted preset is invisible, rejects mutation/linking, and allows name reuse.
+        assert_eq!(store.list_prompt_presets().await.unwrap().len(), 1);
+        assert!(matches!(
+            store.delete_prompt_preset(&reviewer.id).await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .update_prompt_preset(
+                    &reviewer.id,
+                    UpdatePromptPresetRequest {
+                        name: Some("Revive".to_string()),
+                        prompt: None,
+                    },
+                )
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .update_conversation(
+                    &default_conv.id,
+                    UpdateConversationRequest {
+                        prompt_preset_id: Some(Some(reviewer.id.clone())),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        let recreated = store
+            .create_prompt_preset(CreatePromptPresetRequest {
+                name: "Code reviewer".to_string(),
+                prompt: "Fresh reviewer preset.".to_string(),
+            })
+            .await
+            .unwrap();
+        assert_ne!(recreated.id, reviewer.id);
+
+        (writer.id, preset_conv.id, custom_conv.id, default_conv.id)
+    };
+
+    // Reopening from disk preserves presets and conversation prompts.
+    let reopened = Storage::open(&db_path).await.unwrap();
+    let presets = reopened.list_prompt_presets().await.unwrap();
+    assert_eq!(presets.len(), 2);
+    assert!(presets.iter().any(|preset| preset.id == kept_preset_id));
+    assert_eq!(
+        reopened
+            .resolve_conversation_system_prompt(&preserved_conv_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Review for bugs, races, and security.")
+    );
+    assert_eq!(
+        reopened
+            .resolve_conversation_system_prompt(&custom_conv_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Keep replies to 3 bullets.")
+    );
+    assert_eq!(
+        reopened
+            .resolve_conversation_system_prompt(&default_conv_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Global default prompt.")
+    );
+
+    // Forking a conversation inherits its active preset or custom prompt independently.
+    let preset_fork_src = reopened
+        .create_conversation_with_key(
+            CreateConversationRequest {
+                title: Some("Preset fork source".to_string()),
+                prompt_preset_id: Some(kept_preset_id.clone()),
+                system_prompt: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let src_u = reopened
+        .append_message(&preset_fork_src.id, Role::User, "Hello", None, None)
+        .await
+        .unwrap();
+    let src_a = reopened
+        .append_message(&preset_fork_src.id, Role::Assistant, "Hi", None, None)
+        .await
+        .unwrap();
+    let forked_preset = reopened
+        .fork_conversation(&preset_fork_src.id, src_a.id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        forked_preset.prompt_preset_id.as_deref(),
+        Some(kept_preset_id.as_str())
+    );
+    assert_eq!(forked_preset.system_prompt, None);
+    let _ = src_u;
+
+    let custom_u = reopened
+        .append_message(&custom_conv_id, Role::User, "Draft", None, None)
+        .await
+        .unwrap();
+    let forked_custom = reopened
+        .fork_conversation(&custom_conv_id, custom_u.id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(forked_custom.prompt_preset_id, None);
+    assert_eq!(
+        forked_custom.system_prompt.as_deref(),
+        Some("Keep replies to 3 bullets.")
     );
 }

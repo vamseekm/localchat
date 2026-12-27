@@ -80,6 +80,13 @@ pub(crate) async fn handle(
         ));
     };
 
+    // Resolve the effective per-conversation system prompt atomically before streaming.
+    let mut params = settings.generation_params();
+    params.system_prompt = state
+        .storage
+        .resolve_conversation_system_prompt(&id)
+        .await?;
+
     // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
     let turn_guard = state.engine.acquire_activity_guard();
     if let Err(message) = state
@@ -109,7 +116,7 @@ pub(crate) async fn handle(
         .unwrap_or_else(|| state.engine.status().weights_name);
     let response = match state.start_chat_stream(
         prompt_messages,
-        settings.generation_params(),
+        params,
         settings.enable_web_search,
         turn_guard,
     ) {

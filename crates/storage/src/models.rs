@@ -2,7 +2,7 @@
 
 use diesel::prelude::*;
 
-use crate::schema::{conversations, messages, settings};
+use crate::schema::{conversations, messages, prompt_presets, settings};
 
 /// Database row for the singleton `settings` table (`id = 1`).
 #[derive(Debug, Clone, Queryable, Selectable, Insertable, AsChangeset)]
@@ -26,6 +26,29 @@ pub(crate) struct SettingsRow {
     pub(crate) idle_unload_minutes: Option<i32>,
 }
 
+/// Database row for the `prompt_presets` table.
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = prompt_presets)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct PromptPresetRow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) prompt: String,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+/// Insertable payload for creating a new row in `prompt_presets`.
+#[derive(Debug, Insertable)]
+#[diesel(table_name = prompt_presets)]
+pub(crate) struct NewPromptPresetRow<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) prompt: &'a str,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
 /// Database row for the `conversations` table.
 #[derive(Debug, Clone, Queryable, Selectable)]
 #[diesel(table_name = conversations)]
@@ -34,6 +57,8 @@ pub(crate) struct ConversationRow {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) weight_id: Option<String>,
+    pub(crate) prompt_preset_id: Option<String>,
+    pub(crate) system_prompt: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
 }
@@ -45,6 +70,8 @@ pub(crate) struct NewConversationRow<'a> {
     pub(crate) id: &'a str,
     pub(crate) title: &'a str,
     pub(crate) weight_id: Option<&'a str>,
+    pub(crate) prompt_preset_id: Option<&'a str>,
+    pub(crate) system_prompt: Option<&'a str>,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
 }

@@ -693,3 +693,261 @@ test('Weights Unload, Chat popover unload + quiet unloaded state, and Settings i
   await expect(page.getByRole('link', { name: 'Open Weights' })).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
+
+test('Settings prompt presets CRUD and Chat prompt selector work across desktop and narrow views', async ({ page }) => {
+  type Preset = { id: string; name: string; prompt: string; created_at: number; updated_at: number };
+  type ChatDoc = {
+    id: string;
+    title: string;
+    updated_at: number;
+    prompt_preset_id: string | null;
+    system_prompt: string | null;
+    messages: { id: number; role: 'user' | 'assistant'; content: string }[];
+  };
+
+  let nextPresetNum = 1;
+  let presets: Preset[] = [
+    {
+      id: 'p-review',
+      name: 'Code reviewer',
+      prompt: 'Review diffs for bugs, race conditions, and edge cases first.',
+      created_at: 1000,
+      updated_at: 1000
+    }
+  ];
+  const chats: Record<string, ChatDoc> = {
+    c1: {
+      id: 'c1',
+      title: 'SQLite WAL checkpoint tuning',
+      updated_at: Date.now(),
+      prompt_preset_id: null,
+      system_prompt: null,
+      messages: [
+        { id: 1, role: 'user', content: 'Check WAL settings' },
+        { id: 2, role: 'assistant', content: 'Use PASSIVE checkpoints.' }
+      ]
+    }
+  };
+  const createBodies: Record<string, unknown>[] = [];
+  const patchBodies: Record<string, unknown>[] = [];
+  let settings = {
+    active_conversation_id: 'c1' as string | null,
+    active_weight_id: 'qwen3-8b:q4',
+    auto_load_last_weights: true,
+    idle_unload_minutes: null,
+    enable_thinking: true,
+    enable_web_search: true,
+    enable_python: true,
+    temperature: 0.7,
+    top_p: 0.9,
+    system_prompt: 'Global default.' as string | null,
+    storage_path: '/tmp/localchat.db'
+  };
+
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    if (path === '/api/prompt-presets' && req.method() === 'GET') {
+      return route.fulfill({ json: presets });
+    }
+    if (path === '/api/prompt-presets' && req.method() === 'POST') {
+      const body = req.postDataJSON();
+      if (presets.some(p => p.name.toLowerCase() === body.name.trim().toLowerCase())) {
+        return route.fulfill({ status: 409, body: `prompt preset \`${body.name.trim()}\` already exists` });
+      }
+      const created: Preset = {
+        id: `p-${nextPresetNum++}`,
+        name: body.name.trim(),
+        prompt: body.prompt.trim(),
+        created_at: 2000 + nextPresetNum,
+        updated_at: 2000 + nextPresetNum
+      };
+      presets = [...presets, created];
+      return route.fulfill({ status: 201, json: created });
+    }
+    if (path.startsWith('/api/prompt-presets/') && req.method() === 'PATCH') {
+      const targetId = decodeURIComponent(path.slice('/api/prompt-presets/'.length));
+      const body = req.postDataJSON();
+      const idx = presets.findIndex(p => p.id === targetId);
+      if (idx === -1) return route.fulfill({ status: 404, body: 'not found' });
+      const updated = {
+        ...presets[idx],
+        name: body.name?.trim() ?? presets[idx].name,
+        prompt: body.prompt?.trim() ?? presets[idx].prompt,
+        updated_at: Date.now()
+      };
+      presets = presets.map(p => (p.id === targetId ? updated : p));
+      return route.fulfill({ json: updated });
+    }
+    if (path.startsWith('/api/prompt-presets/') && req.method() === 'DELETE') {
+      const targetId = decodeURIComponent(path.slice('/api/prompt-presets/'.length));
+      presets = presets.filter(p => p.id !== targetId);
+      return route.fulfill({ status: 204, body: '' });
+    }
+    if (path === '/api/conversations' && req.method() === 'GET') {
+      return route.fulfill({
+        json: Object.values(chats).map(c => ({ id: c.id, title: c.title, updated_at: c.updated_at }))
+      });
+    }
+    if (path === '/api/conversations' && req.method() === 'POST') {
+      const body = req.postDataJSON() ?? {};
+      createBodies.push(body);
+      const created: ChatDoc = {
+        id: `new-${createBodies.length}`,
+        title: 'New chat',
+        updated_at: Date.now(),
+        prompt_preset_id: body.prompt_preset_id ?? null,
+        system_prompt: body.system_prompt ?? null,
+        messages: []
+      };
+      chats[created.id] = created;
+      return route.fulfill({ status: 201, json: created });
+    }
+    if (path.startsWith('/api/conversations/') && path.endsWith('/messages')) {
+      const chatId = decodeURIComponent(path.slice('/api/conversations/'.length, -'/messages'.length));
+      const content = req.postDataJSON().content;
+      chats[chatId].messages.push(
+        { id: 10, role: 'user', content },
+        { id: 11, role: 'assistant', content: 'Acknowledged.' }
+      );
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: 'data: {"type":"token","data":"Acknowledged."}\n\ndata: {"type":"done"}\n\n'
+      });
+    }
+    if (path.startsWith('/api/conversations/')) {
+      const chatId = decodeURIComponent(path.slice('/api/conversations/'.length));
+      const chat = chats[chatId];
+      if (!chat) return route.fulfill({ status: 404, body: 'not found' });
+      if (req.method() === 'PATCH') {
+        const body = req.postDataJSON();
+        patchBodies.push(body);
+        if ('prompt_preset_id' in body || 'system_prompt' in body) {
+          chat.prompt_preset_id = body.prompt_preset_id ?? null;
+          chat.system_prompt = body.prompt_preset_id ? null : (body.system_prompt ?? null);
+        }
+        if (body.title) chat.title = body.title;
+      }
+      return route.fulfill({ json: chat });
+    }
+    if (path === '/api/settings/selection-tickets') return route.fulfill({ json: 1 });
+    if (path === '/api/settings') {
+      if (req.method() === 'PATCH') settings = { ...settings, ...req.postDataJSON() };
+      return route.fulfill({ json: settings });
+    }
+    if (path === '/api/weights/status') {
+      return route.fulfill({ json: { status: 'ready', weights_name: 'Qwen3 8B · Q4_K_M' } });
+    }
+    if (path === '/api/weights') return route.fulfill({ json: { weights: [] } });
+    return route.fulfill({ json: {} });
+  });
+
+  // 1. Settings Prompt presets CRUD stays independent of unsaved Generation edits (desktop + narrow).
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/settings');
+  const presetsCard = page.getByRole('region', { name: 'Prompt presets' });
+  await expect(presetsCard).toBeVisible();
+  await expect(presetsCard.getByRole('button', { name: /Code reviewer/ })).toBeVisible();
+
+  // Dirty Generation Temperature first to confirm preset CRUD does not disturb it.
+  await page.getByRole('button', { name: 'Increase Temperature' }).click();
+  await expect(page.getByText('Unsaved', { exact: true })).toBeVisible();
+
+  // Create a duplicate name -> inline alert, then fix and save.
+  await presetsCard.getByRole('button', { name: '+ New preset' }).click();
+  await presetsCard.getByRole('textbox', { name: 'Name' }).fill('Code reviewer');
+  await presetsCard.getByRole('textbox', { name: 'Prompt' }).fill('Duplicate test');
+  await presetsCard.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(presetsCard.getByRole('alert')).toContainText('already exists');
+
+  await presetsCard.getByRole('textbox', { name: 'Name' }).fill('Plain writer');
+  await presetsCard.getByRole('textbox', { name: 'Prompt' }).fill('Write in short, clear sentences.');
+  await presetsCard.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(presetsCard.getByRole('button', { name: /Plain writer/ })).toBeVisible();
+
+  // Edit existing preset inline and verify narrow layout (390px) has zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await presetsCard.getByRole('button', { name: /Plain writer/ }).click();
+  await presetsCard.getByRole('textbox', { name: 'Prompt' }).fill('Use plain English with zero jargon.');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+  await presetsCard.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(presetsCard.getByRole('button', { name: /Use plain English/ })).toBeVisible();
+
+  // Unsaved Generation Temperature edit is still untouched.
+  await expect(page.getByRole('status', { name: 'Temperature' })).toHaveText('0.80');
+  await expect(page.getByText('Unsaved', { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+
+  // 2. Chat prompt selector switches Default -> Preset -> Custom -> Default and persists across reload.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/chat/c1');
+  const promptBtn = page.locator('.prompt-trigger');
+  await expect(promptBtn).toHaveText('Prompt');
+  await expect(promptBtn.locator('i.live')).toHaveCount(0);
+
+  await promptBtn.click();
+  const promptMenu = page.getByRole('menu', { name: 'Conversation prompt' });
+  await expect(promptMenu).toBeVisible();
+  await expect(promptMenu.getByRole('link', { name: 'Manage presets' })).toHaveAttribute('href', '/settings#presets');
+  const clearance = await page.evaluate(() => {
+    const pop = document.querySelector('.prompt-popover')!.getBoundingClientRect();
+    const box = document.querySelector('.composer')!.getBoundingClientRect();
+    return pop.bottom <= box.top;
+  });
+  expect(clearance).toBe(true);
+
+  await promptMenu.getByRole('menuitem', { name: 'Code reviewer' }).click();
+  await expect(promptBtn).toHaveText('Code reviewer');
+  await expect(promptBtn.locator('i.live')).toHaveCount(1);
+  expect(patchBodies.at(-1)).toEqual({ prompt_preset_id: 'p-review' });
+
+  await page.reload();
+  await expect(page.locator('.prompt-trigger')).toHaveText('Code reviewer');
+
+  // Switch to Custom prompt inside popover and persist across reload.
+  await page.locator('.prompt-trigger').click();
+  await page.getByRole('menuitem', { name: 'Custom...' }).click();
+  await page.getByRole('textbox', { name: 'Custom system prompt' }).fill('Respond in 3 bullets max.');
+  await page.locator('.custom-prompt-editor').getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.locator('.prompt-trigger')).toHaveText('Custom');
+  expect(patchBodies.at(-1)).toEqual({ system_prompt: 'Respond in 3 bullets max.' });
+
+  await page.reload();
+  await expect(page.locator('.prompt-trigger')).toHaveText('Custom');
+
+  // Clear back to Default.
+  await page.locator('.prompt-trigger').click();
+  await page.getByRole('menuitem', { name: 'Default' }).click();
+  await expect(page.locator('.prompt-trigger')).toHaveText('Prompt');
+  expect(patchBodies.at(-1)).toEqual({ prompt_preset_id: null, system_prompt: null });
+
+  // Narrow viewport keeps composer and popover inside 390px with zero overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('.prompt-trigger').click();
+  await expect(page.getByRole('menu', { name: 'Conversation prompt' })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+
+  // 3. Unsaved empty /chat carries pending preset selection into POST /api/conversations on first Send.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  for (const key of Object.keys(chats)) delete chats[key];
+  settings.active_conversation_id = null;
+  await page.goto('/chat');
+  await expect(page.locator('.prompt-trigger')).toHaveText('Prompt');
+  await page.locator('.prompt-trigger').click();
+  await page.getByRole('menuitem', { name: 'Plain writer' }).click();
+  await expect(page.locator('.prompt-trigger')).toHaveText('Plain writer');
+  await page.getByRole('textbox', { name: 'Message' }).fill('Hello preset world');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('Acknowledged.')).toBeVisible();
+  expect(createBodies.at(-1)).toEqual({ prompt_preset_id: 'p-1' });
+  await expect(page.locator('.prompt-trigger')).toHaveText('Plain writer');
+
+  // Delete preset on Settings and confirm it disappears.
+  await page.goto('/settings');
+  await presetsCard.getByRole('button', { name: /Plain writer/ }).click();
+  await presetsCard.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(presetsCard.getByRole('button', { name: /Plain writer/ })).toHaveCount(0);
+});

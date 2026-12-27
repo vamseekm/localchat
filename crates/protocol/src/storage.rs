@@ -6,6 +6,9 @@ use crate::{chat::Role, research::WebSource, validate};
 /// Default title assigned to new untitled conversations.
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New chat";
 
+/// Maximum character length allowed for a prompt preset name (`80` characters).
+pub const PROMPT_PRESET_NAME_MAX_CHARS: usize = 80;
+
 /// Minimum allowed idle auto-unload timeout in minutes (`1`, inclusive).
 pub const IDLE_UNLOAD_MINUTES_MIN: u32 = 1;
 
@@ -205,13 +208,47 @@ pub struct StoredMessage {
     pub created_at: i64,
 }
 
-/// Full persisted conversation with ordered messages returned by `GET /api/conversations/{id}` and
-/// `POST /api/conversations`.
+/// Persisted reusable system prompt preset returned by `/api/prompt-presets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptPreset {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Request body accepted by `POST /api/prompt-presets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct CreatePromptPresetRequest {
+    #[garde(custom(validate::preset_name))]
+    pub name: String,
+    #[garde(custom(validate::non_blank))]
+    pub prompt: String,
+}
+
+/// Partial update payload accepted by `PATCH /api/prompt-presets/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct UpdatePromptPresetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_preset_name))]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_non_blank))]
+    pub prompt: Option<String>,
+}
+
+/// Full persisted conversation with ordered messages returned by `GET /api/conversations/{id}`,
+/// `POST /api/conversations`, and `PATCH /api/conversations/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
     pub title: String,
     pub weight_id: Option<String>,
+    #[serde(default)]
+    pub prompt_preset_id: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub messages: Vec<StoredMessage>,
@@ -223,13 +260,37 @@ pub struct CreateConversationRequest {
     #[serde(default)]
     #[garde(skip)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_non_blank))]
+    pub prompt_preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub system_prompt: Option<String>,
 }
 
-/// Request body accepted by `PATCH /api/conversations/{id}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+/// Partial update payload accepted by `PATCH /api/conversations/{id}`.
+///
+/// Nullable prompt fields distinguish an omitted key (`None`, preserve current value) from an
+/// explicit `null` (`Some(None)`, clear to Default) and a string value (`Some(Some(...))`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate)]
 pub struct UpdateConversationRequest {
-    #[garde(custom(validate::non_blank))]
-    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_non_blank))]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[garde(custom(validate::optional_double_non_blank))]
+    pub prompt_preset_id: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[garde(skip)]
+    pub system_prompt: Option<Option<String>>,
 }
 
 /// Request body accepted by `POST /api/conversations/{id}/messages`.

@@ -9,7 +9,13 @@
     type ShellSlots
   } from '$lib/shared/shell';
   import { readReply } from '$lib/chat/protocol.js';
-  import { ordered } from '$lib/settings/editor.js';
+  import {
+    conversationPromptBody,
+    ordered,
+    resolvePromptDisplay,
+    sortPromptPresets
+  } from '$lib/settings/editor.js';
+  import type { PromptPreset } from '$lib/settings/types';
   import { act, catalog, pending as weightPending, unloadActive } from '$lib/weights/monitor';
   import { bytes } from '$lib/weights/format.js';
   import type { Variant } from '$lib/weights/types';
@@ -19,7 +25,11 @@
   type WebSource = { title: string; url: string; snippet?: string };
   type ResearchStatus = { phase: string; detail: string };
   type Message = { id?: number; role: 'user' | 'assistant'; content: string; sources?: WebSource[] };
-  type Conversation = Summary & { messages: Message[] };
+  type Conversation = Summary & {
+    prompt_preset_id?: string | null;
+    system_prompt?: string | null;
+    messages: Message[];
+  };
   type Settings = {
     active_conversation_id: string | null;
     enable_thinking: boolean;
@@ -54,14 +64,23 @@
   let awayFromBottom = $state(false);
   let weightsMenuOpen = $state(false);
   let unloading = $state(false);
+  let presets = $state<PromptPreset[]>([]);
+  let promptPresetId = $state<string | null>(null);
+  let customSystemPrompt = $state<string | null>(null);
+  let promptMenuOpen = $state(false);
+  let customPromptOpen = $state(false);
+  let customPromptDraft = $state('');
+  let savingPrompt = $state(false);
   let editingIndex = $state<number | null>(null);
   let editDraft = $state('');
 
   let prompt = $state<HTMLTextAreaElement>();
+  let customPromptInput = $state<HTMLTextAreaElement>();
   let editTextarea = $state<HTMLTextAreaElement>();
   let thread = $state<HTMLElement>();
   let renameInput = $state<HTMLInputElement>();
   let weightsMenuRef = $state<HTMLElement>();
+  let promptMenuRef = $state<HTMLElement>();
   let session = new AbortController();
   let stream: AbortController | undefined;
   let creation: { action: 'new' | 'send'; key: string } | undefined;
@@ -96,6 +115,20 @@
   let healthError = $derived(health?.status === 'failed' ? (health.error ?? '') : '');
   let emptyCanvas = $derived(
     !messages.length && phase !== 'loading' && phase !== 'failed' && !error && !healthError
+  );
+  let promptDisplay = $derived(
+    resolvePromptDisplay(
+      { prompt_preset_id: promptPresetId, system_prompt: customSystemPrompt },
+      presets
+    )
+  );
+  let promptDisabled = $derived(
+    savingPrompt ||
+      phase === 'loading' ||
+      phase === 'preparing' ||
+      phase === 'streaming' ||
+      phase === 'failed' ||
+      phase === 'saving'
   );
 
   $effect(() => {
@@ -160,6 +193,8 @@
     stream?.abort();
     stream = undefined;
     weightsMenuOpen = false;
+    promptMenuOpen = false;
+    customPromptOpen = false;
     editingIndex = null;
     editDraft = '';
   }
@@ -190,14 +225,19 @@
     savingWebSearch = false;
     researchStatus = null;
     savingAuto = false;
+    savingPrompt = false;
     unloading = false;
     awayFromBottom = false;
     try {
-      const [settings] = await Promise.all([
+      const [settings, loadedPresets] = await Promise.all([
         ordered(() => json<Settings>('/api/settings', { signal })),
+        requestJson<PromptPreset[]>('/api/prompt-presets', { signal })
+          .then(list => (Array.isArray(list) ? sortPromptPresets(list) : []))
+          .catch(() => [] as PromptPreset[]),
         refresh(signal)
       ]);
       if (signal.aborted) return;
+      presets = loadedPresets;
       think = settings.enable_thinking;
       webSearch = settings.enable_web_search ?? true;
       autoRun = settings.enable_python ?? true;
@@ -213,11 +253,19 @@
       id = key;
       if (detail) {
         messages = detail.messages;
+        promptPresetId = detail.prompt_preset_id ?? null;
+        customSystemPrompt = detail.system_prompt ?? null;
         if (!requested) replaceState('/chat/' + encodeURIComponent(key), {});
         if (requested || settings.active_conversation_id !== key) await select(key, signal, 'navigate');
-      } else if (requested) {
-        replaceState('/chat', {});
-        error = 'Conversation not found.';
+      } else {
+        if (retryDestination === undefined || key !== retryDestination) {
+          promptPresetId = null;
+          customSystemPrompt = null;
+        }
+        if (requested) {
+          replaceState('/chat', {});
+          error = 'Conversation not found.';
+        }
       }
       if (!signal.aborted) {
         const forkedDraft = pendingForkDraft?.id === key ? pendingForkDraft.content : undefined;
@@ -286,11 +334,74 @@
     if (creation?.action !== action) {
       creation = { action, key: randomKey() };
     }
+    const body =
+      action === 'send'
+        ? conversationPromptBody(
+            { prompt_preset_id: promptPresetId, system_prompt: customSystemPrompt },
+            'create'
+          )
+        : {};
     const conv = await json<Conversation>('/api/conversations', {
-      method: 'POST', headers: { 'Idempotency-Key': creation.key }, body: {}, signal
+      method: 'POST', headers: { 'Idempotency-Key': creation.key }, body, signal
     });
     if (!signal.aborted) creation = undefined;
     return conv;
+  }
+
+  /** Apply Default, a saved preset, or a custom system prompt to the active or pending chat. */
+  async function applyConversationPrompt(next: {
+    prompt_preset_id: string | null;
+    system_prompt: string | null;
+  }) {
+    if (promptDisabled) return;
+    const normalizedPresetId = next.prompt_preset_id?.trim() || null;
+    const normalizedCustom = normalizedPresetId ? null : (next.system_prompt?.trim() || null);
+    if (!id) {
+      promptPresetId = normalizedPresetId;
+      customSystemPrompt = normalizedCustom;
+      promptMenuOpen = false;
+      customPromptOpen = false;
+      if (editingIndex !== null) editTextarea?.focus();
+      else prompt?.focus();
+      return;
+    }
+
+    const { signal } = session;
+    savingPrompt = true;
+    error = '';
+    try {
+      const updated = await json<Conversation>(path(), {
+        method: 'PATCH',
+        body: conversationPromptBody(
+          { prompt_preset_id: normalizedPresetId, system_prompt: normalizedCustom },
+          'patch'
+        ),
+        signal
+      });
+      if (signal.aborted) return;
+      promptPresetId = updated.prompt_preset_id ?? null;
+      customSystemPrompt = updated.system_prompt ?? null;
+      promptMenuOpen = false;
+      customPromptOpen = false;
+      void refresh(signal).catch(() => {});
+      if (editingIndex !== null) editTextarea?.focus();
+      else prompt?.focus();
+    } catch (e) {
+      if (!signal.aborted) error = String(e);
+    } finally {
+      if (!signal.aborted) savingPrompt = false;
+    }
+  }
+
+  /** Toggle the inline custom prompt textarea inside the prompt popover. */
+  async function toggleCustomPromptEditor() {
+    if (promptDisabled) return;
+    customPromptOpen = !customPromptOpen;
+    if (customPromptOpen) {
+      customPromptDraft = customSystemPrompt ?? '';
+      await tick();
+      customPromptInput?.focus();
+    }
   }
 
   /** Fork the active thread from `message`, prefilling the composer when forking a user prompt. */
@@ -300,6 +411,7 @@
       savingThink ||
       savingWebSearch ||
       savingAuto ||
+      savingPrompt ||
       !id ||
       message.id === undefined
     ) {
@@ -313,6 +425,8 @@
     phase = 'saving';
     error = '';
     weightsMenuOpen = false;
+    promptMenuOpen = false;
+    customPromptOpen = false;
     editingIndex = null;
     editDraft = '';
     try {
@@ -350,6 +464,8 @@
     }
     phase = 'saving';
     error = '';
+    promptMenuOpen = false;
+    customPromptOpen = false;
     editingIndex = null;
     editDraft = '';
     try {
@@ -484,7 +600,7 @@
 
   /** Open the Option A inline edit card for a persisted user turn. */
   async function startEdit(index: number) {
-    if (phase !== 'idle' || savingThink || savingWebSearch || savingAuto) return;
+    if (phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt) return;
     const target = messages[index];
     if (!target || target.role !== 'user' || target.id === undefined) return;
     editingIndex = index;
@@ -565,7 +681,7 @@
   /** Show the user turn immediately and accept tokens only for this session. */
   async function send() {
     const content = draft.trim();
-    if (!content || phase !== 'idle' || savingThink || savingWebSearch || savingAuto) return;
+    if (!content || phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt) return;
     const { signal } = session;
     const reply = new AbortController();
     const previousLastId = messages.at(-1)?.id;
@@ -574,6 +690,8 @@
     error = '';
     researchStatus = null;
     weightsMenuOpen = false;
+    promptMenuOpen = false;
+    customPromptOpen = false;
     editingIndex = null;
     editDraft = '';
     try {
@@ -581,6 +699,8 @@
         const conv = await create('send', reply.signal);
         if (reply.signal.aborted) return;
         id = conv.id;
+        promptPresetId = conv.prompt_preset_id ?? null;
+        customSystemPrompt = conv.system_prompt ?? null;
         rows = [conv, ...rows.filter(row => row.id !== conv.id)];
         replaceState('/chat/' + encodeURIComponent(id), {});
       }
@@ -622,6 +742,7 @@
       savingThink ||
       savingWebSearch ||
       savingAuto ||
+      savingPrompt ||
       !id ||
       lastIndex < 1 ||
       messages[lastIndex]?.role !== 'assistant' ||
@@ -639,6 +760,8 @@
     error = '';
     researchStatus = null;
     weightsMenuOpen = false;
+    promptMenuOpen = false;
+    customPromptOpen = false;
     editingIndex = null;
     editDraft = '';
     try {
@@ -688,6 +811,7 @@
       savingThink ||
       savingWebSearch ||
       savingAuto ||
+      savingPrompt ||
       !id ||
       editingIndex !== targetIndex ||
       !target ||
@@ -707,6 +831,8 @@
     error = '';
     researchStatus = null;
     weightsMenuOpen = false;
+    promptMenuOpen = false;
+    customPromptOpen = false;
     try {
       await select(id, reply.signal, 'send');
       if (reply.signal.aborted) return;
@@ -767,10 +893,16 @@
     }
   }
 
-  /** Close the weights switcher or cancel inline edit on Escape without blocking other keys. */
+  /** Close open popovers or cancel inline edit on Escape without blocking other keys. */
   function handleWindowKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
-    if (weightsMenuOpen) {
+    if (promptMenuOpen) {
+      event.preventDefault();
+      promptMenuOpen = false;
+      customPromptOpen = false;
+      if (editingIndex !== null) editTextarea?.focus();
+      else prompt?.focus();
+    } else if (weightsMenuOpen) {
       event.preventDefault();
       weightsMenuOpen = false;
       if (editingIndex !== null) editTextarea?.focus();
@@ -782,8 +914,13 @@
   }
 
   function handleWindowClick(event: MouseEvent) {
-    if (weightsMenuOpen && weightsMenuRef && !weightsMenuRef.contains(event.target as Node)) {
+    const target = event.target as Node;
+    if (weightsMenuOpen && weightsMenuRef && !weightsMenuRef.contains(target)) {
       weightsMenuOpen = false;
+    }
+    if (promptMenuOpen && promptMenuRef && !promptMenuRef.contains(target)) {
+      promptMenuOpen = false;
+      customPromptOpen = false;
     }
   }
 </script>
@@ -966,6 +1103,133 @@
         >
           <i class:live={autoRun}></i>Python
         </button>
+
+        <div class="prompt-menu" bind:this={promptMenuRef}>
+          <button
+            type="button"
+            class="prompt-trigger"
+            class:active={promptDisplay.mode !== 'default'}
+            class:open={promptMenuOpen}
+            aria-haspopup="menu"
+            aria-expanded={promptMenuOpen}
+            disabled={promptDisabled}
+            onclick={e => {
+              e.stopPropagation();
+              weightsMenuOpen = false;
+              promptMenuOpen = !promptMenuOpen;
+              if (!promptMenuOpen) customPromptOpen = false;
+            }}
+          >
+            {#if promptDisplay.mode !== 'default'}<i class="live"></i>{/if}
+            <span>{promptDisplay.label}</span>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" />
+            </svg>
+          </button>
+
+          {#if promptMenuOpen}
+            <div class="prompt-popover" role="menu" aria-label="Conversation prompt">
+              <div class="prompt-list">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="pop-item"
+                  class:active={promptDisplay.mode === 'default'}
+                  disabled={promptDisabled}
+                  onclick={() => void applyConversationPrompt({ prompt_preset_id: null, system_prompt: null })}
+                >
+                  <i class:live={promptDisplay.mode === 'default'}></i>
+                  <span class="pop-name">Default</span>
+                </button>
+                {#each presets as preset (preset.id)}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="pop-item"
+                    class:active={promptDisplay.mode === 'preset' && promptDisplay.presetId === preset.id}
+                    disabled={promptDisabled}
+                    onclick={() => void applyConversationPrompt({ prompt_preset_id: preset.id, system_prompt: null })}
+                  >
+                    <i class:live={promptDisplay.mode === 'preset' && promptDisplay.presetId === preset.id}></i>
+                    <span class="pop-name">{preset.name}</span>
+                  </button>
+                {/each}
+              </div>
+
+              <div class="pop-divider"></div>
+
+              <button
+                type="button"
+                role="menuitem"
+                class="pop-item"
+                class:active={promptDisplay.mode === 'custom' || customPromptOpen}
+                disabled={promptDisabled}
+                onclick={() => void toggleCustomPromptEditor()}
+              >
+                <i class:live={promptDisplay.mode === 'custom'}></i>
+                <span class="pop-name">Custom...</span>
+              </button>
+
+              {#if customPromptOpen}
+                <form
+                  class="custom-prompt-editor"
+                  onsubmit={e => {
+                    e.preventDefault();
+                    void applyConversationPrompt({ prompt_preset_id: null, system_prompt: customPromptDraft });
+                  }}
+                >
+                  <textarea
+                    aria-label="Custom system prompt"
+                    placeholder="System prompt..."
+                    rows="3"
+                    disabled={promptDisabled}
+                    bind:this={customPromptInput}
+                    bind:value={customPromptDraft}
+                    onkeydown={e => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        customPromptOpen = false;
+                        promptMenuOpen = false;
+                        if (editingIndex !== null) editTextarea?.focus();
+                        else prompt?.focus();
+                      } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        void applyConversationPrompt({ prompt_preset_id: null, system_prompt: customPromptDraft });
+                      }
+                    }}
+                  ></textarea>
+                  <div class="custom-prompt-actions">
+                    <button
+                      type="button"
+                      class="pop-btn"
+                      disabled={promptDisabled}
+                      onclick={() => { customPromptOpen = false; }}
+                    >Cancel</button>
+                    <button
+                      type="submit"
+                      class="pop-btn primary"
+                      disabled={promptDisabled}
+                    >Save</button>
+                  </div>
+                </form>
+              {/if}
+
+              <div class="pop-footer spaced">
+                <a
+                  class="pop-link"
+                  href="/settings#presets"
+                  onclick={() => { promptMenuOpen = false; customPromptOpen = false; }}
+                >
+                  Manage presets
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M6 3.5 10.5 8 6 12.5" />
+                  </svg>
+                </a>
+              </div>
+            </div>
+          {/if}
+        </div>
       </div>
 
       <div class="composer-right">
@@ -977,7 +1241,12 @@
               class:open={weightsMenuOpen}
               aria-haspopup="menu"
               aria-expanded={weightsMenuOpen}
-              onclick={e => { e.stopPropagation(); weightsMenuOpen = !weightsMenuOpen; }}
+              onclick={e => {
+                e.stopPropagation();
+                promptMenuOpen = false;
+                customPromptOpen = false;
+                weightsMenuOpen = !weightsMenuOpen;
+              }}
             >
               <i class:live={health?.status === 'ready'}></i>
               <span>{weightsLabel}</span>
@@ -1035,7 +1304,7 @@
           <button
             type="button"
             class="send"
-            disabled={!draft.trim() || phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
+            disabled={!draft.trim() || phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt}
             onclick={send}
           >
             Send
@@ -1102,7 +1371,7 @@
                   <button
                     type="button"
                     class="send"
-                    disabled={!editDraft.trim() || phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
+                    disabled={!editDraft.trim() || phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt}
                     onclick={() => void editAndResend(i)}
                   >
                     Send
@@ -1120,7 +1389,7 @@
                     type="button"
                     class="copy-btn"
                     aria-label="Edit message"
-                    disabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || message.id === undefined}
+                    disabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt || message.id === undefined}
                     onclick={() => void startEdit(i)}
                   >
                     {@render editIcon()}
@@ -1130,7 +1399,7 @@
                     type="button"
                     class="copy-btn"
                     aria-label="Fork from message"
-                    disabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || message.id === undefined}
+                    disabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt || message.id === undefined}
                     onclick={() => void forkFrom(message)}
                   >
                     {@render forkIcon()}
@@ -1147,10 +1416,10 @@
                 sources={message.sources}
                 researchStatus={phase === 'streaming' && i === messages.length - 1 ? researchStatus : null}
                 canRegenerate={i === messages.length - 1 && i > 0 && messages[i - 1]?.role === 'user'}
-                regenerateDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
+                regenerateDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt}
                 onRegenerate={regenerate}
                 canFork={message.id !== undefined}
-                forkDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
+                forkDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt}
                 onFork={() => void forkFrom(message)}
               />
             </div>
@@ -1502,9 +1771,9 @@
   textarea:focus-visible { outline: none; }
 
   .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .composer-left { display: flex; align-items: center; gap: 4px; flex: none; }
+  .composer-left { display: flex; align-items: center; gap: 4px; flex: none; min-width: 0; }
   .composer-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .think, .stop, .send, .weights-trigger {
+  .think, .stop, .send, .weights-trigger, .prompt-trigger {
     border: 0;
     border-radius: var(--control-radius);
     font-size: var(--text-meta);
@@ -1524,6 +1793,102 @@
     box-shadow: var(--shadow-inset-sm);
   }
   .think:disabled { opacity: 0.45; cursor: default; }
+
+  .prompt-menu { min-width: 0; }
+  .prompt-trigger {
+    height: 32px;
+    padding: 0 10px;
+    background: transparent;
+    color: var(--muted);
+    max-width: 164px;
+  }
+  .prompt-trigger span { overflow: hidden; text-overflow: ellipsis; }
+  .prompt-trigger:hover:enabled { background: var(--elevated); color: var(--text); }
+  .prompt-trigger.active,
+  .prompt-trigger.active:hover:enabled,
+  .prompt-trigger.open,
+  .prompt-trigger.open:hover:enabled {
+    background: var(--surface-inset);
+    color: var(--text);
+    box-shadow: var(--shadow-inset-sm);
+  }
+  .prompt-trigger:disabled { opacity: 0.45; cursor: default; }
+
+  .prompt-popover {
+    position: absolute;
+    left: 0;
+    bottom: calc(100% + 8px);
+    width: 296px;
+    max-width: calc(100vw - 32px);
+    background: var(--surface);
+    border-radius: var(--card-radius);
+    box-shadow: var(--shadow-raise-lg), 0 14px 36px rgba(0, 0, 0, 0.55);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    z-index: 15;
+  }
+  .prompt-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 200px;
+    overflow: auto;
+  }
+  .pop-divider {
+    height: 1px;
+    background: var(--hairline);
+    margin: 4px 0;
+  }
+  .custom-prompt-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 6px 4px 2px;
+  }
+  .custom-prompt-editor textarea {
+    width: 100%;
+    min-height: 76px;
+    max-height: 160px;
+    padding: 9px 11px;
+    border-radius: var(--control-radius);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-md);
+    font-size: var(--text-meta);
+    line-height: 1.5;
+  }
+  .custom-prompt-editor textarea:focus-visible {
+    outline: none;
+    box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus);
+  }
+  .custom-prompt-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .pop-btn {
+    height: 30px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--elevated);
+    color: var(--text);
+    box-shadow: var(--shadow-raise-md);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .pop-btn:hover:enabled { background: var(--selected); }
+  .pop-btn.primary {
+    background: var(--text);
+    color: var(--on-primary);
+    font-weight: 700;
+    box-shadow: var(--shadow-primary);
+  }
+  .pop-btn.primary:hover:enabled { background: #ffffff; }
+  .pop-btn:disabled { opacity: 0.45; cursor: default; }
 
   .weights-menu { min-width: 0; }
   .weights-trigger {
@@ -1621,6 +1986,9 @@
     .composer-bar { flex-wrap: wrap; row-gap: 8px; }
     .composer-left { flex: 1 0 100%; }
     .composer-right { flex: 1 0 100%; justify-content: flex-end; }
+    .think { padding: 0 9px; gap: 6px; }
+    .prompt-trigger { max-width: 118px; padding: 0 9px; gap: 6px; }
+    .prompt-popover { left: 0; right: 0; width: auto; max-width: none; }
     .weights-menu { max-width: calc(100% - 88px); }
     .weights-trigger { max-width: 100%; }
   }

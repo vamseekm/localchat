@@ -1,13 +1,22 @@
-<!-- Settings manages weights lifecycle defaults, generation defaults, and read-only storage info. -->
+<!-- Settings manages weights lifecycle defaults, generation defaults, prompt presets, and read-only storage info. -->
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { requestJson } from '$lib/shared/api.js';
   import { copyText } from '$lib/shared/clipboard';
-  import { defaults, idleUnloadOptions, ordered, step } from '$lib/settings/editor.js';
-  import type { Settings } from '$lib/settings/types';
+  import {
+    PROMPT_PRESET_NAME_MAX,
+    defaults,
+    idleUnloadOptions,
+    ordered,
+    promptExcerpt,
+    sortPromptPresets,
+    step
+  } from '$lib/settings/editor.js';
+  import type { PromptPreset, Settings } from '$lib/settings/types';
 
   type Toggle = 'auto_load_last_weights' | 'enable_thinking' | 'enable_web_search' | 'enable_python';
   type Weight = { name: string; variants: { id: string; quantization: string; download: { state: string } }[] };
+  const NEW_PRESET_ID = '__new__';
   const ranges = [
     { field: 'temperature', label: 'Temperature', min: 0, max: 2, inc: 0.1 },
     { field: 'top_p', label: 'Top-p', min: 0.1, max: 1, inc: 0.05 }
@@ -21,6 +30,15 @@
   let error = $state('');
   let copiedPath = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
+
+  let presets = $state<PromptPreset[]>([]);
+  let presetsStatus = $state<'loading' | 'ready' | 'failed'>('loading');
+  let presetsError = $state('');
+  let presetBusy = $state(false);
+  let expandedPresetId = $state<string | null>(null);
+  let presetName = $state('');
+  let presetPrompt = $state('');
+  let presetNameInput = $state<HTMLInputElement>();
 
   let busy = $derived(!stored || status === 'saving');
   let active = $derived.by(() => {
@@ -68,9 +86,117 @@
     }
   }
 
+  /** Fetch reusable prompt presets independently from the Generation form state. */
+  async function loadPresets(signal?: AbortSignal) {
+    presetsStatus = 'loading';
+    presetsError = '';
+    try {
+      const response = await requestJson<PromptPreset[]>('/api/prompt-presets', { signal });
+      if (signal?.aborted) return;
+      presets = Array.isArray(response) ? sortPromptPresets(response) : [];
+      presetsStatus = 'ready';
+    } catch (cause) {
+      if (signal?.aborted) return;
+      presetsError = String(cause);
+      presetsStatus = 'failed';
+    }
+  }
+
+  /** Open the inline editor for creating a new reusable preset. */
+  async function openNewPreset() {
+    if (presetBusy) return;
+    expandedPresetId = NEW_PRESET_ID;
+    presetName = '';
+    presetPrompt = '';
+    presetsError = '';
+    await tick();
+    presetNameInput?.focus();
+  }
+
+  /** Expand an existing preset row in place or collapse it if already open. */
+  async function togglePresetRow(preset: PromptPreset) {
+    if (presetBusy) return;
+    if (expandedPresetId === preset.id) {
+      expandedPresetId = null;
+      presetsError = '';
+      return;
+    }
+    expandedPresetId = preset.id;
+    presetName = preset.name;
+    presetPrompt = preset.prompt;
+    presetsError = '';
+    await tick();
+    presetNameInput?.focus();
+  }
+
+  /** Close the active preset editor without touching unsaved Generation edits. */
+  function cancelPresetEditor() {
+    if (presetBusy) return;
+    expandedPresetId = null;
+    presetName = '';
+    presetPrompt = '';
+    presetsError = '';
+  }
+
+  /** Create or update the active inline preset without disturbing Generation form state. */
+  async function savePreset() {
+    const trimmedName = presetName.trim();
+    const trimmedPrompt = presetPrompt.trim();
+    if (presetBusy || !expandedPresetId || !trimmedName || !trimmedPrompt) return;
+    const targetId = expandedPresetId;
+    presetBusy = true;
+    presetsError = '';
+    try {
+      if (targetId === NEW_PRESET_ID) {
+        const created = await requestJson<PromptPreset>('/api/prompt-presets', {
+          method: 'POST',
+          body: { name: trimmedName, prompt: trimmedPrompt }
+        });
+        if (!created) throw new Error('Empty preset response');
+        presets = sortPromptPresets([...presets, created]);
+      } else {
+        const updated = await requestJson<PromptPreset>(
+          `/api/prompt-presets/${encodeURIComponent(targetId)}`,
+          { method: 'PATCH', body: { name: trimmedName, prompt: trimmedPrompt } }
+        );
+        if (!updated) throw new Error('Empty preset response');
+        presets = sortPromptPresets(presets.map(item => (item.id === updated.id ? updated : item)));
+      }
+      expandedPresetId = null;
+      presetName = '';
+      presetPrompt = '';
+      presetsStatus = 'ready';
+    } catch (cause) {
+      presetsError = String(cause);
+    } finally {
+      presetBusy = false;
+    }
+  }
+
+  /** Soft-delete an active prompt preset and remove it from the list. */
+  async function deletePreset(id: string) {
+    if (presetBusy) return;
+    presetBusy = true;
+    presetsError = '';
+    try {
+      await requestJson(`/api/prompt-presets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      presets = presets.filter(item => item.id !== id);
+      if (expandedPresetId === id) {
+        expandedPresetId = null;
+        presetName = '';
+        presetPrompt = '';
+      }
+    } catch (cause) {
+      presetsError = String(cause);
+    } finally {
+      presetBusy = false;
+    }
+  }
+
   onMount(() => {
     const controller = new AbortController();
     read();
+    void loadPresets(controller.signal);
     requestJson<{ weights: Weight[] }>('/api/weights', { signal: controller.signal })
       .then(response => { catalog = response?.weights ?? []; })
       .catch(() => {}); // Use the saved ID when the catalog is unavailable.
@@ -177,6 +303,72 @@
     copyTimer = setTimeout(() => { copiedPath = false; }, 1500);
   }
 </script>
+
+{#snippet presetEditor(deleteId?: string)}
+  <form
+    class="preset-editor"
+    onsubmit={event => { event.preventDefault(); void savePreset(); }}
+  >
+    <label class="prompt-field">
+      Name
+      <input
+        type="text"
+        maxlength={PROMPT_PRESET_NAME_MAX}
+        placeholder="Preset name..."
+        disabled={presetBusy}
+        bind:this={presetNameInput}
+        bind:value={presetName}
+        onkeydown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            cancelPresetEditor();
+          }
+        }}
+      />
+    </label>
+    <label class="prompt-field">
+      Prompt
+      <textarea
+        placeholder="System prompt..."
+        rows="3"
+        disabled={presetBusy}
+        bind:value={presetPrompt}
+        onkeydown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            cancelPresetEditor();
+          } else if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+            event.preventDefault();
+            void savePreset();
+          }
+        }}
+      ></textarea>
+    </label>
+    <div class="preset-editor-actions">
+      <div class="actions">
+        <button
+          type="submit"
+          class="primary s-btn"
+          disabled={presetBusy || !presetName.trim() || !presetPrompt.trim()}
+        >Save</button>
+        <button
+          type="button"
+          class="s-btn"
+          disabled={presetBusy}
+          onclick={cancelPresetEditor}
+        >Cancel</button>
+      </div>
+      {#if deleteId}
+        <button
+          type="button"
+          class="quiet-btn s-btn"
+          disabled={presetBusy}
+          onclick={() => void deletePreset(deleteId)}
+        >Delete</button>
+      {/if}
+    </div>
+  </form>
+{/snippet}
 
 {#snippet toggle(field: Toggle, label: string)}
   <div class="row">
@@ -297,6 +489,69 @@
     </div>
   </form>
 
+  <section id="presets" aria-label="Prompt presets">
+    <div class="row">
+      <h2>Prompt presets</h2>
+      <button
+        type="button"
+        class="s-btn"
+        disabled={presetBusy || presetsStatus === 'loading'}
+        onclick={openNewPreset}
+      >+ New preset</button>
+    </div>
+
+    {#if presetsError}
+      <div class="preset-alert" role="alert">
+        <span>{presetsError}</span>
+        {#if presetsStatus === 'failed'}
+          <button type="button" class="s-btn" onclick={() => void loadPresets()}>Retry</button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if expandedPresetId === NEW_PRESET_ID || presets.length > 0}
+      <div class="preset-list">
+        {#if expandedPresetId === NEW_PRESET_ID}
+          {@render presetEditor()}
+        {/if}
+
+        {#each presets as preset (preset.id)}
+          <div class="preset-item" class:expanded={expandedPresetId === preset.id}>
+            <button
+              type="button"
+              class="preset-row-btn"
+              aria-expanded={expandedPresetId === preset.id}
+              disabled={presetBusy}
+              onclick={() => void togglePresetRow(preset)}
+            >
+              <span class="preset-name">{preset.name}</span>
+              <span class="preset-excerpt">{promptExcerpt(preset.prompt)}</span>
+              <svg
+                class="preset-chevron"
+                class:open={expandedPresetId === preset.id}
+                width="13"
+                height="13"
+                viewBox="0 0 12 12"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M3 4.5 6 7.5 9 4.5" />
+              </svg>
+            </button>
+
+            {#if expandedPresetId === preset.id}
+              {@render presetEditor(preset.id)}
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
   <section aria-label="Storage">
     <h2>Storage</h2>
     <div class="row storage">
@@ -323,7 +578,7 @@
   h1, h2 { margin: 0; }
   h1 { font-size: var(--text-title); font-weight: 700; letter-spacing: -0.025em; margin-bottom: 2px; }
   h2 { font-size: var(--text-heading); font-weight: 700; letter-spacing: -0.015em; }
-  section, form {
+  .page > section, .page > form {
     min-width: 0;
     display: grid;
     gap: 16px;
@@ -372,6 +627,124 @@
   }
   textarea::placeholder { color: var(--muted); }
   textarea:focus-visible { outline: none; box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus); }
+
+  #presets { scroll-margin-top: 20px; }
+  .s-btn { white-space: nowrap; flex: none; }
+  .preset-alert {
+    background: var(--surface-inset);
+    border-radius: var(--control-radius);
+    box-shadow: var(--shadow-inset-sm);
+    padding: 10px 12px;
+    font-size: var(--text-meta);
+  }
+  .preset-list {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+  .preset-item {
+    min-width: 0;
+    display: grid;
+    gap: 8px;
+  }
+  .preset-row-btn {
+    width: 100%;
+    min-width: 0;
+    height: auto;
+    min-height: 40px;
+    padding: 9px 12px;
+    display: grid;
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    text-align: left;
+    background: transparent;
+    box-shadow: none;
+    color: var(--text);
+    font-weight: 400;
+  }
+  .preset-row-btn:hover:enabled { background: var(--elevated); }
+  .preset-item.expanded .preset-row-btn,
+  .preset-item.expanded .preset-row-btn:hover:enabled {
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
+  }
+  .preset-name {
+    min-width: 0;
+    font-size: var(--text-body);
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .preset-excerpt {
+    min-width: 0;
+    font-size: var(--text-meta);
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .preset-chevron {
+    flex: none;
+    color: var(--muted);
+    transition: transform 0.14s ease;
+  }
+  .preset-chevron.open { transform: rotate(180deg); color: var(--text); }
+
+  .preset-editor {
+    display: grid;
+    min-width: 0;
+    padding: 14px;
+    gap: 12px;
+    border-radius: var(--control-radius);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-md);
+  }
+  .preset-editor .prompt-field { min-width: 0; }
+  .preset-editor input[type=text] {
+    width: 100%;
+    min-width: 0;
+    height: 36px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--surface);
+    color: var(--text);
+    font-size: var(--text-body);
+    font-weight: 400;
+    box-shadow: var(--shadow-inset-sm);
+  }
+  .preset-editor input[type=text]::placeholder { color: var(--muted); }
+  .preset-editor input[type=text]:focus-visible {
+    outline: none;
+    box-shadow: var(--shadow-inset-sm), inset 0 0 0 1px var(--hairline-focus);
+  }
+  .preset-editor textarea {
+    background: var(--surface);
+    box-shadow: var(--shadow-inset-sm);
+  }
+  .preset-editor textarea:focus-visible {
+    outline: none;
+    box-shadow: var(--shadow-inset-sm), inset 0 0 0 1px var(--hairline-focus);
+  }
+  .preset-editor-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .quiet-btn {
+    background: transparent;
+    color: var(--muted);
+    box-shadow: none;
+  }
+  .quiet-btn:hover:enabled {
+    background: var(--elevated);
+    color: var(--text);
+  }
 
   .ranges { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
   .slider-box {
@@ -507,6 +880,15 @@
 
   @media (width < 760px) {
     .page { padding: 14px 14px 32px; }
-    section, form { padding: 14px; }
+    .page > section, .page > form { padding: 14px; }
+    .preset-row-btn {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-rows: auto auto;
+      row-gap: 3px;
+      padding: 9px 10px;
+    }
+    .preset-name { grid-column: 1; grid-row: 1; }
+    .preset-excerpt { grid-column: 1; grid-row: 2; }
+    .preset-chevron { grid-column: 2; grid-row: 1 / span 2; }
   }
 </style>

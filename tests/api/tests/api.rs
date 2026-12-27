@@ -19,12 +19,12 @@ use futures::channel::mpsc::{self, UnboundedReceiver};
 use inference::{ActivityGuard, BoxFuture, InferenceEngine, UnloadError, WeightsTarget};
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus,
-    ForkConversationRequest, GenerationParams, HealthResponse, HubWeightFilesResponse,
-    HubWeightSearchResponse, RegenerateReplyRequest, ResearchPhase, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
-    UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightsFormat,
-    WeightsResponse, sse::decode_sse_data_line,
+    CreatePromptPresetRequest, DownloadHubWeightRequest, EditConversationMessageRequest,
+    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse,
+    HubWeightFilesResponse, HubWeightSearchResponse, PromptPreset, RegenerateReplyRequest,
+    ResearchPhase, Role, SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
+    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource, WeightDownloadState,
+    WeightHealthResponse, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
 use storage::Storage;
@@ -828,7 +828,7 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
     let create_resp = post_json_resp!(
         api,
         "/api/conversations",
-        &CreateConversationRequest { title: None }
+        &CreateConversationRequest::default()
     );
     assert_eq!(create_resp.status(), StatusCode::CREATED);
     let created: Conversation = create_resp.json().await.unwrap();
@@ -869,7 +869,8 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
         api,
         &conv_path,
         &UpdateConversationRequest {
-            title: "   ".to_string(),
+            title: Some("   ".to_string()),
+            ..Default::default()
         }
     );
     assert_eq!(blank_rename.status(), StatusCode::BAD_REQUEST);
@@ -887,7 +888,8 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
         api,
         &conv_path,
         &UpdateConversationRequest {
-            title: "WAL notes".to_string(),
+            title: Some("WAL notes".to_string()),
+            ..Default::default()
         }
     );
     assert_eq!(renamed.title, "WAL notes");
@@ -1561,7 +1563,7 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
     let conv_resp = post_json_resp!(
         api,
         "/api/conversations",
-        &CreateConversationRequest { title: None }
+        &CreateConversationRequest::default()
     );
     assert_eq!(conv_resp.status(), StatusCode::CREATED);
     let conv: Conversation = conv_resp.json().await.unwrap();
@@ -1639,7 +1641,7 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
     let conv_off_resp = post_json_resp!(
         api_off,
         "/api/conversations",
-        &CreateConversationRequest { title: None }
+        &CreateConversationRequest::default()
     );
     assert_eq!(conv_off_resp.status(), StatusCode::CREATED);
     let conv_off: Conversation = conv_off_resp.json().await.unwrap();
@@ -1677,7 +1679,7 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
     let conv_xml_resp = post_json_resp!(
         api_xml,
         "/api/conversations",
-        &CreateConversationRequest { title: None }
+        &CreateConversationRequest::default()
     );
     assert_eq!(conv_xml_resp.status(), StatusCode::CREATED);
     let conv_xml: Conversation = conv_xml_resp.json().await.unwrap();
@@ -3764,5 +3766,301 @@ async fn fork_endpoint_validates_clones_replays_keys_and_supports_independent_fo
         )
         .status(),
         StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn prompt_presets_and_conversation_system_prompt_resolution_end_to_end() {
+    let captured_params = Arc::new(Mutex::new(None));
+    let engine =
+        MockEngine::ready("Qwen3.5 0.8B (GGUF)").with_capture(Arc::clone(&captured_params));
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_engine(Arc::new(engine))
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+
+    // 1. Configure global default system prompt and verify initial empty preset list.
+    let _: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            system_prompt: Some(Some("Global default instruction.".to_string())),
+            ..Default::default()
+        }
+    );
+    let initial_presets: Vec<PromptPreset> = get_json!(api, "/api/prompt-presets");
+    assert!(initial_presets.is_empty());
+
+    // 2. Create, validate, conflict-check, and list presets.
+    let bad_preset = post_json_resp!(
+        api,
+        "/api/prompt-presets",
+        &CreatePromptPresetRequest {
+            name: "   ".to_string(),
+            prompt: "Valid".to_string(),
+        }
+    );
+    assert_eq!(bad_preset.status(), StatusCode::BAD_REQUEST);
+
+    let create_reviewer = post_json_resp!(
+        api,
+        "/api/prompt-presets",
+        &CreatePromptPresetRequest {
+            name: "Code reviewer".to_string(),
+            prompt: "Review for bugs first.".to_string(),
+        }
+    );
+    assert_eq!(create_reviewer.status(), StatusCode::CREATED);
+    let reviewer: PromptPreset = create_reviewer.json().await.unwrap();
+
+    let dup_reviewer = post_json_resp!(
+        api,
+        "/api/prompt-presets",
+        &CreatePromptPresetRequest {
+            name: "code reviewer".to_string(),
+            prompt: "Duplicate".to_string(),
+        }
+    );
+    assert_eq!(dup_reviewer.status(), StatusCode::CONFLICT);
+
+    let empty_patch = patch_json_resp!(
+        api,
+        &format!("/api/prompt-presets/{}", reviewer.id),
+        &UpdatePromptPresetRequest::default()
+    );
+    assert_eq!(empty_patch.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        api.delete_status("/api/prompt-presets/missing").await,
+        StatusCode::NOT_FOUND
+    );
+
+    // 3. Create conversation with initial preset, verify exclusivity and unknown preset rejections.
+    let both_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest {
+            prompt_preset_id: Some(reviewer.id.clone()),
+            system_prompt: Some("Custom".to_string()),
+            ..Default::default()
+        }
+    );
+    assert_eq!(both_resp.status(), StatusCode::BAD_REQUEST);
+
+    let unknown_preset_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest {
+            prompt_preset_id: Some("missing".to_string()),
+            ..Default::default()
+        }
+    );
+    assert_eq!(unknown_preset_resp.status(), StatusCode::BAD_REQUEST);
+
+    let conv_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest {
+            title: Some("PR review".to_string()),
+            prompt_preset_id: Some(reviewer.id.clone()),
+            system_prompt: None,
+        }
+    );
+    assert_eq!(conv_resp.status(), StatusCode::CREATED);
+    let conv: Conversation = conv_resp.json().await.unwrap();
+    assert_eq!(conv.prompt_preset_id.as_deref(), Some(reviewer.id.as_str()));
+    assert_eq!(conv.system_prompt, None);
+
+    let conv_path = format!("/api/conversations/{}", conv.id);
+    let msg_path = format!("{conv_path}/messages");
+    let regen_path = format!("{conv_path}/regenerate");
+
+    // 4. Sending a message forwards the active preset prompt into InferenceEngine.
+    let events = post_sse!(
+        api,
+        &msg_path,
+        &SendConversationMessageRequest {
+            content: "Check this diff".to_string(),
+        }
+    );
+    assert_eq!(events, mock_reply_events());
+    assert_eq!(
+        captured_params
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.system_prompt.as_deref()),
+        Some("Review for bugs first.")
+    );
+
+    // 5. Updating the preset takes effect immediately on /regenerate.
+    let updated_preset: PromptPreset = patch_json!(
+        api,
+        &format!("/api/prompt-presets/{}", reviewer.id),
+        &UpdatePromptPresetRequest {
+            name: None,
+            prompt: Some("Review for bugs and race conditions.".to_string()),
+        }
+    );
+    assert_eq!(
+        updated_preset.prompt,
+        "Review for bugs and race conditions."
+    );
+    let regen_events = post_sse!(api, &regen_path, &RegenerateReplyRequest::default());
+    assert_eq!(regen_events, mock_reply_events());
+    assert_eq!(
+        captured_params
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.system_prompt.as_deref()),
+        Some("Review for bugs and race conditions.")
+    );
+
+    // 6. Soft-deleting the preset preserves its text on the active chat without changing updated_at.
+    let before_delete: Conversation = get_json!(api, &conv_path);
+    assert_eq!(
+        api.delete_status(&format!("/api/prompt-presets/{}", reviewer.id))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    let after_delete: Conversation = get_json!(api, &conv_path);
+    assert_eq!(after_delete.prompt_preset_id, None);
+    assert_eq!(
+        after_delete.system_prompt.as_deref(),
+        Some("Review for bugs and race conditions.")
+    );
+    assert_eq!(after_delete.updated_at, before_delete.updated_at);
+
+    let post_delete_regen = post_sse!(api, &regen_path, &RegenerateReplyRequest::default());
+    assert_eq!(post_delete_regen, mock_reply_events());
+    assert_eq!(
+        captured_params
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.system_prompt.as_deref()),
+        Some("Review for bugs and race conditions.")
+    );
+
+    // 7. PATCH conversation supports custom prompts, clearing to Default, and rejects empty patches.
+    let empty_conv_patch = patch_json_resp!(api, &conv_path, &UpdateConversationRequest::default());
+    assert_eq!(empty_conv_patch.status(), StatusCode::BAD_REQUEST);
+
+    let custom_conv: Conversation = patch_json!(
+        api,
+        &conv_path,
+        &UpdateConversationRequest {
+            system_prompt: Some(Some("Answer in one short sentence.".to_string())),
+            ..Default::default()
+        }
+    );
+    assert_eq!(custom_conv.prompt_preset_id, None);
+    assert_eq!(
+        custom_conv.system_prompt.as_deref(),
+        Some("Answer in one short sentence.")
+    );
+    let _ = post_sse!(api, &regen_path, &RegenerateReplyRequest::default());
+    assert_eq!(
+        captured_params
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.system_prompt.as_deref()),
+        Some("Answer in one short sentence.")
+    );
+
+    // Clearing prompt falls back to global settings.system_prompt.
+    let cleared_conv: Conversation = patch_json!(
+        api,
+        &conv_path,
+        &UpdateConversationRequest {
+            prompt_preset_id: Some(None),
+            system_prompt: Some(None),
+            ..Default::default()
+        }
+    );
+    assert_eq!(cleared_conv.prompt_preset_id, None);
+    assert_eq!(cleared_conv.system_prompt, None);
+    let _ = post_sse!(api, &regen_path, &RegenerateReplyRequest::default());
+    assert_eq!(
+        captured_params
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.system_prompt.as_deref()),
+        Some("Global default instruction.")
+    );
+
+    // 8. Editing a past user prompt and forking both respect per-conversation system prompts.
+    let custom_again: Conversation = patch_json!(
+        api,
+        &conv_path,
+        &UpdateConversationRequest {
+            system_prompt: Some(Some("Edit-turn custom instruction.".to_string())),
+            ..Default::default()
+        }
+    );
+    let user_msg_id = custom_again.messages[0].id;
+    let edit_events = post_sse!(
+        api,
+        &format!("{msg_path}/{user_msg_id}/edit"),
+        &EditConversationMessageRequest {
+            content: "Check this edited diff".to_string(),
+            expected_last_message_id: None,
+        }
+    );
+    assert_eq!(edit_events, mock_reply_events());
+    assert_eq!(
+        captured_params
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.system_prompt.as_deref()),
+        Some("Edit-turn custom instruction.")
+    );
+
+    let after_edit: Conversation = get_json!(api, &conv_path);
+    let fork_resp = post_json_resp!(
+        api,
+        &format!("{conv_path}/fork"),
+        &ForkConversationRequest {
+            message_id: after_edit.messages[1].id,
+            title: None,
+        }
+    );
+    assert_eq!(fork_resp.status(), StatusCode::CREATED);
+    let forked: Conversation = fork_resp.json().await.unwrap();
+    assert_eq!(forked.prompt_preset_id, None);
+    assert_eq!(
+        forked.system_prompt.as_deref(),
+        Some("Edit-turn custom instruction.")
+    );
+    let _ = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", forked.id),
+        &SendConversationMessageRequest {
+            content: "Follow up on fork".to_string(),
+        }
+    );
+    assert_eq!(
+        captured_params
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.system_prompt.as_deref()),
+        Some("Edit-turn custom instruction.")
+    );
+
+    // 9. Stateless POST /api/chat continues using global settings.system_prompt.
+    let _ = post_sse!(api, "/api/chat", &user_chat("Hello"));
+    assert_eq!(
+        captured_params
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| p.system_prompt.as_deref()),
+        Some("Global default instruction.")
     );
 }

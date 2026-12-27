@@ -9,8 +9,10 @@ use std::sync::Arc;
 
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, RunQueryDsl};
+use garde::Validate;
 use protocol::{
-    Conversation, ConversationSummary, DEFAULT_CONVERSATION_TITLE, Role, StoredMessage, WebSource,
+    Conversation, ConversationSummary, CreateConversationRequest, DEFAULT_CONVERSATION_TITLE, Role,
+    StoredMessage, UpdateConversationRequest, WebSource,
 };
 use uuid::Uuid;
 
@@ -18,7 +20,8 @@ use crate::{
     db::{AsyncSqliteConn, SETTINGS_ROW_ID, normalize_optional_text, now_millis},
     error::StorageError,
     models::{ConversationRow, MessageRow, NewConversationRow, NewMessageRow},
-    schema::{conversations, messages, settings},
+    prompt_presets::ensure_active_preset_exists,
+    schema::{conversations, messages, prompt_presets, settings},
     store::Storage,
 };
 
@@ -93,20 +96,35 @@ impl Storage {
         title: Option<&str>,
         weight_id: Option<&str>,
     ) -> Result<Conversation, StorageError> {
-        self.create_conversation_with_key(title, weight_id, None)
-            .await
+        self.create_conversation_with_key(
+            CreateConversationRequest {
+                title: title.map(str::to_string),
+                ..Default::default()
+            },
+            weight_id,
+            None,
+        )
+        .await
     }
 
-    /// Replays a keyed creation using its original conversation. Unkeyed calls create a new row.
+    /// Replays a keyed creation using its original conversation. Unkeyed calls create a new row
+    /// with optional initial title, preset link, or custom system prompt.
     ///
     /// # Errors
-    /// Returns an error for an invalid UUID, a deleted conversation, or a database failure.
+    /// Returns [`StorageError::InvalidInput`] for an invalid UUID key, invalid or mutually
+    /// exclusive prompt fields, or an unknown/deleted preset, [`StorageError::NotFound`] if a
+    /// replayed keyed conversation was soft-deleted, or [`StorageError::Internal`] on SQLite
+    /// failure.
     pub async fn create_conversation_with_key(
         &self,
-        title: Option<&str>,
+        req: CreateConversationRequest,
         weight_id: Option<&str>,
         key: Option<&str>,
     ) -> Result<Conversation, StorageError> {
+        // Validate inbound payload and normalize optional fields before opening SQLite.
+        req.validate()
+            .map_err(|report| StorageError::InvalidInput(report.to_string()))?;
+
         // Separate client keys from server-generated conversation IDs.
         let id = match key {
             Some(key) => format!(
@@ -116,41 +134,64 @@ impl Storage {
             ),
             None => Uuid::new_v4().to_string(),
         };
-        // Normalize optional title and weight_id, falling back to "New chat" when blank.
-        let title = normalize_optional_text(title)
+        let title = normalize_optional_text(req.title.as_deref())
             .unwrap_or_else(|| DEFAULT_CONVERSATION_TITLE.to_string());
         let weight_id = normalize_optional_text(weight_id);
-        let now = now_millis();
-
-        // Insert the empty conversation row with identical initial created_at and updated_at.
-        let new_row = NewConversationRow {
-            id: &id,
-            title: &title,
-            weight_id: weight_id.as_deref(),
-            created_at: now,
-            updated_at: now,
-        };
-        let mut conn = self.conn.lock().await;
-        let inserted = diesel::insert_into(conversations::table)
-            .values(&new_row)
-            .on_conflict(conversations::id)
-            .do_nothing()
-            .execute(&mut *conn)
-            .await
-            .map_err(StorageError::db_err("failed to create conversation"))?;
-
-        if inserted == 0 {
-            return load_conversation(&mut conn, &id).await;
+        let prompt_preset_id = normalize_optional_text(req.prompt_preset_id.as_deref());
+        let system_prompt = normalize_optional_text(req.system_prompt.as_deref());
+        if prompt_preset_id.is_some() && system_prompt.is_some() {
+            return Err(StorageError::InvalidInput(
+                "conversation cannot set both prompt_preset_id and system_prompt".to_string(),
+            ));
         }
 
-        Ok(Conversation {
-            id,
-            title,
-            weight_id,
-            created_at: now,
-            updated_at: now,
-            messages: Vec::new(),
+        // Check idempotent replay, verify active preset if requested, and insert atomically.
+        let mut conn = self.conn.lock().await;
+        conn.transaction(async |tx| {
+            if key.is_some() {
+                let exists: bool = diesel::select(diesel::dsl::exists(
+                    conversations::table.filter(conversations::id.eq(&id)),
+                ))
+                .get_result(tx)
+                .await
+                .map_err(StorageError::db_err("failed to check conversation key"))?;
+                if exists {
+                    return load_conversation(tx, &id).await;
+                }
+            }
+
+            if let Some(preset_id) = prompt_preset_id.as_deref() {
+                ensure_active_preset_exists(tx, preset_id).await?;
+            }
+
+            let now = now_millis();
+            let new_row = NewConversationRow {
+                id: &id,
+                title: &title,
+                weight_id: weight_id.as_deref(),
+                prompt_preset_id: prompt_preset_id.as_deref(),
+                system_prompt: system_prompt.as_deref(),
+                created_at: now,
+                updated_at: now,
+            };
+            diesel::insert_into(conversations::table)
+                .values(&new_row)
+                .execute(tx)
+                .await
+                .map_err(StorageError::db_err("failed to create conversation"))?;
+
+            Ok(Conversation {
+                id,
+                title,
+                weight_id,
+                prompt_preset_id,
+                system_prompt,
+                created_at: now,
+                updated_at: now,
+                messages: Vec::new(),
+            })
         })
+        .await
     }
 
     /// Loads one active (non-deleted) conversation and its ordered active messages by `id`.
@@ -163,49 +204,134 @@ impl Storage {
         load_conversation(&mut conn, id).await
     }
 
-    /// Renames active conversation `id` to the trimmed `title` and refreshes `updated_at`.
+    /// Resolves the effective system prompt for active conversation `id` under one connection lock:
+    /// active linked preset prompt first, then conversation custom prompt, then global
+    /// `settings.system_prompt`.
     ///
     /// # Errors
-    /// Returns [`StorageError::InvalidInput`] if `title` is blank, [`StorageError::NotFound`] if
-    /// `id` does not exist or is soft-deleted, or [`StorageError::Internal`] on SQLite failure.
-    pub async fn rename_conversation(
+    /// Returns [`StorageError::NotFound`] if `id` does not exist or is soft-deleted, or
+    /// [`StorageError::Internal`] on SQLite query failure.
+    pub async fn resolve_conversation_system_prompt(
         &self,
         id: &str,
-        title: &str,
-    ) -> Result<Conversation, StorageError> {
-        // Reject blank titles before touching SQLite.
-        let trimmed = title.trim();
-        if trimmed.is_empty() {
-            return Err(StorageError::InvalidInput(
-                "conversation title must not be empty".to_string(),
-            ));
-        }
-
-        // Update title and updated_at on active rows only, returning NotFound when no row matched.
+    ) -> Result<Option<String>, StorageError> {
         let mut conn = self.conn.lock().await;
-        let affected = diesel::update(
-            conversations::table
-                .filter(conversations::id.eq(id))
-                .filter(conversations::deleted_at.is_null()),
-        )
-        .set((
-            conversations::title.eq(trimmed),
-            conversations::updated_at.eq(now_millis()),
-        ))
-        .execute(&mut *conn)
-        .await
-        .map_err(StorageError::db_err("failed to rename conversation"))?;
+        // Read conversation prompt links first so deleted/missing threads fail fast with 404.
+        let (preset_id, custom_prompt) = conversations::table
+            .filter(conversations::id.eq(id))
+            .filter(conversations::deleted_at.is_null())
+            .select((
+                conversations::prompt_preset_id,
+                conversations::system_prompt,
+            ))
+            .first::<(Option<String>, Option<String>)>(&mut *conn)
+            .await
+            .optional()
+            .map_err(StorageError::db_err(
+                "failed to load conversation prompt settings",
+            ))?
+            .ok_or_else(|| StorageError::conv_not_found(id))?;
 
-        if affected == 0 {
-            return Err(StorageError::conv_not_found(id));
+        // Prefer active linked preset text when set.
+        if let Some(preset_id) = preset_id {
+            let preset_prompt = prompt_presets::table
+                .filter(prompt_presets::id.eq(&preset_id))
+                .filter(prompt_presets::deleted_at.is_null())
+                .select(prompt_presets::prompt)
+                .first::<String>(&mut *conn)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to resolve prompt preset"))?;
+            if let Some(prompt) = preset_prompt {
+                return Ok(Some(prompt));
+            }
         }
 
-        // Return the refreshed conversation including its saved messages.
-        load_conversation(&mut conn, id).await
+        // Next prefer a non-blank custom conversation system prompt.
+        if let Some(custom) = normalize_optional_text(custom_prompt.as_deref()) {
+            return Ok(Some(custom));
+        }
+
+        // Fall back to the global default system prompt from singleton settings.
+        settings::table
+            .find(SETTINGS_ROW_ID)
+            .select(settings::system_prompt)
+            .first::<Option<String>>(&mut *conn)
+            .await
+            .map_err(StorageError::db_err("failed to load default system prompt"))
     }
 
-    /// Atomically clones active history from `source_conversation_id` into a new independent
-    /// conversation without mutating `settings.active_conversation_id`.
+    /// Validates and applies a partial [`UpdateConversationRequest`] (title and/or prompt change)
+    /// to active conversation `id`, returning the refreshed [`Conversation`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidInput`] if validation fails, no field is changed, both
+    /// `prompt_preset_id` and `system_prompt` are non-empty, or a referenced preset does not exist
+    /// or is soft-deleted; [`StorageError::NotFound`] if `id` does not exist or is soft-deleted;
+    /// or [`StorageError::Internal`] on SQLite failure.
+    pub async fn update_conversation(
+        &self,
+        id: &str,
+        req: UpdateConversationRequest,
+    ) -> Result<Conversation, StorageError> {
+        // Validate declarative garde rules, require at least one field, and check prompt exclusivity.
+        req.validate()
+            .map_err(|report| StorageError::InvalidInput(report.to_string()))?;
+        if req.title.is_none() && req.prompt_preset_id.is_none() && req.system_prompt.is_none() {
+            return Err(StorageError::InvalidInput(
+                "conversation update must change title or prompt".to_string(),
+            ));
+        }
+        let prompt_patch = resolve_prompt_patch(req.prompt_preset_id, req.system_prompt)?;
+        let next_title_req = req.title.map(|title| title.trim().to_string());
+
+        // Load active row, verify active preset when linked, update fields, and reload atomically.
+        let mut conn = self.conn.lock().await;
+        conn.transaction(async |tx| {
+            let current = conversations::table
+                .filter(conversations::id.eq(id))
+                .filter(conversations::deleted_at.is_null())
+                .select(ConversationRow::as_select())
+                .first(tx)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to load conversation"))?
+                .ok_or_else(|| StorageError::conv_not_found(id))?;
+
+            let next_title = next_title_req.unwrap_or(current.title);
+            let (next_preset_id, next_system_prompt) = match prompt_patch {
+                PromptPatch::Keep => (current.prompt_preset_id, current.system_prompt),
+                PromptPatch::SetDefault => (None, None),
+                PromptPatch::SetPreset(preset_id) => {
+                    ensure_active_preset_exists(tx, &preset_id).await?;
+                    (Some(preset_id), None)
+                }
+                PromptPatch::SetCustom(custom) => (None, Some(custom)),
+            };
+
+            diesel::update(
+                conversations::table
+                    .filter(conversations::id.eq(id))
+                    .filter(conversations::deleted_at.is_null()),
+            )
+            .set((
+                conversations::title.eq(&next_title),
+                conversations::prompt_preset_id.eq(&next_preset_id),
+                conversations::system_prompt.eq(&next_system_prompt),
+                conversations::updated_at.eq(now_millis()),
+            ))
+            .execute(tx)
+            .await
+            .map_err(StorageError::db_err("failed to update conversation"))?;
+
+            load_conversation(tx, id).await
+        })
+        .await
+    }
+
+    /// Atomically clones active history and prompt configuration (`prompt_preset_id` and
+    /// `system_prompt`) from `source_conversation_id` into a new independent conversation without
+    /// mutating `settings.active_conversation_id`.
     ///
     /// Assistant targets clone active messages inclusively (`id <= message_id`), whereas user
     /// targets clone strictly prior active context (`id < message_id`) so callers can prefill the
@@ -272,15 +398,21 @@ impl Storage {
             }
 
             // Verify active source conversation and target message inside the same transaction.
-            let (source_title, source_weight_id) = conversations::table
-                .filter(conversations::id.eq(source_conversation_id))
-                .filter(conversations::deleted_at.is_null())
-                .select((conversations::title, conversations::weight_id))
-                .first::<(String, Option<String>)>(tx)
-                .await
-                .optional()
-                .map_err(StorageError::db_err("failed to load source conversation"))?
-                .ok_or_else(|| StorageError::conv_not_found(source_conversation_id))?;
+            let (source_title, source_weight_id, source_prompt_preset_id, source_system_prompt) =
+                conversations::table
+                    .filter(conversations::id.eq(source_conversation_id))
+                    .filter(conversations::deleted_at.is_null())
+                    .select((
+                        conversations::title,
+                        conversations::weight_id,
+                        conversations::prompt_preset_id,
+                        conversations::system_prompt,
+                    ))
+                    .first::<(String, Option<String>, Option<String>, Option<String>)>(tx)
+                    .await
+                    .optional()
+                    .map_err(StorageError::db_err("failed to load source conversation"))?
+                    .ok_or_else(|| StorageError::conv_not_found(source_conversation_id))?;
 
             let target_role_raw = messages::table
                 .filter(messages::id.eq(message_id))
@@ -338,13 +470,15 @@ impl Storage {
                 }
             };
 
-            // Insert the forked conversation and clone active messages preserving order and metadata.
+            // Insert the forked conversation and clone active messages preserving order, prompt, and metadata.
             let now = now_millis();
             let next_weight_id = active_weight_id.or(source_weight_id);
             let new_conv = NewConversationRow {
                 id: &new_id,
                 title: &next_title,
                 weight_id: next_weight_id.as_deref(),
+                prompt_preset_id: source_prompt_preset_id.as_deref(),
+                system_prompt: source_system_prompt.as_deref(),
                 created_at: now,
                 updated_at: now,
             };
@@ -1013,10 +1147,50 @@ async fn load_conversation(
         id: conv.id,
         title: conv.title,
         weight_id: conv.weight_id,
+        prompt_preset_id: conv.prompt_preset_id,
+        system_prompt: conv.system_prompt,
         created_at: conv.created_at,
         updated_at: conv.updated_at,
         messages,
     })
+}
+
+/// Discriminated prompt state transition parsed from [`UpdateConversationRequest`].
+enum PromptPatch {
+    Keep,
+    SetDefault,
+    SetPreset(String),
+    SetCustom(String),
+}
+
+/// Resolves tri-state `prompt_preset_id` and `system_prompt` patch fields into one mutually
+/// exclusive [`PromptPatch`] transition.
+///
+/// # Errors
+/// Returns [`StorageError::InvalidInput`] if both `prompt_preset_id` and `system_prompt` carry
+/// non-empty values in the same update.
+fn resolve_prompt_patch(
+    prompt_preset_id: Option<Option<String>>,
+    system_prompt: Option<Option<String>>,
+) -> Result<PromptPatch, StorageError> {
+    if prompt_preset_id.is_none() && system_prompt.is_none() {
+        return Ok(PromptPatch::Keep);
+    }
+    let preset = prompt_preset_id
+        .flatten()
+        .and_then(|value| normalize_optional_text(Some(&value)));
+    let custom = system_prompt
+        .flatten()
+        .and_then(|value| normalize_optional_text(Some(&value)));
+
+    match (preset, custom) {
+        (Some(_), Some(_)) => Err(StorageError::InvalidInput(
+            "conversation cannot set both prompt_preset_id and system_prompt".to_string(),
+        )),
+        (Some(preset_id), None) => Ok(PromptPatch::SetPreset(preset_id)),
+        (None, Some(prompt)) => Ok(PromptPatch::SetCustom(prompt)),
+        (None, None) => Ok(PromptPatch::SetDefault),
+    }
 }
 
 /// Serializes non-empty cited [`WebSource`] entries into JSON for SQLite storage.

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use inference::{InferenceEngine, LlamaCppEngine};
 use sandbox::{MontySandbox, SandboxRunner};
@@ -121,6 +121,15 @@ impl ApiServer {
             .route(
                 "/api/settings/selection-tickets",
                 post(api::settings::selection_tickets::post::handle),
+            )
+            .route(
+                "/api/prompt-presets",
+                get(api::prompt_presets::get::handle).post(api::prompt_presets::post::handle),
+            )
+            .route(
+                "/api/prompt-presets/{id}",
+                patch(api::prompt_presets::_id::patch::handle)
+                    .delete(api::prompt_presets::_id::delete::handle),
             )
             .route(
                 "/api/conversations",

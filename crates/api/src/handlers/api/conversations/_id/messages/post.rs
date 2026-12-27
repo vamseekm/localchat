@@ -43,8 +43,13 @@ pub(crate) async fn handle(
         )
         .await?;
 
-    // Reload the full saved conversation as the single source of truth for weights context.
+    // Reload the full saved conversation and resolve its effective system prompt atomically.
     let conversation = state.storage.get_conversation(&id).await?;
+    let mut params = settings.generation_params();
+    params.system_prompt = state
+        .storage
+        .resolve_conversation_system_prompt(&id)
+        .await?;
     let messages: Vec<ChatMessage> = conversation
         .messages
         .into_iter()
@@ -67,22 +72,18 @@ pub(crate) async fn handle(
     let weights_name = state
         .active_weights_name()
         .unwrap_or_else(|| state.engine.status().weights_name);
-    let response = match state.start_chat_stream(
-        messages,
-        settings.generation_params(),
-        settings.enable_web_search,
-        turn_guard,
-    ) {
-        Ok(rx) => sse_response(PersistingStream::new(
-            rx,
-            Arc::clone(&state.storage),
-            PersistTarget::Append {
-                conversation_id: id,
-            },
-            weights_name,
-            settings.active_weight_id,
-        )),
-        Err(message) => single_error_sse(message),
-    };
+    let response =
+        match state.start_chat_stream(messages, params, settings.enable_web_search, turn_guard) {
+            Ok(rx) => sse_response(PersistingStream::new(
+                rx,
+                Arc::clone(&state.storage),
+                PersistTarget::Append {
+                    conversation_id: id,
+                },
+                weights_name,
+                settings.active_weight_id,
+            )),
+            Err(message) => single_error_sse(message),
+        };
     Ok(response)
 }

@@ -3,16 +3,17 @@ use std::str::FromStr;
 use garde::Validate;
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH,
-    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus,
-    ForkConversationRequest, GenerationParams, HealthResponse, HubAuxiliaryFile, HubAuxiliaryRole,
-    HubWeightCard, HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
-    HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, ParsedMessage,
+    CreatePromptPresetRequest, DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING,
+    DEFAULT_ENABLE_WEB_SEARCH, DownloadHubWeightRequest, EditConversationMessageRequest,
+    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HubAuxiliaryFile,
+    HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
+    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
+    IDLE_UNLOAD_MINUTES_MIN, PROMPT_PRESET_NAME_MAX_CHARS, ParsedMessage, PromptPreset,
     RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
     Settings, SettingsPatch, StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN,
-    THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, WebSource,
-    WeightDownloadState, WeightHealthResponse, WeightRecord, WeightVariant, WeightsFormat,
-    WeightsResponse, sse::decode_sse_data_line,
+    THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest,
+    UpdatePromptPresetRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord,
+    WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -238,6 +239,8 @@ fn settings_and_conversations_round_trip_json() {
         id: "conv-1".to_string(),
         title: "SQLite WAL checklist".to_string(),
         weight_id: Some("qwen3.5-0.8b-gguf-q4_k_m".to_string()),
+        prompt_preset_id: None,
+        system_prompt: Some("Reply as a Rust reviewer.".to_string()),
         created_at: 1_700_000_000_000,
         updated_at: 1_700_000_005_000,
         messages: vec![StoredMessage {
@@ -257,6 +260,27 @@ fn settings_and_conversations_round_trip_json() {
     assert_eq!(
         serde_json::from_str::<Conversation>(&encoded_conv).unwrap(),
         conv
+    );
+
+    // Legacy conversation JSON without prompt fields deserializes cleanly via #[serde(default)].
+    let legacy_conv: Conversation = serde_json::from_str(
+        r#"{"id":"conv-legacy","title":"Old","weight_id":null,"created_at":1,"updated_at":2,"messages":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_conv.prompt_preset_id, None);
+    assert_eq!(legacy_conv.system_prompt, None);
+
+    let preset = PromptPreset {
+        id: "preset-1".to_string(),
+        name: "Code reviewer".to_string(),
+        prompt: "Review code for correctness and clarity.".to_string(),
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_001_000,
+    };
+    let encoded_preset = serde_json::to_string(&preset).unwrap();
+    assert_eq!(
+        serde_json::from_str::<PromptPreset>(&encoded_preset).unwrap(),
+        preset
     );
 }
 
@@ -284,17 +308,114 @@ fn garde_validates_all_inbound_io_request_payloads() {
         .is_ok()
     );
 
-    assert!(CreateConversationRequest { title: None }.validate().is_ok());
+    assert!(CreateConversationRequest::default().validate().is_ok());
     assert!(
-        UpdateConversationRequest {
-            title: "  \t ".to_string(),
+        CreateConversationRequest {
+            prompt_preset_id: Some("   ".to_string()),
+            ..Default::default()
         }
         .validate()
         .is_err()
     );
     assert!(
         UpdateConversationRequest {
-            title: "Renamed".to_string(),
+            title: Some("  \t ".to_string()),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        UpdateConversationRequest {
+            title: Some("Renamed".to_string()),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        UpdateConversationRequest {
+            prompt_preset_id: Some(Some("   ".to_string())),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
+    let clear_prompt: UpdateConversationRequest =
+        serde_json::from_str(r#"{"prompt_preset_id": null, "system_prompt": null}"#).unwrap();
+    assert_eq!(clear_prompt.title, None);
+    assert_eq!(clear_prompt.prompt_preset_id, Some(None));
+    assert_eq!(clear_prompt.system_prompt, Some(None));
+    assert!(clear_prompt.validate().is_ok());
+
+    let title_only: UpdateConversationRequest =
+        serde_json::from_str(r#"{"title": "Keep prompt"}"#).unwrap();
+    assert_eq!(title_only.title.as_deref(), Some("Keep prompt"));
+    assert_eq!(title_only.prompt_preset_id, None);
+    assert_eq!(title_only.system_prompt, None);
+    assert!(title_only.validate().is_ok());
+
+    const { assert!(PROMPT_PRESET_NAME_MAX_CHARS == 80) };
+    assert!(
+        CreatePromptPresetRequest {
+            name: "   ".to_string(),
+            prompt: "Be concise.".to_string(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        CreatePromptPresetRequest {
+            name: "a".repeat(PROMPT_PRESET_NAME_MAX_CHARS + 1),
+            prompt: "Be concise.".to_string(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        CreatePromptPresetRequest {
+            name: format!("  {}  ", "é".repeat(PROMPT_PRESET_NAME_MAX_CHARS)),
+            prompt: "Be concise.".to_string(),
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        CreatePromptPresetRequest {
+            name: "Concise".to_string(),
+            prompt: " \n\t ".to_string(),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        UpdatePromptPresetRequest {
+            name: Some("   ".to_string()),
+            prompt: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        UpdatePromptPresetRequest {
+            name: Some("x".repeat(PROMPT_PRESET_NAME_MAX_CHARS + 1)),
+            prompt: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        UpdatePromptPresetRequest {
+            name: None,
+            prompt: Some("   ".to_string()),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        UpdatePromptPresetRequest {
+            name: Some("Editor".to_string()),
+            prompt: Some("Edit cleanly.".to_string()),
         }
         .validate()
         .is_ok()

@@ -8,6 +8,8 @@ diesel::table! {
         created_at -> BigInt,
         updated_at -> BigInt,
         deleted_at -> Nullable<BigInt>,
+        system_prompt -> Nullable<Text>,
+        prompt_preset_id -> Nullable<Text>,
     }
 }
 
@@ -21,6 +23,17 @@ diesel::table! {
         created_at -> BigInt,
         deleted_at -> Nullable<BigInt>,
         sources_json -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    prompt_presets (id) {
+        id -> Text,
+        name -> Text,
+        prompt -> Text,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+        deleted_at -> Nullable<BigInt>,
     }
 }
 
@@ -43,7 +56,8 @@ diesel::table! {
     }
 }
 
+diesel::joinable!(conversations -> prompt_presets (prompt_preset_id));
 diesel::joinable!(messages -> conversations (conversation_id));
 diesel::joinable!(settings -> conversations (active_conversation_id));
 
-diesel::allow_tables_to_appear_in_same_query!(conversations, messages, settings);
+diesel::allow_tables_to_appear_in_same_query!(conversations, messages, prompt_presets, settings);

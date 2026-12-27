@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use crate::{
     sandbox::{SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS, SANDBOX_MIN_TIMEOUT_MS},
     storage::{
-        IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, TEMPERATURE_MAX, TEMPERATURE_MIN,
-        TOP_P_MAX, TOP_P_MIN,
+        IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, PROMPT_PRESET_NAME_MAX_CHARS,
+        TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN,
     },
 };
 
@@ -28,6 +28,52 @@ pub(crate) fn optional_non_blank(value: &Option<String>, _context: &()) -> garde
         && text.trim().is_empty()
     {
         return Err(garde::Error::new("must not be empty"));
+    }
+    Ok(())
+}
+
+/// Rejects `Some(Some(text))` values that contain only whitespace while allowing `None` or
+/// `Some(None)`.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is `Some(Some(text))` with no non-whitespace
+/// characters.
+pub(crate) fn optional_double_non_blank(
+    value: &Option<Option<String>>,
+    _context: &(),
+) -> garde::Result {
+    if let Some(Some(text)) = value
+        && text.trim().is_empty()
+    {
+        return Err(garde::Error::new("must not be empty"));
+    }
+    Ok(())
+}
+
+/// Validates a prompt preset name, rejecting blank text and trimmed names longer than
+/// [`PROMPT_PRESET_NAME_MAX_CHARS`] characters.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is blank or exceeds the maximum character limit.
+pub(crate) fn preset_name(value: &str, _context: &()) -> garde::Result {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(garde::Error::new("must not be empty"));
+    }
+    if trimmed.chars().count() > PROMPT_PRESET_NAME_MAX_CHARS {
+        return Err(garde::Error::new("must be at most 80 characters"));
+    }
+    Ok(())
+}
+
+/// Validates an optional prompt preset name when present.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is `Some` and blank or longer than
+/// [`PROMPT_PRESET_NAME_MAX_CHARS`] characters.
+pub(crate) fn optional_preset_name(value: &Option<String>, context: &()) -> garde::Result {
+    if let Some(text) = value {
+        preset_name(text, context)?;
     }
     Ok(())
 }

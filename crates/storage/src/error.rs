@@ -23,6 +23,11 @@ impl StorageError {
     pub(crate) fn conv_not_found(id: &str) -> Self {
         Self::NotFound(format!("conversation `{id}` was not found"))
     }
+
+    /// Builds the canonical [`StorageError::NotFound`] message for a missing prompt preset `id`.
+    pub(crate) fn preset_not_found(id: &str) -> Self {
+        Self::NotFound(format!("prompt preset `{id}` was not found"))
+    }
 }
 
 impl fmt::Display for StorageError {
