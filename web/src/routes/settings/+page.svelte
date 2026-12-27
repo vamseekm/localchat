@@ -161,7 +161,7 @@
     <h2>Generation</h2>
     {@render toggle('enable_thinking', 'Enable thinking')}
     {@render toggle('enable_web_search', 'Enable web search')}
-    {@render toggle('enable_python', 'Auto')}
+    {@render toggle('enable_python', 'Enable Python')}
 
     <label class="prompt-field">
       System prompt

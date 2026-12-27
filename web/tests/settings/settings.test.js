@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { defaults, step } from '../../src/lib/settings/editor.js';
 
-test('defaults enable thinking and Auto Python execution', () => {
+test('defaults enable thinking and Python execution', () => {
   assert.equal(defaults.auto_load_last_weights, true);
   assert.equal(defaults.enable_thinking, true);
   assert.equal(defaults.enable_python, true);

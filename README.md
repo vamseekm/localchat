@@ -7,7 +7,7 @@ Local LLM chat with GGUF inference, Hugging Face model downloads, and an embedde
 - **Local GGUF chat**: Embedded SvelteKit UI with in-process `llama.cpp` inference and Apple Metal GPU acceleration on macOS.
 - **Hugging Face weights manager**: Search Hugging Face for GGUF models, inspect model cards, pick bit precisions (including split shards), and queue resumable downloads that reuse the shared Hugging Face cache.
 - **Thinking mode and tool calling**: Toggle `Think` with collapsible reasoning sections, model-agnostic Jinja chat templates, and native tool calling.
-- **Embedded Python sandbox**: Pure-Rust `monty` VM (no external Python install, no host file or network access) with manual `Run` on code blocks and automatic `run_python` (`Auto`).
+- **Embedded Python sandbox**: Pure-Rust `monty` VM (no external Python install, no host file or network access) with manual `Run` on code blocks and automatic `run_python` (`Python`).
 - **Web research**: On-demand DuckDuckGo search (with official Instant Answer and Wikipedia fallbacks) and cited sources in chat.
 - **Local SQLite storage**: Stores conversations, drafts, settings, and active weights in one local `lchat.db` file.
 

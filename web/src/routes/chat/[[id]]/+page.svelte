@@ -324,7 +324,7 @@
     finally { if (!signal.aborted) savingWebSearch = false; }
   }
 
-  /** Persist only the Auto Python preference and keep its control locked during the write. */
+  /** Persist only the Python execution preference and keep its control locked during the write. */
   async function toggleAuto() {
     if (savingAuto) return;
     const { signal } = session;
@@ -613,7 +613,7 @@
           disabled={savingAuto || phase === 'loading' || phase === 'failed'}
           onclick={toggleAuto}
         >
-          <i class:live={autoRun}></i>Auto
+          <i class:live={autoRun}></i>Python
         </button>
       </div>
 

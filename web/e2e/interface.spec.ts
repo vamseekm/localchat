@@ -463,10 +463,10 @@ test('Settings renders multi-line system prompt, synced sliders, switches, and s
   await autoLoad.click();
   await expect(autoLoad).toHaveAttribute('aria-checked', 'false');
 
-  const autoPython = page.getByRole('switch', { name: 'Auto', exact: true });
-  await expect(autoPython).toHaveAttribute('aria-checked', 'true');
-  await autoPython.click();
-  await expect(autoPython).toHaveAttribute('aria-checked', 'false');
+  const enablePython = page.getByRole('switch', { name: 'Enable Python', exact: true });
+  await expect(enablePython).toHaveAttribute('aria-checked', 'true');
+  await enablePython.click();
+  await expect(enablePython).toHaveAttribute('aria-checked', 'false');
 
   await page.getByRole('button', { name: 'Increase Temperature' }).click();
   await expect(page.getByRole('status', { name: 'Temperature' })).toHaveText('0.80');
@@ -481,7 +481,7 @@ test('Settings renders multi-line system prompt, synced sliders, switches, and s
   expect(layout).toEqual({ sectionBorder: '0px', overflowX: false });
 });
 
-test('Chat supports Auto toggle, collapsible Auto runs, and manual Python Run output', async ({ page }) => {
+test('Chat supports Python toggle, collapsible Python runs, and manual Python Run output', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await mockApp(page);
   const autoRecord = {
@@ -535,17 +535,17 @@ test('Chat supports Auto toggle, collapsible Auto runs, and manual Python Run ou
 
   await page.goto('/chat/c1');
 
-  // Auto toggle starts active and persists when clicked.
-  const autoToggle = page.getByRole('button', { name: 'Auto', exact: true });
-  await expect(autoToggle).toHaveAttribute('aria-pressed', 'true');
-  await autoToggle.click();
-  await expect(autoToggle).toHaveAttribute('aria-pressed', 'false');
+  // Python toggle starts active and persists when clicked.
+  const pythonToggle = page.getByRole('button', { name: 'Python', exact: true });
+  await expect(pythonToggle).toHaveAttribute('aria-pressed', 'true');
+  await pythonToggle.click();
+  await expect(pythonToggle).toHaveAttribute('aria-pressed', 'false');
 
   // Automatic <python_run> disclosure starts collapsed with concise preview and expands cleanly.
-  const autoDisclosure = page.getByRole('button', { name: /Auto\s+28640\.89/ });
-  await expect(autoDisclosure).toHaveAttribute('aria-expanded', 'false');
-  await autoDisclosure.click();
-  await expect(autoDisclosure).toHaveAttribute('aria-expanded', 'true');
+  const pythonDisclosure = page.getByRole('button', { name: /Python\s+28640\.89/ });
+  await expect(pythonDisclosure).toHaveAttribute('aria-expanded', 'false');
+  await pythonDisclosure.click();
+  await expect(pythonDisclosure).toHaveAttribute('aria-expanded', 'true');
   await expect(page.locator('.auto-body pre.output-body')).toHaveText('28640.89');
 
   // Only the Python fence renders a Run button; clicking Run shows Output and Clear dismisses it.

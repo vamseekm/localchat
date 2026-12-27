@@ -1,4 +1,4 @@
-<!-- Render an assistant reply with selectable thinking, collapsible Auto Python runs, and XSS-free Markdown blocks. -->
+<!-- Render an assistant reply with selectable thinking, collapsible Python runs, and XSS-free Markdown blocks. -->
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { copyText } from '$lib/shared/clipboard';
@@ -221,7 +221,7 @@
           onclick={() => toggleAuto(segIdx)}
         >
           {@render chevronIcon(open)}
-          <span>Auto</span>
+          <span>Python</span>
           {#if preview}
             <span class="auto-preview" class:auto-err={output.isError}>{preview}</span>
           {/if}
