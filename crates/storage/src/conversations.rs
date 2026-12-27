@@ -2,6 +2,7 @@
 //!
 //! All deletions are soft deletes stamped with `deleted_at` and excluded from active reads.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -201,6 +202,178 @@ impl Storage {
 
         // Return the refreshed conversation including its saved messages.
         load_conversation(&mut conn, id).await
+    }
+
+    /// Atomically clones active history from `source_conversation_id` into a new independent
+    /// conversation without mutating `settings.active_conversation_id`.
+    ///
+    /// Assistant targets clone active messages inclusively (`id <= message_id`), whereas user
+    /// targets clone strictly prior active context (`id < message_id`) so callers can prefill the
+    /// user prompt for editing. When `key` is provided, repeated calls with the same UUID replay
+    /// the original forked conversation (or return [`StorageError::NotFound`] if that fork was
+    /// soft-deleted).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidInput`] if `message_id <= 0`, `title` is explicitly blank,
+    /// or `key` is not a valid UUID; [`StorageError::NotFound`] if `source_conversation_id` or
+    /// `message_id` does not exist or is soft-deleted (or if a keyed fork was soft-deleted); or
+    /// [`StorageError::Internal`] on SQLite query failure.
+    pub async fn fork_conversation(
+        &self,
+        source_conversation_id: &str,
+        message_id: i64,
+        title: Option<&str>,
+        active_weight_id: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Conversation, StorageError> {
+        // Validate input bounds and parse optional idempotency key before locking SQLite.
+        if message_id <= 0 {
+            return Err(StorageError::InvalidInput(
+                "message id must be positive".to_string(),
+            ));
+        }
+        let explicit_title = match title {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(StorageError::InvalidInput(
+                        "conversation title must not be empty".to_string(),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let new_id = match key {
+            Some(raw_key) => format!(
+                "fork-{}",
+                Uuid::parse_str(raw_key)
+                    .map_err(|_| StorageError::InvalidInput("Invalid fork key".into()))?
+            ),
+            None => Uuid::new_v4().to_string(),
+        };
+        let active_weight_id = normalize_optional_text(active_weight_id);
+
+        // Execute idempotency replay, source/target checks, auto-naming, and cloning atomically.
+        let mut conn = self.conn.lock().await;
+        conn.transaction(async |tx| {
+            // Replay an existing keyed fork (active -> Conversation, soft-deleted -> NotFound).
+            if key.is_some() {
+                let existing = conversations::table
+                    .filter(conversations::id.eq(&new_id))
+                    .select(conversations::id)
+                    .first::<String>(tx)
+                    .await
+                    .optional()
+                    .map_err(StorageError::db_err("failed to check fork key"))?;
+                if existing.is_some() {
+                    return load_conversation(tx, &new_id).await;
+                }
+            }
+
+            // Verify active source conversation and target message inside the same transaction.
+            let (source_title, source_weight_id) = conversations::table
+                .filter(conversations::id.eq(source_conversation_id))
+                .filter(conversations::deleted_at.is_null())
+                .select((conversations::title, conversations::weight_id))
+                .first::<(String, Option<String>)>(tx)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to load source conversation"))?
+                .ok_or_else(|| StorageError::conv_not_found(source_conversation_id))?;
+
+            let target_role_raw = messages::table
+                .filter(messages::id.eq(message_id))
+                .filter(messages::conversation_id.eq(source_conversation_id))
+                .filter(messages::deleted_at.is_null())
+                .select(messages::role)
+                .first::<String>(tx)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to load target message"))?
+                .ok_or_else(|| {
+                    StorageError::NotFound(format!(
+                        "message `{message_id}` was not found in conversation `{source_conversation_id}`"
+                    ))
+                })?;
+            let target_role = target_role_raw
+                .parse::<Role>()
+                .map_err(StorageError::Internal)?;
+
+            // Load active source messages up to (assistant) or strictly before (user) target_id.
+            let source_messages: Vec<MessageRow> = match target_role {
+                Role::Assistant => messages::table
+                    .filter(messages::conversation_id.eq(source_conversation_id))
+                    .filter(messages::deleted_at.is_null())
+                    .filter(messages::id.le(message_id))
+                    .order(messages::id.asc())
+                    .select(MessageRow::as_select())
+                    .load(tx)
+                    .await
+                    .map_err(StorageError::db_err("failed to load messages to fork"))?,
+                Role::User => messages::table
+                    .filter(messages::conversation_id.eq(source_conversation_id))
+                    .filter(messages::deleted_at.is_null())
+                    .filter(messages::id.lt(message_id))
+                    .order(messages::id.asc())
+                    .select(MessageRow::as_select())
+                    .load(tx)
+                    .await
+                    .map_err(StorageError::db_err("failed to load messages to fork"))?,
+            };
+
+            // Derive a collision-free title from active conversations unless explicitly provided.
+            let next_title = match explicit_title {
+                Some(title) => title,
+                None => {
+                    let active_titles: HashSet<String> = conversations::table
+                        .filter(conversations::deleted_at.is_null())
+                        .select(conversations::title)
+                        .load::<String>(tx)
+                        .await
+                        .map_err(StorageError::db_err("failed to list conversation titles"))?
+                        .into_iter()
+                        .collect();
+                    derive_fork_title(&source_title, &active_titles)
+                }
+            };
+
+            // Insert the forked conversation and clone active messages preserving order and metadata.
+            let now = now_millis();
+            let next_weight_id = active_weight_id.or(source_weight_id);
+            let new_conv = NewConversationRow {
+                id: &new_id,
+                title: &next_title,
+                weight_id: next_weight_id.as_deref(),
+                created_at: now,
+                updated_at: now,
+            };
+            diesel::insert_into(conversations::table)
+                .values(&new_conv)
+                .execute(tx)
+                .await
+                .map_err(StorageError::db_err("failed to create forked conversation"))?;
+
+            for msg in &source_messages {
+                let cloned = NewMessageRow {
+                    conversation_id: &new_id,
+                    role: &msg.role,
+                    content: &msg.content,
+                    weights_name: msg.weights_name.as_deref(),
+                    sources_json: msg.sources_json.as_deref(),
+                    created_at: msg.created_at,
+                };
+                diesel::insert_into(messages::table)
+                    .values(&cloned)
+                    .execute(tx)
+                    .await
+                    .map_err(StorageError::db_err("failed to clone forked message"))?;
+            }
+
+            // Return the newly inserted conversation with its freshly assigned message IDs.
+            load_conversation(tx, &new_id).await
+        })
+        .await
     }
 
     /// Soft-deletes active conversation `id` and all of its active messages by stamping
@@ -871,5 +1044,53 @@ fn derive_title(text: &str) -> String {
         DEFAULT_CONVERSATION_TITLE.to_string()
     } else {
         prefix
+    }
+}
+
+/// Strips trailing ` (fork)` or ` (fork N)` (`N >= 2`) suffixes from `title` to find the base
+/// conversation name for collision-free fork naming.
+fn strip_fork_suffix(title: &str) -> &str {
+    let mut current = title.trim();
+    loop {
+        let stripped = if let Some(prefix) = current.strip_suffix(" (fork)") {
+            Some(prefix.trim_end())
+        } else if let Some(without_close) = current.strip_suffix(')')
+            && let Some((prefix, digits)) = without_close.rsplit_once(" (fork ")
+            && !digits.is_empty()
+            && !digits.starts_with('0')
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.parse::<u64>().is_ok_and(|n| n >= 2)
+        {
+            Some(prefix.trim_end())
+        } else {
+            None
+        };
+        match stripped {
+            Some(next) if !next.is_empty() => current = next,
+            _ => break,
+        }
+    }
+    if current.is_empty() {
+        DEFAULT_CONVERSATION_TITLE
+    } else {
+        current
+    }
+}
+
+/// Picks the lowest unused `<base> (fork)` or `<base> (fork N)` (`N >= 2`) title among active
+/// conversations.
+fn derive_fork_title(source_title: &str, active_titles: &HashSet<String>) -> String {
+    let base = strip_fork_suffix(source_title);
+    let first = format!("{base} (fork)");
+    if !active_titles.contains(&first) {
+        return first;
+    }
+    let mut n = 2u64;
+    loop {
+        let candidate = format!("{base} (fork {n})");
+        if !active_titles.contains(&candidate) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
     }
 }

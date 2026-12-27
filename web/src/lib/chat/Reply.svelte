@@ -25,7 +25,10 @@
     researchStatus = null,
     canRegenerate = false,
     regenerateDisabled = false,
-    onRegenerate
+    onRegenerate,
+    canFork = false,
+    forkDisabled = false,
+    onFork
   }: {
     content: string;
     live: boolean;
@@ -34,6 +37,9 @@
     canRegenerate?: boolean;
     regenerateDisabled?: boolean;
     onRegenerate?: () => void;
+    canFork?: boolean;
+    forkDisabled?: boolean;
+    onFork?: () => void;
   } = $props();
   let parsed = $derived(parseReplySegments(content));
   let safeSources = $derived(
@@ -174,6 +180,16 @@
   <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M13.5 8a5.5 5.5 0 1 1-5.5-5.5c1.54 0 3.01.61 4.12 1.68L13.5 5.5" />
     <path d="M13.5 2.5v3h-3" />
+  </svg>
+{/snippet}
+
+{#snippet forkIcon()}
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="5" cy="3.5" r="1.5" />
+    <circle cx="11" cy="3.5" r="1.5" />
+    <circle cx="5" cy="12.5" r="1.5" />
+    <path d="M5 5v6" />
+    <path d="M11 5v1.5A2.5 2.5 0 0 1 8.5 9H5" />
   </svg>
 {/snippet}
 
@@ -347,7 +363,7 @@
     </div>
   {/if}
 
-  {#if !live && (parsed.answerText || canRegenerate)}
+  {#if !live && (parsed.answerText || canRegenerate || canFork)}
     <div class="reply-actions">
       {#if parsed.answerText}
         <button type="button" class="copy-btn" aria-label="Copy reply" onclick={() => copy('reply', parsed.answerText)}>
@@ -365,6 +381,18 @@
         >
           {@render regenerateIcon()}
           Regenerate
+        </button>
+      {/if}
+      {#if canFork}
+        <button
+          type="button"
+          class="copy-btn"
+          aria-label="Fork from reply"
+          disabled={forkDisabled}
+          onclick={() => onFork?.()}
+        >
+          {@render forkIcon()}
+          Fork
         </button>
       {/if}
     </div>

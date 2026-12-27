@@ -4,15 +4,15 @@ use garde::Validate;
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
     DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH,
-    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus, GenerationParams,
-    HealthResponse, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse,
-    HubWeightRepo, HubWeightSearchResponse, HubWeightSort, HubWeightVariant,
-    IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, ParsedMessage, RegenerateReplyRequest,
-    ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest, Settings, SettingsPatch,
-    StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG,
-    TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, WebSource, WeightDownloadState,
-    WeightHealthResponse, WeightRecord, WeightVariant, WeightsFormat, WeightsResponse,
-    sse::decode_sse_data_line,
+    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus,
+    ForkConversationRequest, GenerationParams, HealthResponse, HubAuxiliaryFile, HubAuxiliaryRole,
+    HubWeightCard, HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
+    HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, ParsedMessage,
+    RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
+    Settings, SettingsPatch, StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN,
+    THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, WebSource,
+    WeightDownloadState, WeightHealthResponse, WeightRecord, WeightVariant, WeightsFormat,
+    WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -389,6 +389,63 @@ fn garde_validates_all_inbound_io_request_payloads() {
         EditConversationMessageRequest {
             content: "Valid".to_string(),
             expected_last_message_id: Some(-3),
+        }
+        .validate()
+        .is_err()
+    );
+
+    let default_fork = ForkConversationRequest {
+        message_id: 7,
+        title: None,
+    };
+    assert!(default_fork.validate().is_ok());
+    assert_eq!(
+        serde_json::to_string(&default_fork).unwrap(),
+        r#"{"message_id":7}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<ForkConversationRequest>(r#"{"message_id":7}"#).unwrap(),
+        default_fork
+    );
+
+    let titled_fork = ForkConversationRequest {
+        message_id: 7,
+        title: Some("Branch A".to_string()),
+    };
+    assert!(titled_fork.validate().is_ok());
+    let encoded_fork = serde_json::to_string(&titled_fork).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ForkConversationRequest>(&encoded_fork).unwrap(),
+        titled_fork
+    );
+    assert!(
+        ForkConversationRequest {
+            message_id: 0,
+            title: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        ForkConversationRequest {
+            message_id: -3,
+            title: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        ForkConversationRequest {
+            message_id: 1,
+            title: Some("   \t ".to_string()),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        ForkConversationRequest {
+            message_id: 1,
+            title: Some(String::new()),
         }
         .validate()
         .is_err()

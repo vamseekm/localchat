@@ -947,6 +947,349 @@ async fn replace_from_user_message_soft_deletes_downstream_enforces_cas_and_sync
 }
 
 #[tokio::test]
+async fn fork_conversation_clones_by_role_auto_names_replays_keys_and_stays_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("localchat.db");
+
+    let (source_id, assistant_fork_id, user_fork_id) = {
+        let store = Storage::open(&db_path).await.unwrap();
+        let source = store
+            .create_conversation(Some("SQLite WAL"), Some("source-weight"))
+            .await
+            .unwrap();
+        let other = store
+            .create_conversation(Some("Other chat"), None)
+            .await
+            .unwrap();
+        store
+            .patch_settings(SettingsPatch {
+                active_conversation_id: Some(Some(source.id.clone())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let other_msg = store
+            .append_message(&other.id, Role::User, "Unrelated", None, None)
+            .await
+            .unwrap();
+
+        let u1 = store
+            .append_message(&source.id, Role::User, "Explain WAL mode", None, None)
+            .await
+            .unwrap();
+        let old_a1 = store
+            .append_message(&source.id, Role::Assistant, "Superseded draft", None, None)
+            .await
+            .unwrap();
+        let sources = vec![WebSource {
+            title: "SQLite WAL".to_string(),
+            url: "https://www.sqlite.org/wal.html".to_string(),
+            snippet: Some("WAL documentation".to_string()),
+        }];
+        let a1_content = "<think>Check WAL internals.</think>\n<python_run>{\"code\":\"print(1)\",\"status\":\"completed\",\"stdout\":\"1\\n\",\"stderr\":\"\",\"result\":null,\"duration_ms\":1,\"truncated\":false}</python_run>\nWAL allows concurrent reads.";
+        let a1 = store
+            .replace_last_assistant_message(
+                &source.id,
+                old_a1.id,
+                a1_content,
+                Some("Qwen3.5 0.8B · Q4_K_M"),
+                Some("source-weight"),
+                &sources,
+            )
+            .await
+            .unwrap();
+        let u2 = store
+            .append_message(
+                &source.id,
+                Role::User,
+                "Compare with rollback journal",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let a2 = store
+            .append_message(
+                &source.id,
+                Role::Assistant,
+                "Rollback journals lock readers during commit.",
+                Some("Qwen4 35B · Q4_K"),
+                Some("source-weight"),
+            )
+            .await
+            .unwrap();
+
+        // Guard invalid inputs, cross-conversation IDs, soft-deleted rows, and bad keys.
+        assert!(matches!(
+            store
+                .fork_conversation(&source.id, 0, None, None, None)
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .fork_conversation(&source.id, -2, None, None, None)
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .fork_conversation(&source.id, a1.id, Some("   "), None, None)
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .fork_conversation(&source.id, a1.id, None, None, Some("not-a-uuid"))
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .fork_conversation("missing-conv", a1.id, None, None, None)
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .fork_conversation(&source.id, other_msg.id, None, None, None)
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            store
+                .fork_conversation(&source.id, old_a1.id, None, None, None)
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+
+        // 1. Assistant fork mid-thread clones active messages `id <= a1.id`, preserving rich fields,
+        // excluding superseded rows, inheriting weight_id when active_weight_id is None, and
+        // leaving settings.active_conversation_id untouched.
+        let fork_key = "1c8eea11-599f-4609-bc60-fe8db40d45fb";
+        let assistant_fork = store
+            .fork_conversation(&source.id, a1.id, None, None, Some(fork_key))
+            .await
+            .unwrap();
+        assert_eq!(assistant_fork.id, format!("fork-{fork_key}"));
+        assert_eq!(assistant_fork.title, "SQLite WAL (fork)");
+        assert_eq!(assistant_fork.weight_id.as_deref(), Some("source-weight"));
+        assert_eq!(assistant_fork.created_at, assistant_fork.updated_at);
+        assert_eq!(assistant_fork.messages.len(), 2);
+        assert_eq!(assistant_fork.messages[0].role, Role::User);
+        assert_eq!(assistant_fork.messages[0].content, u1.content);
+        assert_eq!(assistant_fork.messages[0].created_at, u1.created_at);
+        assert_ne!(assistant_fork.messages[0].id, u1.id);
+        assert_eq!(assistant_fork.messages[1].role, Role::Assistant);
+        assert_eq!(assistant_fork.messages[1].content, a1.content);
+        assert_eq!(assistant_fork.messages[1].weights_name, a1.weights_name);
+        assert_eq!(assistant_fork.messages[1].sources, sources);
+        assert_eq!(assistant_fork.messages[1].created_at, a1.created_at);
+        assert!(assistant_fork.messages[1].id > assistant_fork.messages[0].id);
+
+        // Settings active_conversation_id remains pointing at source.
+        assert_eq!(
+            store
+                .get_settings()
+                .await
+                .unwrap()
+                .active_conversation_id
+                .as_deref(),
+            Some(source.id.as_str())
+        );
+
+        // Idempotency-Key replay returns the exact same fork without duplicating rows.
+        let replayed = store
+            .fork_conversation(
+                &source.id,
+                a1.id,
+                None,
+                Some("other-weight"),
+                Some(fork_key),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed, assistant_fork);
+
+        // 2. User fork mid-thread clones strictly prior active context (`id < u2.id`) and applies
+        // collision-free `(fork 2)` naming + active_weight_id override.
+        let user_fork = store
+            .fork_conversation(&source.id, u2.id, None, Some("override-weight"), None)
+            .await
+            .unwrap();
+        assert_eq!(user_fork.title, "SQLite WAL (fork 2)");
+        assert_eq!(user_fork.weight_id.as_deref(), Some("override-weight"));
+        assert_eq!(user_fork.messages.len(), 2);
+        assert_eq!(user_fork.messages[0].content, u1.content);
+        assert_eq!(user_fork.messages[1].content, a1.content);
+
+        // 3. First user message fork yields an empty independent thread and normalizes fork-of-fork.
+        let first_user_fork = store
+            .fork_conversation(
+                &assistant_fork.id,
+                assistant_fork.messages[0].id,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_user_fork.title, "SQLite WAL (fork 3)");
+        assert!(first_user_fork.messages.is_empty());
+
+        // Sending a first prompt into an empty fork preserves its fork title.
+        store
+            .append_message(
+                &first_user_fork.id,
+                Role::User,
+                "Revised opening",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_conversation(&first_user_fork.id)
+                .await
+                .unwrap()
+                .title,
+            "SQLite WAL (fork 3)"
+        );
+
+        // Forking `(fork 2)` also strips the numbered suffix cleanly to produce `(fork 4)`.
+        let fourth_fork = store
+            .fork_conversation(&user_fork.id, user_fork.messages[1].id, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(fourth_fork.title, "SQLite WAL (fork 4)");
+
+        // Soft-deleting `(fork 3)` allows the next fork to reuse the lowest free slot `(fork 3)`.
+        store
+            .delete_conversation(&first_user_fork.id)
+            .await
+            .unwrap();
+        let reused_slot = store
+            .fork_conversation(&source.id, a2.id, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(reused_slot.title, "SQLite WAL (fork 3)");
+        assert_eq!(reused_slot.messages.len(), 4);
+
+        // Explicit title override trims surrounding whitespace; wildcard titles and `(fork 1)`
+        // are handled literally without stripping N < 2.
+        let custom_fork = store
+            .fork_conversation(
+                &source.id,
+                a1.id,
+                Some("  100% _fast_ (fork 1)  "),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(custom_fork.title, "100% _fast_ (fork 1)");
+        let wildcard_fork = store
+            .fork_conversation(
+                &custom_fork.id,
+                custom_fork.messages[1].id,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(wildcard_fork.title, "100% _fast_ (fork 1) (fork)");
+
+        // Soft-deleting a keyed fork causes idempotency replay to return NotFound instead of
+        // resurrecting or colliding on primary key.
+        let doomed_key = "2d9ffb22-6a0a-4710-cd71-0f9ec51e560c";
+        let doomed = store
+            .fork_conversation(&source.id, a1.id, None, None, Some(doomed_key))
+            .await
+            .unwrap();
+        store.delete_conversation(&doomed.id).await.unwrap();
+        assert!(matches!(
+            store
+                .fork_conversation(&source.id, a1.id, None, None, Some(doomed_key))
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+
+        // Mutating the fork leaves the source unchanged and vice versa.
+        store
+            .append_message(
+                &assistant_fork.id,
+                Role::User,
+                "Branch follow-up",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_conversation(&source.id)
+                .await
+                .unwrap()
+                .messages
+                .len(),
+            4
+        );
+        assert_eq!(
+            store
+                .get_conversation(&assistant_fork.id)
+                .await
+                .unwrap()
+                .messages
+                .len(),
+            3
+        );
+
+        // Forking a soft-deleted source fails with NotFound while existing forks remain readable.
+        store.delete_conversation(&source.id).await.unwrap();
+        assert!(matches!(
+            store
+                .fork_conversation(&source.id, a1.id, None, None, None)
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert_eq!(
+            store
+                .get_conversation(&assistant_fork.id)
+                .await
+                .unwrap()
+                .messages
+                .len(),
+            3
+        );
+
+        // Replaying the original key still returns the active fork even after source deletion.
+        let replayed_after_source_delete = store
+            .fork_conversation(&source.id, a1.id, None, None, Some(fork_key))
+            .await
+            .unwrap();
+        assert_eq!(replayed_after_source_delete.id, assistant_fork.id);
+
+        (source.id, assistant_fork.id, user_fork.id)
+    };
+
+    // Reopening from disk preserves forked threads and exact active counts.
+    let reopened = Storage::open(&db_path).await.unwrap();
+    assert!(matches!(
+        reopened.get_conversation(&source_id).await,
+        Err(StorageError::NotFound(_))
+    ));
+    let persisted_assistant = reopened.get_conversation(&assistant_fork_id).await.unwrap();
+    assert_eq!(persisted_assistant.title, "SQLite WAL (fork)");
+    assert_eq!(persisted_assistant.messages.len(), 3);
+    let persisted_user = reopened.get_conversation(&user_fork_id).await.unwrap();
+    assert_eq!(persisted_user.title, "SQLite WAL (fork 2)");
+    assert_eq!(persisted_user.messages.len(), 2);
+}
+
+#[tokio::test]
 async fn open_in_dir_creates_localchat_db() {
     let dir = tempfile::tempdir().unwrap();
     let store = Storage::open_in_dir(dir.path()).await.unwrap();

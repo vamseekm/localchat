@@ -256,3 +256,13 @@ pub struct EditConversationMessageRequest {
     #[garde(range(min = 1))]
     pub expected_last_message_id: Option<i64>,
 }
+
+/// Request body accepted by `POST /api/conversations/{id}/fork`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct ForkConversationRequest {
+    #[garde(range(min = 1))]
+    pub message_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_non_blank))]
+    pub title: Option<String>,
+}

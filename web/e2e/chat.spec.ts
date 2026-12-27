@@ -786,3 +786,284 @@ test('Edit handles pre-token stop, SSE error, 409 conflict, dangling prompt sync
     release.resolve();
   }
 });
+
+test('Fork assistant and user messages navigate cleanly, prefill prompts, sync new IDs, and stay independent', async ({ page }) => {
+  type Msg = { id: number; role: 'user' | 'assistant'; content: string; sources?: { title: string; url: string }[] };
+  type Conv = { id: string; title: string; updated_at: number; messages: Msg[] };
+
+  let nextMsgId = 100;
+  let nextForkNum = 1;
+  let now = 10;
+  let activeId: string | null = 'src';
+  const forkCalls: { convId: string; messageId: number; key: string | undefined }[] = [];
+  const sentCalls: { convId: string; content: string }[] = [];
+  const regenCalls: { convId: string; expected: number | undefined }[] = [];
+
+  const convs = new Map<string, Conv>([
+    [
+      'src',
+      {
+        id: 'src',
+        title: 'SQLite WAL',
+        updated_at: 1,
+        messages: [
+          { id: 10, role: 'user', content: 'Explain WAL mode' },
+          { id: 11, role: 'assistant', content: 'WAL allows concurrent reads.' },
+          { id: 12, role: 'user', content: 'Compare with rollback journal' },
+          { id: 13, role: 'assistant', content: 'Rollback journals block readers on commit.' }
+        ]
+      }
+    ]
+  ]);
+
+  const sortedSummaries = () =>
+    Array.from(convs.values())
+      .sort((a, b) => b.updated_at - a.updated_at)
+      .map(({ id, title, updated_at }) => ({ id, title, updated_at }));
+
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const forkMatch = path.match(/^\/api\/conversations\/([^/]+)\/fork$/);
+    const msgMatch = path.match(/^\/api\/conversations\/([^/]+)\/messages$/);
+    const regenMatch = path.match(/^\/api\/conversations\/([^/]+)\/regenerate$/);
+    const convMatch = path.match(/^\/api\/conversations\/([^/]+)$/);
+
+    if (path === '/api/settings') {
+      if (request.method() === 'PATCH') {
+        const body = request.postDataJSON();
+        if ('active_conversation_id' in body) activeId = body.active_conversation_id;
+      }
+      await route.fulfill({ json: { active_conversation_id: activeId, enable_thinking: true } });
+    } else if (path === '/api/settings/selection-tickets') {
+      await route.fulfill({ json: ++now });
+    } else if (path === '/api/conversations' && request.method() === 'GET') {
+      await route.fulfill({ json: sortedSummaries() });
+    } else if (forkMatch) {
+      const convId = decodeURIComponent(forkMatch[1]);
+      const body = request.postDataJSON();
+      const key = request.headers()['idempotency-key'];
+      forkCalls.push({ convId, messageId: body.message_id, key });
+      const source = convs.get(convId)!;
+      const targetIdx = source.messages.findIndex(m => m.id === body.message_id);
+      const target = source.messages[targetIdx];
+      const sliceEnd = target.role === 'assistant' ? targetIdx + 1 : targetIdx;
+      const forkId = `fork-${nextForkNum}`;
+      const suffix = nextForkNum === 1 ? '(fork)' : `(fork ${nextForkNum})`;
+      nextForkNum += 1;
+      const cloned: Conv = {
+        id: forkId,
+        title: `SQLite WAL ${suffix}`,
+        updated_at: ++now,
+        messages: source.messages.slice(0, sliceEnd).map(m => ({ ...m, id: nextMsgId++ }))
+      };
+      convs.set(forkId, cloned);
+      await route.fulfill({ status: 201, json: cloned });
+    } else if (msgMatch) {
+      const convId = decodeURIComponent(msgMatch[1]);
+      const content = request.postDataJSON().content;
+      sentCalls.push({ convId, content });
+      const conv = convs.get(convId)!;
+      conv.updated_at = ++now;
+      conv.messages.push(
+        { id: nextMsgId++, role: 'user', content },
+        { id: nextMsgId++, role: 'assistant', content: `Reply to: ${content}` }
+      );
+      await route.fulfill({
+        contentType: 'text/event-stream',
+        body: `data: ${JSON.stringify({ type: 'token', data: `Reply to: ${content}` })}\n\ndata: {"type":"done"}\n\n`
+      });
+    } else if (regenMatch) {
+      const convId = decodeURIComponent(regenMatch[1]);
+      const body = request.postDataJSON();
+      regenCalls.push({ convId, expected: body.expected_message_id });
+      const conv = convs.get(convId)!;
+      conv.updated_at = ++now;
+      conv.messages[conv.messages.length - 1] = {
+        id: nextMsgId++,
+        role: 'assistant',
+        content: 'Regenerated forked answer.'
+      };
+      await route.fulfill({
+        contentType: 'text/event-stream',
+        body: 'data: {"type":"token","data":"Regenerated forked answer."}\n\ndata: {"type":"done"}\n\n'
+      });
+    } else if (convMatch) {
+      const convId = decodeURIComponent(convMatch[1]);
+      await route.fulfill({ json: convs.get(convId) });
+    } else if (path === '/api/weights/status') {
+      await route.fulfill({ json: { status: 'ready', weights_name: 'Test Weights' } });
+    } else {
+      await route.fulfill({ json: { weights: [] } });
+    }
+  });
+
+  await page.goto('/chat/src');
+  const draft = page.getByRole('textbox', { name: 'Message', exact: true });
+  await expect(page.getByRole('button', { name: 'Fork from message' })).toHaveCount(2);
+  await expect(page.getByRole('button', { name: 'Fork from reply' })).toHaveCount(2);
+
+  // 1. Fork from the first assistant reply: navigates to fork, places it first in sidebar,
+  // keeps composer empty & focused, supports Regenerate, and Back returns to untouched source.
+  await page.getByRole('button', { name: 'Fork from reply' }).nth(0).click();
+  await expect(page).toHaveURL(/\/chat\/fork-1$/);
+  await expect(page.getByRole('link', { name: 'SQLite WAL (fork)' })).toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('.conversations .row a').first()).toHaveText('SQLite WAL (fork)');
+  await expect(draft).toHaveValue('');
+  await expect(draft).toBeFocused();
+  await expect(page.locator('.thread .user')).toHaveText(['Explain WAL mode']);
+  await expect(page.getByText('WAL allows concurrent reads.')).toBeVisible();
+  await expect(page.getByText('Compare with rollback journal')).toHaveCount(0);
+  expect(forkCalls[0]).toMatchObject({ convId: 'src', messageId: 11 });
+  expect(forkCalls[0].key).toBeTruthy();
+
+  await page.getByRole('button', { name: 'Regenerate reply' }).click();
+  await expect(page.getByText('Regenerated forked answer.')).toBeVisible();
+  expect(regenCalls).toHaveLength(1);
+  expect(regenCalls[0].convId).toBe('fork-1');
+
+  await page.goBack();
+  await expect(page).toHaveURL(/\/chat\/src$/);
+  await expect(page.getByText('WAL allows concurrent reads.')).toBeVisible();
+  await expect(page.getByText('Rollback journals block readers on commit.')).toBeVisible();
+
+  // 2. Fork from second user message: keeps prior context [u1, a1], prefills composer with u2
+  // with caret at end, and edited send writes to fork-2 without mutating source.
+  await page.getByRole('button', { name: 'Fork from message' }).nth(1).click();
+  await expect(page).toHaveURL(/\/chat\/fork-2$/);
+  await expect(page.locator('.thread .user')).toHaveText(['Explain WAL mode']);
+  await expect(page.getByText('WAL allows concurrent reads.')).toBeVisible();
+  await expect(draft).toHaveValue('Compare with rollback journal');
+  await expect(draft).toBeFocused();
+  const caretPos = await draft.evaluate(el => (el as HTMLTextAreaElement).selectionStart);
+  expect(caretPos).toBe('Compare with rollback journal'.length);
+
+  await draft.fill('Compare with journal_mode=MEMORY');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('Reply to: Compare with journal_mode=MEMORY')).toBeVisible();
+  expect(sentCalls[0]).toEqual({ convId: 'fork-2', content: 'Compare with journal_mode=MEMORY' });
+  expect(convs.get('src')!.messages[2].content).toBe('Compare with rollback journal');
+
+  // 3. Immediate Fork on the freshly sent user turn works without reload via synced message IDs.
+  const userForkButtons = page.getByRole('button', { name: 'Fork from message' });
+  await expect(userForkButtons).toHaveCount(2);
+  await expect(userForkButtons.nth(1)).toBeEnabled();
+  await userForkButtons.nth(1).click();
+  await expect(page).toHaveURL(/\/chat\/fork-3$/);
+  await expect(draft).toHaveValue('Compare with journal_mode=MEMORY');
+
+  // 4. Forking the very first user message opens an empty centered composer prefilled with u1,
+  // and sending commits directly into fork-4.
+  await page.goto('/chat/src');
+  await page.getByRole('button', { name: 'Fork from message' }).nth(0).click();
+  await expect(page).toHaveURL(/\/chat\/fork-4$/);
+  await expect(page.locator('.centered-stage')).toBeVisible();
+  await expect(draft).toHaveValue('Explain WAL mode');
+  await expect(draft).toBeFocused();
+  await draft.fill('Explain WAL checkpoints');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('Reply to: Explain WAL checkpoints')).toBeVisible();
+  expect(sentCalls[1]).toEqual({ convId: 'fork-4', content: 'Explain WAL checkpoints' });
+});
+
+test('Fork disables while streaming, retries idempotently after error, and fits narrow layout', async ({ page }) => {
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const forkKeys: string[] = [];
+  let failNextFork = true;
+
+  const chat = {
+    id: 'guard-chat',
+    title: 'Guard chat',
+    updated_at: 1,
+    messages: [
+      { id: 1, role: 'user', content: 'First prompt' },
+      { id: 2, role: 'assistant', content: 'First answer' }
+    ]
+  };
+  const forked = {
+    id: 'guard-fork',
+    title: 'Guard chat (fork)',
+    updated_at: 2,
+    messages: [
+      { id: 11, role: 'user', content: 'First prompt' },
+      { id: 12, role: 'assistant', content: 'First answer' }
+    ]
+  };
+
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/settings') {
+      await route.fulfill({ json: { active_conversation_id: chat.id, enable_thinking: true } });
+    } else if (path === '/api/settings/selection-tickets') {
+      await route.fulfill({ json: 1 });
+    } else if (path === '/api/conversations') {
+      await route.fulfill({ json: failNextFork ? [chat] : [forked, chat] });
+    } else if (path === `/api/conversations/${chat.id}`) {
+      await route.fulfill({ json: chat });
+    } else if (path === `/api/conversations/${forked.id}`) {
+      await route.fulfill({ json: forked });
+    } else if (path === `/api/conversations/${chat.id}/messages`) {
+      held.resolve();
+      await release.promise;
+      await route.abort('failed');
+    } else if (path === `/api/conversations/${chat.id}/fork`) {
+      forkKeys.push(request.headers()['idempotency-key'] ?? '');
+      if (failNextFork) {
+        failNextFork = false;
+        await route.fulfill({ status: 503, body: 'Temporary fork failure' });
+      } else {
+        await route.fulfill({ status: 201, json: forked });
+      }
+    } else if (path === '/api/weights/status') {
+      await route.fulfill({ json: { status: 'ready', weights_name: 'Test Weights' } });
+    } else {
+      await route.fulfill({ json: { weights: [] } });
+    }
+  });
+
+  try {
+    await page.goto(`/chat/${chat.id}`);
+
+    // 1. Fork buttons disable while a reply is streaming.
+    await page.getByRole('textbox', { name: 'Message' }).fill('Streaming turn');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await held.promise;
+    await expect(page.getByRole('button', { name: 'Fork from message' }).first()).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Fork from reply' }).first()).toBeDisabled();
+    await page.getByRole('button', { name: /Stop/ }).click();
+    await expect(page.getByRole('button', { name: 'Fork from reply' }).first()).toBeEnabled();
+
+    // 2. Transient fork failure alerts without leaving source, and retry reuses Idempotency-Key.
+    await page.getByRole('button', { name: 'Fork from reply' }).first().click();
+    await expect(page.getByRole('alert')).toContainText('Temporary fork failure');
+    await expect(page).toHaveURL(/\/chat\/guard-chat$/);
+    await page.getByRole('button', { name: 'Fork from reply' }).first().click();
+    await expect(page).toHaveURL(/\/chat\/guard-fork$/);
+    expect(forkKeys).toHaveLength(2);
+    expect(forkKeys[0]).toBeTruthy();
+    expect(forkKeys[0]).toBe(forkKeys[1]);
+
+    // 3. Narrow mobile viewport (390x844): Edit + Fork and Copy + Regenerate + Fork fit cleanly.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('.mobile-bar')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Edit message' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Fork from message' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Copy reply' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Regenerate reply' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Fork from reply' })).toBeVisible();
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    expect(overflow).toBe(false);
+    for (const locator of [
+      page.getByRole('button', { name: 'Fork from message' }),
+      page.getByRole('button', { name: 'Fork from reply' })
+    ]) {
+      const box = (await locator.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(390);
+    }
+  } finally {
+    release.resolve();
+  }
+});

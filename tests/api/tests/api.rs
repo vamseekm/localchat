@@ -19,9 +19,10 @@ use futures::channel::mpsc::{self, UnboundedReceiver};
 use inference::{ActivityGuard, BoxFuture, InferenceEngine, UnloadError, WeightsTarget};
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus, GenerationParams,
-    HealthResponse, HubWeightFilesResponse, HubWeightSearchResponse, RegenerateReplyRequest,
-    ResearchPhase, Role, SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
+    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus,
+    ForkConversationRequest, GenerationParams, HealthResponse, HubWeightFilesResponse,
+    HubWeightSearchResponse, RegenerateReplyRequest, ResearchPhase, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
     UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightsFormat,
     WeightsResponse, sse::decode_sse_data_line,
 };
@@ -3479,4 +3480,289 @@ async fn edit_user_message_surfaces_concurrent_cas_conflict_via_sse_error_and_su
     assert!(saved_tool_conv.messages[1].content.contains("<python_run>"));
     assert!(saved_tool_conv.messages[1].content.contains("9 * 9 = 81."));
     assert!(saved_tool_conv.messages[1].sources.is_empty());
+}
+
+#[tokio::test]
+async fn fork_endpoint_validates_clones_replays_keys_and_supports_independent_followups() {
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    let engine = Arc::new(MockEngine::ready("Fork Weights · Q4_K_M"));
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(engine)
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+
+    // Seed an active conversation with two turns plus another conversation for cross-chat checks.
+    let source: Conversation = api.post("/api/conversations").await.json().await.unwrap();
+    let other: Conversation = api.post("/api/conversations").await.json().await.unwrap();
+    let _: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            active_conversation_id: Some(Some(source.id.clone())),
+            active_weight_id: Some(Some("active-fork-weight".to_string())),
+            ..Default::default()
+        }
+    );
+    let other_msg = storage
+        .append_message(&other.id, Role::User, "Other thread", None, None)
+        .await
+        .unwrap();
+
+    let first_events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", source.id),
+        &SendConversationMessageRequest {
+            content: "SQLite WAL overview".to_string(),
+        }
+    );
+    assert!(matches!(first_events.last(), Some(StreamEvent::Done)));
+    let second_events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", source.id),
+        &SendConversationMessageRequest {
+            content: "Compare checkpoints".to_string(),
+        }
+    );
+    assert!(matches!(second_events.last(), Some(StreamEvent::Done)));
+
+    let loaded_source: Conversation = get_json!(api, &format!("/api/conversations/{}", source.id));
+    assert_eq!(loaded_source.messages.len(), 4);
+    let u1 = &loaded_source.messages[0];
+    let a1 = &loaded_source.messages[1];
+    let u2 = &loaded_source.messages[2];
+
+    let fork_path = format!("/api/conversations/{}/fork", source.id);
+
+    // 400 Bad Request for garde validation failures and invalid Idempotency-Key headers.
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &fork_path,
+            &ForkConversationRequest {
+                message_id: 0,
+                title: None,
+            }
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &fork_path,
+            &ForkConversationRequest {
+                message_id: a1.id,
+                title: Some("   ".to_string()),
+            }
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let bad_key_resp = api
+        .client
+        .post(api.url(&fork_path))
+        .header("Idempotency-Key", "not-a-valid-uuid")
+        .json(&ForkConversationRequest {
+            message_id: a1.id,
+            title: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_key_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 404 Not Found for missing conversation, missing message, and cross-conversation message.
+    assert_eq!(
+        post_json_resp!(
+            api,
+            "/api/conversations/does-not-exist/fork",
+            &ForkConversationRequest {
+                message_id: a1.id,
+                title: None,
+            }
+        )
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &fork_path,
+            &ForkConversationRequest {
+                message_id: 999_999,
+                title: None,
+            }
+        )
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &fork_path,
+            &ForkConversationRequest {
+                message_id: other_msg.id,
+                title: None,
+            }
+        )
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Assistant message fork with Idempotency-Key returns 201 Created, clones id <= a1.id,
+    // applies active_weight_id, and leaves settings.active_conversation_id untouched.
+    let key = "7f4e90c2-3b12-4c7d-9a4b-6f35a9c11234";
+    let fork_req = ForkConversationRequest {
+        message_id: a1.id,
+        title: None,
+    };
+    let created_resp = api
+        .client
+        .post(api.url(&fork_path))
+        .header("Idempotency-Key", key)
+        .json(&fork_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let assistant_fork: Conversation = created_resp.json().await.unwrap();
+    assert_eq!(assistant_fork.id, format!("fork-{key}"));
+    assert_eq!(assistant_fork.title, "SQLite WAL overview (fork)");
+    assert_eq!(
+        assistant_fork.weight_id.as_deref(),
+        Some("active-fork-weight")
+    );
+    assert_eq!(assistant_fork.messages.len(), 2);
+    assert_eq!(assistant_fork.messages[0].content, u1.content);
+    assert_eq!(assistant_fork.messages[1].content, a1.content);
+
+    // Active conversation in settings remains the source thread.
+    let settings_after: Settings = get_json!(api, "/api/settings");
+    assert_eq!(
+        settings_after.active_conversation_id.as_deref(),
+        Some(source.id.as_str())
+    );
+
+    // Repeating the same Idempotency-Key replays the same fork without creating duplicates.
+    let replay_resp = api
+        .client
+        .post(api.url(&fork_path))
+        .header("Idempotency-Key", key)
+        .json(&fork_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::CREATED);
+    let replayed: Conversation = replay_resp.json().await.unwrap();
+    assert_eq!(replayed, assistant_fork);
+
+    // User message fork clones strictly prior context (`id < u2.id`) and increments auto-name.
+    let user_fork_resp = post_json_resp!(
+        api,
+        &fork_path,
+        &ForkConversationRequest {
+            message_id: u2.id,
+            title: None,
+        }
+    );
+    assert_eq!(user_fork_resp.status(), StatusCode::CREATED);
+    let user_fork: Conversation = user_fork_resp.json().await.unwrap();
+    assert_eq!(user_fork.title, "SQLite WAL overview (fork 2)");
+    assert_eq!(user_fork.messages.len(), 2);
+
+    // First user message fork with explicit title starts empty.
+    let first_user_fork_resp = post_json_resp!(
+        api,
+        &fork_path,
+        &ForkConversationRequest {
+            message_id: u1.id,
+            title: Some("Fresh branch".to_string()),
+        }
+    );
+    assert_eq!(first_user_fork_resp.status(), StatusCode::CREATED);
+    let first_user_fork: Conversation = first_user_fork_resp.json().await.unwrap();
+    assert_eq!(first_user_fork.title, "Fresh branch");
+    assert!(first_user_fork.messages.is_empty());
+
+    // Follow-up regenerate, edit, and send on forked threads work without mutating source.
+    let regen_events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/regenerate", assistant_fork.id),
+        &RegenerateReplyRequest {
+            expected_message_id: Some(assistant_fork.messages[1].id),
+        }
+    );
+    assert!(matches!(regen_events.last(), Some(StreamEvent::Done)));
+
+    let send_events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", user_fork.id),
+        &SendConversationMessageRequest {
+            content: "Edited follow-up prompt".to_string(),
+        }
+    );
+    assert!(matches!(send_events.last(), Some(StreamEvent::Done)));
+
+    let edit_events = post_sse!(
+        api,
+        &format!(
+            "/api/conversations/{}/messages/{}/edit",
+            user_fork.id, user_fork.messages[0].id
+        ),
+        &EditConversationMessageRequest {
+            content: "Rewritten opening on fork".to_string(),
+            expected_last_message_id: None,
+        }
+    );
+    assert!(matches!(edit_events.last(), Some(StreamEvent::Done)));
+
+    let source_after: Conversation = get_json!(api, &format!("/api/conversations/{}", source.id));
+    assert_eq!(source_after.messages.len(), 4);
+    assert_eq!(source_after.messages[0].content, "SQLite WAL overview");
+    assert_eq!(source_after.messages[2].content, "Compare checkpoints");
+
+    let user_fork_after: Conversation =
+        get_json!(api, &format!("/api/conversations/{}", user_fork.id));
+    assert_eq!(user_fork_after.messages.len(), 2);
+    assert_eq!(
+        user_fork_after.messages[0].content,
+        "Rewritten opening on fork"
+    );
+
+    // Soft-deleting the keyed fork causes key replay to return 404; soft-deleting source also 404s.
+    assert_eq!(
+        api.delete_status(&format!("/api/conversations/{}", assistant_fork.id))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    let deleted_replay = api
+        .client
+        .post(api.url(&fork_path))
+        .header("Idempotency-Key", key)
+        .json(&fork_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted_replay.status(), StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        api.delete_status(&format!("/api/conversations/{}", source.id))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &fork_path,
+            &ForkConversationRequest {
+                message_id: a1.id,
+                title: None,
+            }
+        )
+        .status(),
+        StatusCode::NOT_FOUND
+    );
 }

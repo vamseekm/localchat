@@ -6,7 +6,7 @@ Private local LLM chat app in a single Rust binary with in-process `llama.cpp` G
 
 ## Features
 
-- **Single-binary local GGUF chat**: Embedded SvelteKit web interface paired with in-process `llama.cpp` inference, Apple Silicon Metal GPU acceleration on macOS, inline editing of any past user prompt, and one-click regeneration of the last assistant reply.
+- **Single-binary local GGUF chat**: Embedded SvelteKit web interface paired with in-process `llama.cpp` inference, Apple Silicon Metal GPU acceleration on macOS, inline editing of any past user prompt, conversation forking from any message, and one-click regeneration of the last assistant reply.
 - **Hugging Face GGUF weights manager**: Search Hugging Face for GGUF models, inspect model cards, choose quantizations (including multi-shard splits), queue resumable downloads that reuse your shared Hugging Face cache, unload active weights on demand, and configure idle auto-unloading in Settings.
 - **Thinking mode and native tool calling**: Toggle `Think` with collapsible reasoning sections, model-agnostic Jinja chat templates, and native tool calling.
 - **Embedded Python sandbox**: Pure-Rust `monty` VM with no external Python install and no host file or network access, supporting manual `Run` on Python code blocks and automatic `run_python` (`Python`) execution.

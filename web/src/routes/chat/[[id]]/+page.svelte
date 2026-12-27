@@ -65,6 +65,8 @@
   let session = new AbortController();
   let stream: AbortController | undefined;
   let creation: { action: 'new' | 'send'; key: string } | undefined;
+  let pendingFork: { sourceId: string; messageId: number; key: string } | undefined;
+  let pendingForkDraft: { id: string; content: string } | undefined;
 
   let canChangeConversation = $derived(phase === 'idle' || phase === 'streaming');
   let activeTitle = $derived(rows.find(row => row.id === id)?.title ?? 'New chat');
@@ -106,6 +108,8 @@
     shell.railBody = null;
     shell.mobileAction = null;
     shell.mobileTitle = '';
+    pendingFork = undefined;
+    pendingForkDraft = undefined;
   });
 
   /** Fail clearly when the server omits a required JSON response. */
@@ -170,6 +174,10 @@
   async function load(requested: string, retryDestination?: string) {
     leave();
     creation = undefined;
+    pendingFork = undefined;
+    if (pendingForkDraft && requested && pendingForkDraft.id !== requested) {
+      pendingForkDraft = undefined;
+    }
     selectionTicket = undefined;
     session = new AbortController();
     const { signal } = session;
@@ -212,9 +220,18 @@
         error = 'Conversation not found.';
       }
       if (!signal.aborted) {
+        const forkedDraft = pendingForkDraft?.id === key ? pendingForkDraft.content : undefined;
+        pendingForkDraft = undefined;
+        if (forkedDraft !== undefined) draft = forkedDraft;
         phase = 'idle';
         await tick();
-        prompt?.focus();
+        if (prompt) {
+          prompt.focus();
+          if (forkedDraft !== undefined) {
+            const end = prompt.value.length;
+            prompt.setSelectionRange(end, end);
+          }
+        }
         await scrollDown();
       }
     } catch (e) {
@@ -258,17 +275,67 @@
     return time >= +today ? 'Yesterday' : 'Earlier';
   }
 
+  /** Generate a 128-bit hex idempotency key for conversation creation and fork retries. */
+  function randomKey() {
+    const bytesBuf = crypto.getRandomValues(new Uint8Array(16));
+    return Array.from(bytesBuf, b => b.toString(16).padStart(2, '0')).join('');
+  }
+
   /** Keep the same key when the server commits a creation but its response is lost. */
   async function create(action: 'new' | 'send', signal: AbortSignal) {
     if (creation?.action !== action) {
-      const bytesBuf = crypto.getRandomValues(new Uint8Array(16));
-      creation = { action, key: Array.from(bytesBuf, b => b.toString(16).padStart(2, '0')).join('') };
+      creation = { action, key: randomKey() };
     }
     const conv = await json<Conversation>('/api/conversations', {
       method: 'POST', headers: { 'Idempotency-Key': creation.key }, body: {}, signal
     });
     if (!signal.aborted) creation = undefined;
     return conv;
+  }
+
+  /** Fork the active thread from `message`, prefilling the composer when forking a user prompt. */
+  async function forkFrom(message: Message) {
+    if (
+      phase !== 'idle' ||
+      savingThink ||
+      savingWebSearch ||
+      savingAuto ||
+      !id ||
+      message.id === undefined
+    ) {
+      return;
+    }
+    const { signal } = session;
+    if (pendingFork?.sourceId !== id || pendingFork.messageId !== message.id) {
+      pendingFork = { sourceId: id, messageId: message.id, key: randomKey() };
+    }
+    const { key } = pendingFork;
+    phase = 'saving';
+    error = '';
+    weightsMenuOpen = false;
+    editingIndex = null;
+    editDraft = '';
+    try {
+      const fork = await json<Conversation>(`${path()}/fork`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': key },
+        body: { message_id: message.id },
+        signal
+      });
+      if (signal.aborted) return;
+      pendingFork = undefined;
+      pendingForkDraft =
+        message.role === 'user' ? { id: fork.id, content: message.content } : undefined;
+      closeNarrowDrawer();
+      await goto('/chat/' + encodeURIComponent(fork.id));
+    } catch (e) {
+      if (!signal.aborted) {
+        pendingForkDraft = undefined;
+        error = String(e);
+      }
+    } finally {
+      if (!signal.aborted) phase = 'idle';
+    }
   }
 
   /** Create, rename, or delete a thread and restore the corresponding route. */
@@ -729,6 +796,16 @@
   </svg>
 {/snippet}
 
+{#snippet forkIcon()}
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="5" cy="3.5" r="1.5" />
+    <circle cx="11" cy="3.5" r="1.5" />
+    <circle cx="5" cy="12.5" r="1.5" />
+    <path d="M5 5v6" />
+    <path d="M11 5v1.5A2.5 2.5 0 0 1 8.5 9H5" />
+  </svg>
+{/snippet}
+
 {#snippet mobileAction()}
   <button
     class="mobile-new"
@@ -1049,6 +1126,16 @@
                     {@render editIcon()}
                     Edit
                   </button>
+                  <button
+                    type="button"
+                    class="copy-btn"
+                    aria-label="Fork from message"
+                    disabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || message.id === undefined}
+                    onclick={() => void forkFrom(message)}
+                  >
+                    {@render forkIcon()}
+                    Fork
+                  </button>
                 </div>
               </div>
             {/if}
@@ -1062,6 +1149,9 @@
                 canRegenerate={i === messages.length - 1 && i > 0 && messages[i - 1]?.role === 'user'}
                 regenerateDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
                 onRegenerate={regenerate}
+                canFork={message.id !== undefined}
+                forkDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
+                onFork={() => void forkFrom(message)}
               />
             </div>
           {/if}
@@ -1299,6 +1389,7 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
+    gap: 4px;
   }
   .copy-btn {
     display: inline-flex;

@@ -133,6 +133,10 @@ impl ApiServer {
                     .delete(api::conversations::_id::delete::handle),
             )
             .route(
+                "/api/conversations/{id}/fork",
+                post(api::conversations::_id::fork::post::handle),
+            )
+            .route(
                 "/api/conversations/{id}/messages",
                 post(api::conversations::_id::messages::post::handle),
             )
