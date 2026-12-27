@@ -6,7 +6,7 @@ use reqwest::Client;
 
 use crate::{error::ResearchError, url_guard::is_private_ip};
 
-const USER_AGENT: &str = "lchat/0.1 (local research assistant)";
+const USER_AGENT: &str = "localchat/0.1 (local research assistant)";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Boxed `Send` future returned by [`WebTransport`] operations.

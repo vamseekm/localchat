@@ -2143,5 +2143,10 @@ async fn download_queue_persists_and_auto_resumes_after_restart_without_unpausin
             total_bytes: Some(payload_c.len() as u64),
         }
     );
-    assert!(!cache_dir.path().join(".lchat-download-queue.json").exists());
+    assert!(
+        !cache_dir
+            .path()
+            .join(".localchat-download-queue.json")
+            .exists()
+    );
 }

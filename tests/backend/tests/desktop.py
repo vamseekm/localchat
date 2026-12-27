@@ -22,15 +22,15 @@ class DesktopTest(unittest.TestCase):
             record = base / "opened"
             for name in ("open", "xdg-open"):
                 opener = base / name
-                opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$LCHAT_OPEN_LOG"\n')
+                opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$LOCALCHAT_OPEN_LOG"\n')
                 opener.chmod(0o755)
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
             url = f"http://127.0.0.1:{port}"
-            env = dict(os.environ, PATH=f"{base}:{os.environ['PATH']}", LCHAT_PORT=str(port),
-                       LCHAT_DATA_DIR=str(base / "data"), HF_HOME=str(base / "hf"),
-                       LCHAT_OPEN_LOG=str(record))
+            env = dict(os.environ, PATH=f"{base}:{os.environ['PATH']}", LOCALCHAT_PORT=str(port),
+                       LOCALCHAT_DATA_DIR=str(base / "data"), HF_HOME=str(base / "hf"),
+                       LOCALCHAT_OPEN_LOG=str(record))
             launcher = subprocess.Popen(["just", "desktop"], cwd=root, env=env,
                                         start_new_session=True)
             try:
@@ -49,6 +49,10 @@ class DesktopTest(unittest.TestCase):
                 with urlopen(url + chunk, timeout=5) as response:
                     self.assertIn("javascript", response.headers["Content-Type"])
                     self.assertEqual(response.read(), (build / chunk[1:]).read_bytes())
+                for asset in ("favicon.svg", "manifest.webmanifest", "robots.txt"):
+                    with urlopen(f"{url}/{asset}", timeout=5) as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.read(), (build / asset).read_bytes())
                 for missing in ("/api/missing", "/missing.js"):
                     with self.assertRaises(HTTPError) as error:
                         urlopen(url + missing, timeout=5)
@@ -63,9 +67,9 @@ class DesktopTest(unittest.TestCase):
                     self.assertIn(b"data:", response.read())
 
                 # Only the disposable server may receive the browser suite's database writes.
-                if env.get("LCHAT_TEST_ISOLATED_BACKEND") == "1":
+                if env.get("LOCALCHAT_TEST_ISOLATED_BACKEND") == "1":
                     subprocess.run(["npm", "run", "test:routes"], cwd=root / "web", check=True,
-                                   env=dict(env, LCHAT_TEST_URL=url))
+                                   env=dict(env, LOCALCHAT_TEST_URL=url))
 
                 subprocess.run(["just", "desktop", url], cwd=root, env=env, check=True, timeout=10)
                 self.assertEqual(record.read_text().splitlines(), [url, url])

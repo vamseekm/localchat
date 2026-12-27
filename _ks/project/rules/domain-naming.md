@@ -1,6 +1,6 @@
-# `lchat` Domain Naming Rule
+# `localchat` Domain Naming Rule
 
-Extends [`_ks/code/general/rules/consistent-naming.md`](../../code/general/rules/consistent-naming.md) for `lchat`.
+Extends [`_ks/code/general/rules/consistent-naming.md`](../../code/general/rules/consistent-naming.md) for `localchat`.
 
 ## Canonical Terminology
 - Use **`weights`** as the canonical domain term for local GGUF model weights across every layer of the repository:
@@ -8,7 +8,7 @@ Extends [`_ks/code/general/rules/consistent-naming.md`](../../code/general/rules
   - **HTTP routes**: `/api/weights`, `/api/weights/{id}`, `/api/weights/{id}/{download,cancel,load}`.
   - **UI copy**: `Weights` navigation tab, weights catalog cards, and status text.
   - **Docs and comments**: `//!`, `///`, `//`, `README.md`, and `_ks/project/**`.
-- Do not mix stale `model` / `models` synonyms (such as `ModelStore`, `/api/models`, `--models-dir`, `LCHAT_MODEL`, or a `Models` tab) into `lchat`-owned interfaces.
+- Do not mix stale `model` / `models` synonyms (such as `ModelStore`, `/api/models`, `--models-dir`, `LOCALCHAT_MODEL`, or a `Models` tab) into `localchat`-owned interfaces.
 
 ## Allowed External Exceptions
 Keep external `model` / `models` names only where required by third-party libraries or external storage specifications:

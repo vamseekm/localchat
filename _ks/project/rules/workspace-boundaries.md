@@ -1,6 +1,6 @@
-# `lchat` Workspace Boundaries Rule
+# `localchat` Workspace Boundaries Rule
 
-Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/modular-architecture.md) and [`_ks/code/general/rules/modular-architecture.md`](../../code/general/rules/modular-architecture.md) for `lchat`.
+Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/modular-architecture.md) and [`_ks/code/general/rules/modular-architecture.md`](../../code/general/rules/modular-architecture.md) for `localchat`.
 
 ## Crate Ownership
 - `crates/protocol`: Shared target-agnostic wire DTOs, `<think>` parser, `garde` IO validators, and `sse` parser (`native` and `wasm32`).

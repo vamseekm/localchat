@@ -1,6 +1,6 @@
-# `lchat` Mirror Tests and Test/Production Separation Rule
+# `localchat` Mirror Tests and Test/Production Separation Rule
 
-Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/modular-architecture.md) and [`_ks/code/general/rules/minimal-code.md`](../../code/general/rules/minimal-code.md) for `lchat`.
+Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/modular-architecture.md) and [`_ks/code/general/rules/minimal-code.md`](../../code/general/rules/minimal-code.md) for `localchat`.
 
 ## Required Rules (No Exceptions)
 

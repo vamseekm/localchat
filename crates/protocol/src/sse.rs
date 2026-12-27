@@ -1,6 +1,6 @@
 use crate::chat::StreamEvent;
 
-/// Decodes one line from an `lchat` SSE stream into an optional [`StreamEvent`].
+/// Decodes one line from a `localchat` SSE stream into an optional [`StreamEvent`].
 ///
 /// Blank lines, SSE comments (`:`-prefixed), non-`data:` fields, and empty `data:` payloads return
 /// `Ok(None)`.

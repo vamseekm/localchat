@@ -1,7 +1,7 @@
 // Forward an old browser request after its document closes. Both writes reach SQLite.
 import { test, expect, type APIRequestContext } from '@playwright/test';
 
-test.skip(process.env.LCHAT_TEST_ISOLATED_BACKEND !== '1', 'Requires a disposable embedded server');
+test.skip(process.env.LOCALCHAT_TEST_ISOLATED_BACKEND !== '1', 'Requires a disposable embedded server');
 
 async function createChat(request: APIRequestContext, title: string): Promise<string> {
   const response = await request.post('/api/conversations', { data: { title } });

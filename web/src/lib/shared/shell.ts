@@ -5,7 +5,7 @@ import { get, readable, writable } from 'svelte/store';
 const NARROW_QUERY = '(width < 760px)';
 
 /** Context key shared between the root layout and active routes that populate the rail. */
-export const SHELL_CONTEXT = 'lchat-shell';
+export const SHELL_CONTEXT = 'localchat-shell';
 
 /** Reactive slots that routes can mount inside the unified Option A rail and narrow bar. */
 export interface ShellSlots {

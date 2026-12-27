@@ -30,11 +30,11 @@
   ] as const;
 
   let section = $derived(page.url.pathname.split('/')[1] || 'chat');
+  let currentSection = $derived(sections.find((item) => item.key === section));
   let collapsed = $derived(!$narrow && !$sidebarOpen);
   let drawerOpen = $derived($narrow && $sidebarOpen);
-  let headerTitle = $derived(
-    slots.mobileTitle || (sections.find((item) => item.key === section)?.label ?? 'lchat')
-  );
+  let headerTitle = $derived(slots.mobileTitle || (currentSection?.label ?? 'localchat'));
+  let pageTitle = $derived(currentSection ? `${currentSection.label} - localchat` : 'localchat');
 
   /** Close only the narrow slide-over drawer when Escape is not handled by a child control. */
   function handleKeydown(event: KeyboardEvent) {
@@ -44,7 +44,7 @@
   }
 </script>
 
-<svelte:head><title>lchat</title></svelte:head>
+<svelte:head><title>{pageTitle}</title></svelte:head>
 <svelte:window onkeydown={handleKeydown} />
 
 <div class="shell" class:narrow={$narrow}>
@@ -56,7 +56,7 @@
     <aside class="rail" class:collapsed aria-label="Workspace">
       <div class="rail-top">
         {#if !collapsed}
-          <a class="brand" href="/chat" onclick={closeNarrowDrawer}>lchat</a>
+          <a class="brand" href="/chat" onclick={closeNarrowDrawer}>localchat</a>
         {/if}
         <button
           class="toggle"

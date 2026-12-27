@@ -25,6 +25,11 @@ exclude = ["third_party/llama-cpp-sys-2"]
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
+description = "Private local LLM chat app in a single Rust binary with llama.cpp GGUF inference, Hugging Face downloads, web search, and an embedded Python sandbox"
+repository = "https://github.com/vamseekm/localchat"
+readme = "README.md"
+keywords = ["llm", "gguf", "llama-cpp", "local-ai", "chat"]
+categories = ["command-line-utilities", "web-programming"]
 
 [workspace.dependencies]
 anyhow = "1"

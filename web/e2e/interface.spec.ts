@@ -51,7 +51,7 @@ async function mockApp(page: Page) {
     temperature: 0.7,
     top_p: 0.9,
     system_prompt: 'Answer directly.\nUse verified SQLite settings.' as string | null,
-    storage_path: '/tmp/lchat.db'
+    storage_path: '/tmp/localchat.db'
   };
   let activeId = 'qwen3-8b:q4';
   const loadCalls: string[] = [];
@@ -273,6 +273,8 @@ test('Option A desktop Chat renders full-height rail, Markdown, thinking toggle,
   await page.goto('/chat/c1');
 
   await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+  await expect(page.locator('aside.rail .brand')).toHaveText('localchat');
+  await expect(page).toHaveTitle('Chat - localchat');
 
   // Desktop uses the full-height left rail without a top header bar or horizontal overflow.
   const shellGeometry = await page.evaluate(() => {
@@ -364,6 +366,7 @@ test('Option A desktop Chat renders full-height rail, Markdown, thinking toggle,
   // Switching to Weights keeps the rail brand anchored at the exact same x coordinate.
   await page.getByRole('link', { name: /^Weights/ }).click();
   await expect(page.getByRole('heading', { name: 'Weights', exact: true })).toBeVisible();
+  await expect(page).toHaveTitle('Weights - localchat');
   const weightsBrandLeft = await page.evaluate(() =>
     document.querySelector('aside.rail .brand')!.getBoundingClientRect().left
   );
@@ -476,6 +479,7 @@ test('Settings renders multi-line system prompt, synced sliders, switches, and s
   await page.setViewportSize({ width: 390, height: 844 });
   await mockApp(page);
   await page.goto('/settings');
+  await expect(page).toHaveTitle('Settings - localchat');
 
   const prompt = page.getByRole('textbox', { name: 'System prompt' });
   await expect(prompt).toHaveJSProperty('tagName', 'TEXTAREA');

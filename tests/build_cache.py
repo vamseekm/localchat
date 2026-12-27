@@ -43,6 +43,7 @@ class BuildCacheTest(unittest.TestCase):
                     shutil.copy2(root / name, tree / name)
                 (tree / "Cargo.toml").write_text(
                     '[package]\nname="backend"\nversion="0.1.0"\nedition="2024"\n'
+                    '[[bin]]\nname="localchat"\npath="src/main.rs"\n'
                     f'[dependencies]\nitoa="={version}"\n'
                 )
                 (tree / "src/main.rs").write_text(
@@ -67,7 +68,7 @@ class BuildCacheTest(unittest.TestCase):
             )
             self.assertEqual(warm.returncode, 0, warm.stderr)
             for tree, expected in ((first, "first 7"), (second, "updated 8")):
-                binary = tree / "build output/debug/backend"
+                binary = tree / "build output/debug/localchat"
                 self.assertEqual(subprocess.check_output([binary], text=True).strip(), expected)
             self.assertFalse((base / "inherited").exists())
 

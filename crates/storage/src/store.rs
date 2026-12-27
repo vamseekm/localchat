@@ -17,15 +17,15 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Resolves the default SQLite database file path using `LCHAT_DATA_DIR` or the platform local
-    /// app data directory (`lchat/lchat.db`).
+    /// Resolves the default SQLite database file path using `LOCALCHAT_DATA_DIR` or the platform
+    /// local app data directory (`localchat/localchat.db`).
     pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("LCHAT_DATA_DIR")
+        let base = std::env::var_os("LOCALCHAT_DATA_DIR")
             .filter(|val| !val.is_empty())
             .map(PathBuf::from)
-            .or_else(|| dirs::data_local_dir().map(|dir| dir.join("lchat")))
-            .unwrap_or_else(|| PathBuf::from(".lchat"));
-        base.join("lchat.db")
+            .or_else(|| dirs::data_local_dir().map(|dir| dir.join("localchat")))
+            .unwrap_or_else(|| PathBuf::from(".localchat"));
+        base.join("localchat.db")
     }
 
     /// Opens or creates the SQLite database at [`Storage::default_path`].
@@ -37,13 +37,13 @@ impl Storage {
         Self::open(Self::default_path()).await
     }
 
-    /// Opens or creates `lchat.db` inside `dir`.
+    /// Opens or creates `localchat.db` inside `dir`.
     ///
     /// # Errors
     /// Returns [`StorageError::Internal`] if creating `dir`, opening SQLite, or initializing the
     /// schema fails.
     pub async fn open_in_dir(dir: &Path) -> Result<Self, StorageError> {
-        Self::open(dir.join("lchat.db")).await
+        Self::open(dir.join("localchat.db")).await
     }
 
     /// Opens or creates a SQLite database at `path` and applies embedded Diesel migrations.

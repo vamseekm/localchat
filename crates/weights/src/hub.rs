@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::error::WeightError;
 
-pub(crate) const USER_AGENT: &str = "lchat/0.1";
+pub(crate) const USER_AGENT: &str = "localchat/0.1";
 const HUB_API_TIMEOUT: Duration = Duration::from_secs(20);
 const HUB_README_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_SEARCH_LIMIT: usize = 25;

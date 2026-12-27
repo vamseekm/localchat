@@ -1,4 +1,4 @@
-// Browser reader for the lchat conversation stream, thinking tags, and Python run records.
+// Browser reader for the localchat conversation stream, thinking tags, and Python run records.
 const openTag = '<think>';
 const closeTag = '</think>';
 const pythonOpenTag = '<python_run>';

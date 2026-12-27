@@ -1,4 +1,4 @@
-//! Reusable LLM tools and tool-execution domain crate for `lchat`.
+//! Reusable LLM tools and tool-execution domain crate for `localchat`.
 //!
 //! Owns the [`Tool`] interface, [`ToolCall`] / [`ToolOutput`] / [`ToolError`] types, the
 //! [`ToolRegistry`] multi-step tool-calling runner, [`ToolPrompt`] parsers and prompt builders,

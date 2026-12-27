@@ -1,0 +1,16 @@
+{
+  "name": "localchat",
+  "short_name": "localchat",
+  "description": "Private local LLM chat app with in-process llama.cpp GGUF inference, Hugging Face downloads, web search, and an embedded Python sandbox.",
+  "start_url": "/chat",
+  "display": "standalone",
+  "background_color": "#191919",
+  "theme_color": "#191919",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

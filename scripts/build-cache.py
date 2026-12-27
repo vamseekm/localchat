@@ -87,7 +87,7 @@ def ensure_submodules(root, target, env):
         return
     target.mkdir(parents=True, exist_ok=True)
     git_env = clean_git_env(root, env)
-    with locked(target / ".lchat-submodule-lock"):
+    with locked(target / ".localchat-submodule-lock"):
         # Collect uninitialized submodules ('-') and configured submodules with no checked-out files.
         status = subprocess.check_output(
             ["git", "submodule", "status", "--"], cwd=root, env=git_env, text=True
@@ -144,7 +144,7 @@ def main():
     repo_id = hashlib.sha256(common).hexdigest()[:12]
     version = subprocess.check_output(["rustc", "-V"], text=True).split()[1]
     data = Path(env.get("KODSWARM_DATA_DIR", Path.home() / ".kodswarm"))
-    default_seed = data / "cargo-seeds" / f"lchat-{repo_id}-rustc-{version}-libs"
+    default_seed = data / "cargo-seeds" / f"localchat-{repo_id}-rustc-{version}-libs"
     seed = (root / env.get("KODSWARM_CARGO_SEED_TARGET_DIR", default_seed)).resolve()
     if seed == target or seed in target.parents or target in seed.parents:
         sys.exit("The seed and Cargo target need separate directories.")
@@ -162,7 +162,7 @@ def main():
         target.mkdir(exist_ok=True)
 
     # Keep a second managed build from changing this target during publication.
-    with locked(target / ".lchat-cache-lock"):
+    with locked(target / ".localchat-cache-lock"):
         result = subprocess.run(sys.argv[1:], env=env)
         if result.returncode:
             return result.returncode if result.returncode > 0 else 128 - result.returncode

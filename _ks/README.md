@@ -4,7 +4,7 @@ This directory stores repository rules, durable user preferences, and verified t
 
 ## Active Layers
 - [`code/README.md`](code/README.md) — Portable coding packs (`general/`, `rust/`) that do not reference repository-specific paths or project names.
-- [`project/README.md`](project/README.md) — `lchat`-specific rules, preferences, architecture, subsystems, flows, and references.
+- [`project/README.md`](project/README.md) — `localchat`-specific rules, preferences, architecture, subsystems, flows, and references.
 
 `_ks/general/` (for non-code universal rules and preferences) is not created yet because no confirmed non-code entries exist.
 

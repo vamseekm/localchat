@@ -15,7 +15,7 @@ All `lib.rs` and `mod.rs` files are pure facades exporting only types and module
 | `crates/tools` | Reusable LLM `Tool` trait, `ToolRegistry`, `ToolPrompt`, and `WebSearchTool` | `tests/tools` (`tools-tests`) |
 | `crates/sandbox` | Pure-Rust embedded Python sandbox (`monty 1.7.0`) | `tests/sandbox` (`sandbox-tests`) |
 | `crates/api` | Pure Axum HTTP/SSE adapter wiring routes to `storage`, `weights`, `inference`, `tools`, and `sandbox` | `tests/api` (`api-tests`) |
-| `crates/backend` | Self-contained server binary + embedded static web assets (`WebAssets`) | `tests/backend` (`backend-tests`) |
+| `crates/backend` | Self-contained `localchat` server binary + embedded static web assets (`WebAssets`) | `tests/backend` (`backend-tests`) |
 | `web/` | SvelteKit browser application | `web/tests/` |
 
 See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for enforced dependency direction rules.
@@ -39,7 +39,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 - Git commit hooks: `just install-hooks` (sets `core.hooksPath` to `.githooks`; `.githooks/pre-commit` runs `just check-all`)
 - Lint and dead-code checks: `just lint` (`cargo fmt --all -- --check`, workspace Clippy with `-D warnings -D dead_code -D unused -D unreachable_code`, and `cargo machete`), `just dead-code` (Clippy/dead-code checks + `cargo machete`)
 - All check tasks: `just check-all` (`lint` + `dead-code` + `check` + `licenses` + `test`; aliased by `just verify`)
-- Browser-enabled checks: `just verify-browser` runs the full checks, `just web-routes`, and `just web-routes-embedded`. See the [browser setup](../../../README.md#browser-route-tests).
+- Browser-enabled checks: `just verify-browser` runs the full checks, `just web-routes`, and `just web-routes-embedded`. See [Development & Tests](../../../README.md#development--tests).
 - Mirror tests:
   - `cargo test -p protocol-tests`
   - `cargo test -p storage-tests`
@@ -52,7 +52,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
   - `cargo test -p backend-tests`
   - `just web-test`
 - Browser checks and static build: `just check`, `just web-build`, `just web-build-release`
-- Standalone self-contained release binary: `just build-release` (`target/release/backend`)
-- Managed app instance (`LCHAT_PORT` preview resource): `just dev` (builds SvelteKit app, embeds it into `backend`, serves web UI + API on `LCHAT_HOST` defaulting to `0.0.0.0`)
+- Standalone self-contained release binary: `just build-release` (`target/release/localchat`)
+- Managed app instance (`LOCALCHAT_PORT` preview resource): `just dev` (builds SvelteKit app, embeds it into `localchat`, serves web UI + API on `LOCALCHAT_HOST` defaulting to `0.0.0.0`)
 - Browser launcher: `just desktop [backend_url]` opens the default browser and supervises any local backend it starts. On exit it sends SIGINT to that process and allows up to two seconds for shutdown.
 - License audit: `just licenses` (`cargo deny check licenses`)

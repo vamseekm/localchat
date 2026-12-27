@@ -1,4 +1,4 @@
-//! Target-agnostic wire contract shared between the `lchat` server (`api`, `storage`, `weights`,
+//! Target-agnostic wire contract shared between the `localchat` server (`api`, `storage`, `weights`,
 //! `inference`, `research`, `sandbox`) and its browser client.
 //!
 //! Exports JSON DTOs for chat, health, weights, research, settings, conversation, and sandbox

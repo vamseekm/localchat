@@ -1,6 +1,6 @@
-# `lchat` Project Preferences
+# `localchat` Project Preferences
 
-Durable, user-stated preferences specific to `lchat`:
+Durable, user-stated preferences specific to `localchat`:
 
 - [`quiet-ui.md`](quiet-ui.md): Quiet UI rule prohibiting unnecessary or explanatory labels across desktop and narrow browser views.
 - [`theme.md`](theme.md): Neutral dark charcoal theme across desktop and narrow browser views.

@@ -21,7 +21,7 @@ use crate::{
 /// Boxed background startup task returned by [`ApiServer::build_with_restore`].
 pub type StartupTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-/// Entry point for building the `lchat` `/api/*` router.
+/// Entry point for building the `localchat` `/api/*` router.
 pub struct ApiServer;
 
 impl ApiServer {

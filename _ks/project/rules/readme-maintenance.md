@@ -1,6 +1,6 @@
-# `lchat` README Maintenance Rule
+# `localchat` README Maintenance Rule
 
-Extends [`_ks/code/general/rules/documentation.md`](../../code/general/rules/documentation.md) for `lchat`.
+Extends [`_ks/code/general/rules/documentation.md`](../../code/general/rules/documentation.md) for `localchat`.
 
 ## Required Rules
 

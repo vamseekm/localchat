@@ -1,6 +1,6 @@
-# `lchat` Model-Agnostic Inference Rule
+# `localchat` Model-Agnostic Inference Rule
 
-Extends [`_ks/code/general/rules/minimal-code.md`](../../code/general/rules/minimal-code.md) for `lchat`.
+Extends [`_ks/code/general/rules/minimal-code.md`](../../code/general/rules/minimal-code.md) for `localchat`.
 
 ## Required Rules
 

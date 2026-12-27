@@ -6,7 +6,7 @@ use storage::{Storage, StorageError};
 #[tokio::test]
 async fn settings_defaults_patch_validation_and_reload_preserve_state() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("nested").join("lchat.db");
+    let db_path = dir.path().join("nested").join("localchat.db");
 
     {
         let store = Storage::open(&db_path).await.unwrap();
@@ -172,7 +172,7 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
 #[tokio::test]
 async fn selection_tickets_survive_reopen_and_reject_stale_retries() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("lchat.db");
+    let path = dir.path().join("localchat.db");
     let store = Storage::open(&path).await.unwrap();
     let first = store.create_conversation(None, None).await.unwrap().id;
     let other = store.create_conversation(None, None).await.unwrap().id;
@@ -423,7 +423,7 @@ async fn settings_web_search_toggle_and_message_sources_persist() {
 #[tokio::test]
 async fn replace_last_assistant_message_soft_deletes_atomically_and_enforces_cas() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("lchat.db");
+    let db_path = dir.path().join("localchat.db");
 
     let (conv_id, first_id, second_id, third_id) = {
         let store = Arc::new(Storage::open(&db_path).await.unwrap());
@@ -615,4 +615,17 @@ async fn replace_last_assistant_message_soft_deletes_atomically_and_enforces_cas
             .await,
         Err(StorageError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn open_in_dir_creates_localchat_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Storage::open_in_dir(dir.path()).await.unwrap();
+    let expected = dir.path().join("localchat.db");
+
+    assert!(expected.is_file());
+    assert_eq!(
+        store.get_settings().await.unwrap().storage_path,
+        expected.display().to_string()
+    );
 }

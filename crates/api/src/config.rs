@@ -17,7 +17,7 @@ pub(crate) enum StorageSource {
     Custom(Arc<Storage>),
 }
 
-/// Configuration for building the `lchat` HTTP API backed by the embedded in-process engine,
+/// Configuration for building the `localchat` HTTP API backed by the embedded in-process engine,
 /// weights store, and local SQLite storage.
 #[derive(Default)]
 pub struct ApiConfig {
@@ -37,13 +37,13 @@ impl ApiConfig {
     }
 
     /// Configures the API server to open persistent SQLite storage at the default platform data
-    /// directory (or `LCHAT_DATA_DIR`).
+    /// directory (or `LOCALCHAT_DATA_DIR`).
     pub fn with_default_storage(mut self) -> Self {
         self.storage_source = StorageSource::DefaultDir;
         self
     }
 
-    /// Configures the API server to open persistent SQLite storage (`lchat.db`) inside `dir`.
+    /// Configures the API server to open persistent SQLite storage (`localchat.db`) inside `dir`.
     pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
         self.storage_source = StorageSource::DataDir(dir);
         self

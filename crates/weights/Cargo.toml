@@ -3,6 +3,8 @@ name = "weights"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+description = "Hugging Face GGUF weights discovery, downloads, and cache manager for localchat"
+repository.workspace = true
 
 [dependencies]
 futures.workspace = true

@@ -79,7 +79,7 @@ fn stream_event_sse_decodes_frames_and_ignores_blanks() {
 #[test]
 fn weights_response_and_download_states_round_trip_json() {
     let resp = WeightsResponse {
-        weights_dir: "/tmp/lchat/weights".to_string(),
+        weights_dir: "/tmp/localchat/weights".to_string(),
         weights: vec![WeightRecord {
             id: "qwen3.5-0.8b".to_string(),
             name: "Qwen3.5 0.8B".to_string(),
@@ -192,7 +192,7 @@ fn settings_and_conversations_round_trip_json() {
         enable_thinking: false,
         enable_web_search: true,
         enable_python: false,
-        storage_path: "/tmp/lchat.db".to_string(),
+        storage_path: "/tmp/localchat.db".to_string(),
         conversation_count: 1,
         message_count: 2,
     };

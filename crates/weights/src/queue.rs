@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::VariantEntry;
 
-const QUEUE_FILENAME: &str = ".lchat-download-queue.json";
-const QUEUE_TMP_FILENAME: &str = ".lchat-download-queue.json.tmp";
+const QUEUE_FILENAME: &str = ".localchat-download-queue.json";
+const QUEUE_TMP_FILENAME: &str = ".localchat-download-queue.json.tmp";
 
 /// One persisted active or queued download entry stored in FIFO execution order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +45,7 @@ struct PersistedQueue {
     queue: Vec<QueuedDownloadEntry>,
 }
 
-/// Loads persisted FIFO download entries from `<cache_dir>/.lchat-download-queue.json`, returning
+/// Loads persisted FIFO download entries from `<cache_dir>/.localchat-download-queue.json`, returning
 /// an empty list when the file is missing, unreadable, or invalid.
 pub(crate) fn load_persisted_queue(cache_dir: &Path) -> Vec<QueuedDownloadEntry> {
     let Ok(raw) = std::fs::read_to_string(queue_path(cache_dir)) else {
@@ -56,7 +56,7 @@ pub(crate) fn load_persisted_queue(cache_dir: &Path) -> Vec<QueuedDownloadEntry>
         .unwrap_or_default()
 }
 
-/// Atomically persists `entries` to `<cache_dir>/.lchat-download-queue.json`, removing the file
+/// Atomically persists `entries` to `<cache_dir>/.localchat-download-queue.json`, removing the file
 /// completely when the queue is empty so idle caches stay clean.
 pub(crate) fn save_persisted_queue(cache_dir: &Path, entries: &[QueuedDownloadEntry]) {
     let target = queue_path(cache_dir);

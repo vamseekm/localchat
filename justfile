@@ -53,7 +53,7 @@ verify-browser: check-all web-routes web-routes-embedded
 
 # Run the route tests with a disposable database and the embedded server.
 web-routes-embedded:
-    LCHAT_TEST_ISOLATED_BACKEND=1 python3 tests/backend/tests/desktop.py
+    LOCALCHAT_TEST_ISOLATED_BACKEND=1 python3 tests/backend/tests/desktop.py
 
 # Run the route tests with Playwright.
 web-routes: web-install
@@ -81,17 +81,17 @@ build-release: web-build
 
 dev: web-build
     python3 scripts/build-cache.py cargo build -p backend
-    LCHAT_HOST="${LCHAT_HOST:-0.0.0.0}" "$CARGO_TARGET_DIR/debug/backend"
+    LOCALCHAT_HOST="${LOCALCHAT_HOST:-0.0.0.0}" "$CARGO_TARGET_DIR/debug/localchat"
 
 # Start the self-contained local Rust server on 127.0.0.1:<port>.
 [positional-arguments]
-backend port=env("LCHAT_PORT", "8080"):
+backend port=env("LOCALCHAT_PORT", "8080"):
     python3 scripts/build-cache.py cargo build -p backend
-    "$CARGO_TARGET_DIR/debug/backend" --port "$1"
+    "$CARGO_TARGET_DIR/debug/localchat" --port "$1"
 
 # Build the web bundle, embed it into the server binary, and serve on 127.0.0.1:<port>.
 [positional-arguments]
-web port=env("LCHAT_PORT", "8080"): web-build
+web port=env("LOCALCHAT_PORT", "8080"): web-build
     just backend "$1"
 
 # Open the web app and supervise a local server when needed.
@@ -100,7 +100,7 @@ desktop backend_url="":
     #!/usr/bin/env sh
     set -eu
     unset RUSTUP_TOOLCHAIN CARGO RUSTC MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
-    url="${1:-http://127.0.0.1:${LCHAT_PORT:-8080}}"
+    url="${1:-http://127.0.0.1:${LOCALCHAT_PORT:-8080}}"
     base="${url%/}"
     backend_pid=""
 
@@ -126,7 +126,7 @@ desktop backend_url="":
                 port="${base##*:}"
                 just web-build
                 python3 scripts/build-cache.py cargo build -p backend
-                "$CARGO_TARGET_DIR/debug/backend" --host 127.0.0.1 --port "$port" &
+                "$CARGO_TARGET_DIR/debug/localchat" --host 127.0.0.1 --port "$port" &
                 backend_pid=$!
                 i=0
                 while ! curl -fsS --max-time 1 "$base/api/health" >/dev/null 2>&1; do

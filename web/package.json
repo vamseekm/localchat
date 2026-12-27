@@ -1,6 +1,21 @@
 {
-  "name": "lchat-web",
+  "name": "localchat-web",
   "private": true,
+  "description": "SvelteKit web interface for localchat, a private local LLM chat app with in-process llama.cpp GGUF inference.",
+  "homepage": "https://github.com/vamseekm/localchat",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vamseekm/localchat.git",
+    "directory": "web"
+  },
+  "keywords": [
+    "localchat",
+    "local-llm",
+    "gguf",
+    "llama-cpp",
+    "sveltekit",
+    "ai-chat"
+  ],
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {

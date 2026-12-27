@@ -716,7 +716,7 @@ impl WeightStore {
         }
     }
 
-    /// Reloads persisted active/queued downloads from `<cache_dir>/.lchat-download-queue.json`
+    /// Reloads persisted active/queued downloads from `<cache_dir>/.localchat-download-queue.json`
     /// into `dynamic` and `coordinator.queue` in FIFO order, skipping already-completed items.
     fn restore_persisted_queue(&self) {
         let persisted = load_persisted_queue(&self.cache_dir);

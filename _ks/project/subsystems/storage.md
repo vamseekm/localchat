@@ -9,7 +9,7 @@ Mirror tests: `tests/storage/tests/storage.rs`.
 - Internal modules: `error.rs`, `schema.rs`, `models.rs`, `db.rs`, `settings.rs`, `conversations.rs`, `store.rs`.
 
 ## Database Setup and Defaults
-- Database file path: `lchat.db` under `LCHAT_DATA_DIR` / `--data-dir`, or the platform local app data directory (`dirs::data_local_dir()/lchat/lchat.db`).
+- Database file path: `localchat.db` under `LOCALCHAT_DATA_DIR` / `--data-dir`, or the platform local app data directory (`dirs::data_local_dir()/localchat/localchat.db`).
 - Isolated test constructor: `Storage::in_memory()`.
 - SQLite connection pragmas: `WAL` journal mode, `foreign_keys = ON`, `busy_timeout = 5000`.
 - Compiled-in Diesel migrations (`embed_migrations!("migrations")`) run automatically on startup:

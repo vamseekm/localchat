@@ -9,20 +9,20 @@ use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "lchat-backend",
+    name = "localchat",
     about = "Self-contained local LLM server with embedded GGUF inference and SvelteKit web UI"
 )]
 struct Args {
     /// Interface IP address for the server and web UI (defaults to loopback 127.0.0.1).
-    #[arg(long, env = "LCHAT_HOST", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+    #[arg(long, env = "LOCALCHAT_HOST", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
     host: IpAddr,
 
     /// Port for the server and web UI.
-    #[arg(long, env = "LCHAT_PORT", default_value_t = 8080)]
+    #[arg(long, env = "LOCALCHAT_PORT", default_value_t = 8080)]
     port: u16,
 
     /// Directory for local SQLite settings and conversation history (defaults to platform app data).
-    #[arg(long, env = "LCHAT_DATA_DIR")]
+    #[arg(long, env = "LOCALCHAT_DATA_DIR")]
     data_dir: Option<PathBuf>,
 }
 
@@ -56,7 +56,7 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
 
-    println!("lchat server listening on http://{addr}");
+    println!("localchat server listening on http://{addr}");
     if WebAssets::has_embedded() {
         println!("serving embedded SvelteKit web app from binary");
     } else {

@@ -293,7 +293,7 @@ impl ChatSession {
         self.feed_inner("", -1, true)
     }
 
-    /// Feeds one decoded token piece and formats any deltas into canonical `lchat` stream text
+    /// Feeds one decoded token piece and formats any deltas into canonical `localchat` stream text
     /// (`<think>...</think>` around reasoning when thinking is enabled, followed by answer text).
     ///
     /// # Errors
@@ -303,7 +303,7 @@ impl ChatSession {
         Ok(self.format_delta(delta))
     }
 
-    /// Finalizes the parser and formats any trailing deltas into canonical `lchat` stream text.
+    /// Finalizes the parser and formats any trailing deltas into canonical `localchat` stream text.
     ///
     /// # Errors
     /// Propagates any error from [`Self::finish`].

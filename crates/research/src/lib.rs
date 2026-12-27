@@ -1,4 +1,4 @@
-//! Online research domain crate for `lchat`.
+//! Online research domain crate for `localchat`.
 //!
 //! Owns DuckDuckGo web search (with official Instant Answer and Wikipedia fallbacks when
 //! DuckDuckGo HTML returns an anti-bot challenge) and SSRF-guarded web page fetching with HTML

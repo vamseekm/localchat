@@ -42,10 +42,10 @@ async fn collect_stream(
 
 /// Checks thinking on/off and native Python tool calling on local Qwen4 weights.
 #[tokio::test]
-#[ignore = "requires LCHAT_TEST_QWEN4_GGUF pointing to the first Qwen4 GGUF shard"]
+#[ignore = "requires LOCALCHAT_TEST_QWEN4_GGUF pointing to the first Qwen4 GGUF shard"]
 async fn qwen4_stream_separates_thinking_from_answer() {
     let engine = LlamaCppEngine::new();
-    let path = std::env::var_os("LCHAT_TEST_QWEN4_GGUF").unwrap();
+    let path = std::env::var_os("LOCALCHAT_TEST_QWEN4_GGUF").unwrap();
     engine
         .load_weights(gguf_target("Qwen4", path))
         .await
@@ -56,10 +56,10 @@ async fn qwen4_stream_separates_thinking_from_answer() {
 
 /// Checks thinking-off replies and native Python tool calling on local Qwen3.5 0.8B weights.
 #[tokio::test]
-#[ignore = "requires LCHAT_TEST_QWEN35_GGUF pointing to a Qwen3.5 GGUF file"]
+#[ignore = "requires LOCALCHAT_TEST_QWEN35_GGUF pointing to a Qwen3.5 GGUF file"]
 async fn qwen35_stream_handles_thinking_and_python_tool_call() {
     let engine = LlamaCppEngine::new();
-    let path = std::env::var_os("LCHAT_TEST_QWEN35_GGUF").unwrap();
+    let path = std::env::var_os("LOCALCHAT_TEST_QWEN35_GGUF").unwrap();
     engine
         .load_weights(gguf_target("Qwen3.5", path))
         .await
@@ -196,10 +196,10 @@ async fn assert_live_python_tool_roundtrip(
 
 /// Checks both thinking-on and thinking-off replies from local Muse Glimmer weights.
 #[tokio::test]
-#[ignore = "requires LCHAT_TEST_MUSE_GLIMMER_GGUF pointing to a Muse Glimmer GGUF file"]
+#[ignore = "requires LOCALCHAT_TEST_MUSE_GLIMMER_GGUF pointing to a Muse Glimmer GGUF file"]
 async fn muse_glimmer_stream_handles_thinking_on_and_off() {
     let engine = LlamaCppEngine::new();
-    let path = std::env::var_os("LCHAT_TEST_MUSE_GLIMMER_GGUF").unwrap();
+    let path = std::env::var_os("LOCALCHAT_TEST_MUSE_GLIMMER_GGUF").unwrap();
     engine
         .load_weights(gguf_target("Muse Glimmer", path))
         .await
@@ -592,10 +592,10 @@ fn chat_session_handles_muse_glimmer_native_python_tool_roundtrip() {
 
 /// Checks native Python tool calling and Pass-2 tool-response answering on local Muse Glimmer.
 #[tokio::test]
-#[ignore = "requires LCHAT_TEST_MUSE_GLIMMER_GGUF pointing to a Muse Glimmer GGUF file"]
+#[ignore = "requires LOCALCHAT_TEST_MUSE_GLIMMER_GGUF pointing to a Muse Glimmer GGUF file"]
 async fn muse_glimmer_stream_emits_native_python_tool_call() {
     let engine = LlamaCppEngine::new();
-    let path = std::env::var_os("LCHAT_TEST_MUSE_GLIMMER_GGUF").unwrap();
+    let path = std::env::var_os("LOCALCHAT_TEST_MUSE_GLIMMER_GGUF").unwrap();
     engine
         .load_weights(gguf_target("Muse Glimmer", path))
         .await
@@ -1072,10 +1072,10 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
 
 /// Verifies live GGUF load -> unload -> reload cycle releases weights cleanly and resumes chat.
 #[tokio::test]
-#[ignore = "requires LCHAT_TEST_QWEN35_GGUF pointing to a local GGUF file"]
+#[ignore = "requires LOCALCHAT_TEST_QWEN35_GGUF pointing to a local GGUF file"]
 async fn live_gguf_load_unload_and_reload() {
     let engine = LlamaCppEngine::new();
-    let path = std::env::var_os("LCHAT_TEST_QWEN35_GGUF").unwrap();
+    let path = std::env::var_os("LOCALCHAT_TEST_QWEN35_GGUF").unwrap();
     engine
         .load_weights(gguf_target("Qwen3.5", &path))
         .await
