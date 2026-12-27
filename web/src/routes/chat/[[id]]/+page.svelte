@@ -18,7 +18,7 @@
   type Summary = { id: string; title: string; updated_at: number };
   type WebSource = { title: string; url: string; snippet?: string };
   type ResearchStatus = { phase: string; detail: string };
-  type Message = { role: 'user' | 'assistant'; content: string; sources?: WebSource[] };
+  type Message = { id?: number; role: 'user' | 'assistant'; content: string; sources?: WebSource[] };
   type Conversation = Summary & { messages: Message[] };
   type Settings = {
     active_conversation_id: string | null;
@@ -396,12 +396,70 @@
     prompt?.focus();
   }
 
+  /** Stream one SSE reply into `messages[targetIndex]`, updating research status and scroll position. */
+  async function streamInto(
+    response: Response,
+    targetIndex: number,
+    replySignal: AbortSignal,
+    sessionSignal: AbortSignal
+  ) {
+    await readReply(
+      response,
+      token => {
+        if (replySignal.aborted || sessionSignal.aborted) return;
+        researchStatus = null;
+        const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
+        messages[targetIndex].content += token;
+        if (follow) void scrollDown();
+      },
+      event => {
+        if (replySignal.aborted || sessionSignal.aborted) return;
+        if (event.type === 'status') {
+          researchStatus = event.status;
+        } else if (event.type === 'sources') {
+          researchStatus = null;
+          messages[targetIndex].sources = event.sources;
+        }
+        const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
+        if (follow) void scrollDown();
+      }
+    );
+  }
+
+  /** Sync the persisted ID of the newest assistant message in place without remounting Reply. */
+  async function syncLastAssistantId(
+    targetIndex: number,
+    excludedId: number | undefined,
+    signal: AbortSignal
+  ) {
+    try {
+      const detail = await json<Conversation>(path(), { signal });
+      if (signal.aborted || !Array.isArray(detail.messages)) return;
+      const saved = detail.messages.at(-1);
+      const current = messages[targetIndex];
+      if (
+        saved?.id !== undefined &&
+        saved.id !== excludedId &&
+        saved.role === 'assistant' &&
+        current &&
+        current.role === 'assistant' &&
+        targetIndex === messages.length - 1
+      ) {
+        current.id = saved.id;
+      }
+    } catch {
+      // Leave id unset when syncing fails so a subsequent Regenerate falls back cleanly.
+    }
+  }
+
   /** Show the user turn immediately and accept tokens only for this session. */
   async function send() {
     const content = draft.trim();
     if (!content || phase !== 'idle' || savingThink || savingWebSearch || savingAuto) return;
     const { signal } = session;
     const reply = new AbortController();
+    const previousLastId = messages.at(-1)?.id;
+    let completed = false;
     stream = reply;
     phase = 'preparing';
     error = '';
@@ -421,39 +479,87 @@
       phase = 'streaming';
       draft = '';
       messages.push({ role: 'user', content }, { role: 'assistant', content: '', sources: [] });
+      const targetIndex = messages.length - 1;
       void scrollDown();
       const response = await fetch(path() + '/messages', {
         method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify({ content }), signal: reply.signal
       });
-      await readReply(
-        response,
-        token => {
-          if (reply.signal.aborted || signal.aborted) return;
-          researchStatus = null;
-          const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
-          messages[messages.length - 1].content += token;
-          if (follow) void scrollDown();
-        },
-        event => {
-          if (reply.signal.aborted || signal.aborted) return;
-          if (event.type === 'status') {
-            researchStatus = event.status;
-          } else if (event.type === 'sources') {
-            researchStatus = null;
-            messages[messages.length - 1].sources = event.sources;
-          }
-          const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
-          if (follow) void scrollDown();
-        }
-      );
+      await streamInto(response, targetIndex, reply.signal, signal);
+      completed = true;
     } catch (e) { if (!reply.signal.aborted && !signal.aborted) error = String(e); }
     finally {
       if (!signal.aborted && stream === reply) {
         researchStatus = null;
         if (phase === 'streaming') {
-          if (!messages.at(-1)?.content) messages.pop();
+          const hadReply = Boolean(messages.at(-1)?.content.trim());
+          if (!hadReply) messages.pop();
           try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
+          if (hadReply && !signal.aborted && (completed || reply.signal.aborted)) {
+            await syncLastAssistantId(messages.length - 1, previousLastId, signal);
+          }
+        }
+        if (!signal.aborted && stream === reply) { stream = undefined; phase = 'idle'; prompt?.focus(); }
+      }
+    }
+  }
+
+  /** Stream a fresh replacement for the latest assistant reply, keeping the prior reply until tokens arrive. */
+  async function regenerate() {
+    const lastIndex = messages.length - 1;
+    if (
+      phase !== 'idle' ||
+      savingThink ||
+      savingWebSearch ||
+      savingAuto ||
+      !id ||
+      lastIndex < 1 ||
+      messages[lastIndex]?.role !== 'assistant' ||
+      messages[lastIndex - 1]?.role !== 'user'
+    ) {
+      return;
+    }
+    const { signal } = session;
+    const reply = new AbortController();
+    const previous = messages[lastIndex];
+    let replaced = false;
+    let completed = false;
+    stream = reply;
+    phase = 'preparing';
+    error = '';
+    researchStatus = null;
+    weightsMenuOpen = false;
+    try {
+      await select(id, reply.signal, 'send');
+      if (reply.signal.aborted) return;
+      // Swap in a fresh object identity so Reply remounts, aborts sandbox runs, and resets disclosures.
+      phase = 'streaming';
+      replaced = true;
+      messages[lastIndex] = { role: 'assistant', content: '', sources: [] };
+      void scrollDown();
+      const body = previous.id !== undefined ? { expected_message_id: previous.id } : {};
+      const response = await fetch(path() + '/regenerate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+        body: JSON.stringify(body),
+        signal: reply.signal
+      });
+      await streamInto(response, lastIndex, reply.signal, signal);
+      completed = true;
+    } catch (e) { if (!reply.signal.aborted && !signal.aborted) error = String(e); }
+    finally {
+      if (!signal.aborted && stream === reply) {
+        researchStatus = null;
+        if (replaced) {
+          if (!messages[lastIndex]?.content.trim()) {
+            // Preserve the previous reply when stopped or errored before the first token.
+            messages[lastIndex] = previous;
+          } else {
+            try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
+            if (!signal.aborted && (completed || reply.signal.aborted)) {
+              await syncLastAssistantId(lastIndex, previous.id, signal);
+            }
+          }
         }
         if (!signal.aborted && stream === reply) { stream = undefined; phase = 'idle'; prompt?.focus(); }
       }
@@ -749,6 +855,9 @@
               live={phase === 'streaming' && i === messages.length - 1}
               sources={message.sources}
               researchStatus={phase === 'streaming' && i === messages.length - 1 ? researchStatus : null}
+              canRegenerate={i === messages.length - 1 && i > 0 && messages[i - 1]?.role === 'user'}
+              regenerateDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto}
+              onRegenerate={regenerate}
             />
           {/if}
         {/each}

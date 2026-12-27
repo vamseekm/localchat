@@ -238,3 +238,11 @@ pub struct SendConversationMessageRequest {
     #[garde(custom(validate::non_blank))]
     pub content: String,
 }
+
+/// Optional request body accepted by `POST /api/conversations/{id}/regenerate`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct RegenerateReplyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(range(min = 1))]
+    pub expected_message_id: Option<i64>,
+}

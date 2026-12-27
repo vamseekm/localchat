@@ -28,8 +28,8 @@ pub use storage::{
     Conversation, ConversationSummary, CreateConversationRequest, DEFAULT_CONVERSATION_TITLE,
     DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_TEMPERATURE,
     DEFAULT_TOP_P, GenerationParams, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN,
-    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, TEMPERATURE_MAX,
-    TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest,
+    RegenerateReplyRequest, SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage,
+    TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest,
 };
 pub use thinking::{ParsedMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG};
 pub use weights::{

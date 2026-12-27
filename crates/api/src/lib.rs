@@ -8,6 +8,7 @@
 mod config;
 mod handlers;
 mod http_error;
+mod persisting_stream;
 mod server;
 mod sse;
 mod state;

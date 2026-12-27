@@ -50,6 +50,7 @@ impl From<StorageError> for ApiError {
     fn from(err: StorageError) -> Self {
         let (status, msg) = match err {
             StorageError::SelectionChanged => (StatusCode::CONFLICT, err.to_string()),
+            StorageError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             StorageError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
             StorageError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             StorageError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),

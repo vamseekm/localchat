@@ -7,8 +7,8 @@ use protocol::{
     DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse, HubAuxiliaryFile,
     HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
     HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
-    IDLE_UNLOAD_MINUTES_MIN, ParsedMessage, ResearchPhase, ResearchStatus, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
+    IDLE_UNLOAD_MINUTES_MIN, ParsedMessage, RegenerateReplyRequest, ResearchPhase, ResearchStatus,
+    Role, SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
     TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
     UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord,
     WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
@@ -311,6 +311,39 @@ fn garde_validates_all_inbound_io_request_payloads() {
         }
         .validate()
         .is_ok()
+    );
+
+    let default_regen = RegenerateReplyRequest::default();
+    assert_eq!(default_regen.expected_message_id, None);
+    assert!(default_regen.validate().is_ok());
+    assert_eq!(serde_json::to_string(&default_regen).unwrap(), "{}");
+    assert_eq!(
+        serde_json::from_str::<RegenerateReplyRequest>("{}").unwrap(),
+        default_regen
+    );
+
+    let keyed_regen = RegenerateReplyRequest {
+        expected_message_id: Some(42),
+    };
+    assert!(keyed_regen.validate().is_ok());
+    let encoded_regen = serde_json::to_string(&keyed_regen).unwrap();
+    assert_eq!(
+        serde_json::from_str::<RegenerateReplyRequest>(&encoded_regen).unwrap(),
+        keyed_regen
+    );
+    assert!(
+        RegenerateReplyRequest {
+            expected_message_id: Some(0),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RegenerateReplyRequest {
+            expected_message_id: Some(-5),
+        }
+        .validate()
+        .is_err()
     );
 
     assert!(

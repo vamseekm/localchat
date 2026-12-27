@@ -22,6 +22,8 @@ use crate::{
 };
 
 const MAX_AUTO_TITLE_CHARS: usize = 60;
+const LAST_REPLY_CHANGED_MSG: &str =
+    "The last assistant reply changed before saving. Reload the chat and try again.";
 
 impl Storage {
     /// Lists all active (non-deleted) persisted conversations ordered by most recently updated first.
@@ -304,13 +306,7 @@ impl Storage {
             ));
         }
 
-        let sources_json = if sources.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(sources).map_err(|err| {
-                StorageError::Internal(format!("failed to encode sources: {err}"))
-            })?)
-        };
+        let sources_json = encode_sources(sources)?;
 
         // Wrap message insert and conversation metadata update in one atomic async Diesel transaction.
         let mut conn = self.conn.lock().await;
@@ -379,6 +375,135 @@ impl Storage {
         .await
     }
 
+    /// Atomically soft-deletes the latest active assistant message (`expected_message_id`) in
+    /// `conversation_id`, inserts a replacement assistant reply with optional cited [`WebSource`]
+    /// entries, and refreshes `updated_at` and optional `weight_id` while preserving the
+    /// conversation title.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidInput`] if `expected_message_id <= 0` or `content` is
+    /// empty/blank, [`StorageError::NotFound`] if `conversation_id` does not exist or is
+    /// soft-deleted, [`StorageError::Conflict`] if `expected_message_id` is no longer the latest
+    /// active assistant message, or [`StorageError::Internal`] on SQLite or serialization failure.
+    pub async fn replace_last_assistant_message(
+        &self,
+        conversation_id: &str,
+        expected_message_id: i64,
+        content: &str,
+        weights_name: Option<&str>,
+        weight_id: Option<&str>,
+        sources: &[WebSource],
+    ) -> Result<StoredMessage, StorageError> {
+        // Guard input bounds and serialize optional sources before opening a SQLite transaction.
+        if expected_message_id <= 0 {
+            return Err(StorageError::InvalidInput(
+                "expected message id must be positive".to_string(),
+            ));
+        }
+        if content.trim().is_empty() {
+            return Err(StorageError::InvalidInput(
+                "message content must not be empty".to_string(),
+            ));
+        }
+        let sources_json = encode_sources(sources)?;
+
+        // Soft-delete the expected tail reply, insert the replacement, and refresh metadata atomically.
+        let mut conn = self.conn.lock().await;
+        conn.transaction(async |tx| {
+            // Verify the parent conversation exists and is active, reading its current weight_id.
+            let current_weight_id = conversations::table
+                .filter(conversations::id.eq(conversation_id))
+                .filter(conversations::deleted_at.is_null())
+                .select(conversations::weight_id)
+                .first::<Option<String>>(tx)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to check conversation"))?
+                .ok_or_else(|| StorageError::conv_not_found(conversation_id))?;
+
+            // Enforce compare-and-swap against the latest active message in this conversation.
+            let latest = messages::table
+                .filter(messages::conversation_id.eq(conversation_id))
+                .filter(messages::deleted_at.is_null())
+                .order(messages::id.desc())
+                .select((messages::id, messages::role))
+                .first::<(i64, String)>(tx)
+                .await
+                .optional()
+                .map_err(StorageError::db_err("failed to check latest message"))?;
+            match latest {
+                Some((latest_id, latest_role))
+                    if latest_id == expected_message_id
+                        && latest_role == Role::Assistant.as_str() => {}
+                _ => {
+                    return Err(StorageError::Conflict(LAST_REPLY_CHANGED_MSG.to_string()));
+                }
+            }
+
+            // Stamp deleted_at on the superseded assistant row using one shared transaction timestamp.
+            let now = now_millis();
+            let affected = diesel::update(
+                messages::table
+                    .filter(messages::id.eq(expected_message_id))
+                    .filter(messages::conversation_id.eq(conversation_id))
+                    .filter(messages::role.eq(Role::Assistant.as_str()))
+                    .filter(messages::deleted_at.is_null()),
+            )
+            .set(messages::deleted_at.eq(Some(now)))
+            .execute(tx)
+            .await
+            .map_err(StorageError::db_err(
+                "failed to soft-delete replaced assistant message",
+            ))?;
+            if affected != 1 {
+                return Err(StorageError::Conflict(LAST_REPLY_CHANGED_MSG.to_string()));
+            }
+
+            // Insert the replacement assistant row and capture its autoincrement ID via RETURNING.
+            let new_message = NewMessageRow {
+                conversation_id,
+                role: Role::Assistant.as_str(),
+                content,
+                weights_name,
+                sources_json: sources_json.as_deref(),
+                created_at: now,
+            };
+            let message_id: i64 = diesel::insert_into(messages::table)
+                .values(&new_message)
+                .returning(messages::id)
+                .get_result(tx)
+                .await
+                .map_err(StorageError::db_err("failed to insert replacement message"))?;
+
+            // Refresh conversation weight_id and updated_at while preserving the existing title.
+            let next_weight_id = weight_id.map(str::to_string).or(current_weight_id);
+            diesel::update(
+                conversations::table
+                    .filter(conversations::id.eq(conversation_id))
+                    .filter(conversations::deleted_at.is_null()),
+            )
+            .set((
+                conversations::weight_id.eq(&next_weight_id),
+                conversations::updated_at.eq(now),
+            ))
+            .execute(tx)
+            .await
+            .map_err(StorageError::db_err(
+                "failed to update conversation timestamp",
+            ))?;
+
+            Ok(StoredMessage {
+                id: message_id,
+                role: Role::Assistant,
+                content: content.to_string(),
+                weights_name: weights_name.map(str::to_string),
+                sources: sources.to_vec(),
+                created_at: now,
+            })
+        })
+        .await
+    }
+
     /// Spawns [`Storage::append_message_with_sources`] onto the async runtime so callers can
     /// either await completion or detach on stream drop without cancelling the in-flight SQLite
     /// write.
@@ -408,6 +533,38 @@ impl Storage {
             handle
                 .await
                 .map_err(StorageError::db_err("detached message save task failed"))?
+        })
+    }
+
+    /// Spawns [`Storage::replace_last_assistant_message`] onto the async runtime so callers can
+    /// either await completion or detach on stream drop without cancelling the in-flight SQLite
+    /// replacement write.
+    pub fn spawn_replace_last_assistant_message(
+        self: &Arc<Self>,
+        conversation_id: String,
+        expected_message_id: i64,
+        content: String,
+        weights_name: Option<String>,
+        weight_id: Option<String>,
+        sources: Vec<WebSource>,
+    ) -> Pin<Box<dyn Future<Output = Result<StoredMessage, StorageError>> + Send + 'static>> {
+        let storage = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            storage
+                .replace_last_assistant_message(
+                    &conversation_id,
+                    expected_message_id,
+                    &content,
+                    weights_name.as_deref(),
+                    weight_id.as_deref(),
+                    &sources,
+                )
+                .await
+        });
+        Box::pin(async move {
+            handle
+                .await
+                .map_err(StorageError::db_err("detached message replace task failed"))?
         })
     }
 }
@@ -474,6 +631,19 @@ async fn load_conversation(
         updated_at: conv.updated_at,
         messages,
     })
+}
+
+/// Serializes non-empty cited [`WebSource`] entries into JSON for SQLite storage.
+///
+/// # Errors
+/// Returns [`StorageError::Internal`] if JSON encoding fails.
+fn encode_sources(sources: &[WebSource]) -> Result<Option<String>, StorageError> {
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(sources)
+        .map(Some)
+        .map_err(|err| StorageError::Internal(format!("failed to encode sources: {err}")))
 }
 
 /// Collapses whitespace in `text` into a single-line title capped at [`MAX_AUTO_TITLE_CHARS`]

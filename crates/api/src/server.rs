@@ -136,6 +136,10 @@ impl ApiServer {
                 "/api/conversations/{id}/messages",
                 post(api::conversations::_id::messages::post::handle),
             )
+            .route(
+                "/api/conversations/{id}/regenerate",
+                post(api::conversations::_id::regenerate::post::handle),
+            )
             .with_state(state);
 
         // Return the background startup restore task so callers can bind HTTP before auto-resuming

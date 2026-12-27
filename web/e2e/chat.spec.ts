@@ -288,3 +288,185 @@ test('Web toggle defaults on, persists changes, and reply renders cited sources'
   await expect(page.getByRole('button', { name: 'Web', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('link', { name: /Rust Docs/ })).toBeVisible();
 });
+
+test('Regenerate appears only on the last assistant reply, syncs IDs in place, and persists across reload', async ({ page }) => {
+  const regenBodies: unknown[] = [];
+  let nextId = 21;
+  const chat = {
+    id: 'regen-chat',
+    title: 'WAL discussion',
+    updated_at: 1,
+    messages: [
+      { id: 10, role: 'user', content: 'First question' },
+      { id: 11, role: 'assistant', content: 'First answer' },
+      { id: 12, role: 'user', content: 'Second question' },
+      { id: 20, role: 'assistant', content: 'Initial second answer' }
+    ] as { id: number; role: string; content: string; sources?: { title: string; url: string }[] }[]
+  };
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/settings') {
+      await route.fulfill({ json: { active_conversation_id: chat.id, enable_thinking: true } });
+    } else if (path === '/api/settings/selection-tickets') {
+      await route.fulfill({ json: 1 });
+    } else if (path === '/api/conversations') {
+      await route.fulfill({ json: [chat] });
+    } else if (path === `/api/conversations/${chat.id}`) {
+      await route.fulfill({ json: chat });
+    } else if (path === `/api/conversations/${chat.id}/regenerate`) {
+      regenBodies.push(request.postDataJSON());
+      const replyId = nextId++;
+      const replyText = replyId === 21 ? 'Fresh second answer' : 'Third version answer';
+      const sources = replyId === 21 ? [{ title: 'SQLite WAL', url: 'https://www.sqlite.org/wal.html' }] : [];
+      chat.messages[chat.messages.length - 1] = {
+        id: replyId,
+        role: 'assistant',
+        content: replyText,
+        sources
+      };
+      const frames = [
+        ...(sources.length ? [`data: ${JSON.stringify({ type: 'sources', data: sources })}`] : []),
+        `data: ${JSON.stringify({ type: 'token', data: replyText })}`,
+        'data: {"type":"done"}'
+      ];
+      await route.fulfill({ contentType: 'text/event-stream', body: frames.join('\n\n') + '\n\n' });
+    } else if (path === `/api/conversations/${chat.id}/messages`) {
+      const content = request.postDataJSON().content;
+      const userId = nextId++;
+      const replyId = nextId++;
+      chat.messages.push(
+        { id: userId, role: 'user', content },
+        { id: replyId, role: 'assistant', content: 'Sent answer' }
+      );
+      await route.fulfill({
+        contentType: 'text/event-stream',
+        body: 'data: {"type":"token","data":"Sent answer"}\n\ndata: {"type":"done"}\n\n'
+      });
+    } else if (path === '/api/weights/status') {
+      await route.fulfill({ json: { status: 'ready', weights_name: 'Test Weights' } });
+    } else {
+      await route.fulfill({ json: { weights: [] } });
+    }
+  });
+
+  await page.goto(`/chat/${chat.id}`);
+  await expect(page.getByRole('button', { name: 'Copy reply' })).toHaveCount(2);
+  await expect(page.getByRole('button', { name: 'Regenerate reply' })).toHaveCount(1);
+
+  // Unsent composer text stays intact across regeneration.
+  const draft = page.getByRole('textbox', { name: 'Message' });
+  await draft.fill('Keep my draft');
+  await page.getByRole('button', { name: 'Regenerate reply' }).click();
+  await expect(page.getByText('Fresh second answer')).toBeVisible();
+  await expect(page.getByText('Initial second answer')).toHaveCount(0);
+  await expect(page.getByRole('link', { name: /SQLite WAL/ })).toBeVisible();
+  await expect(draft).toHaveValue('Keep my draft');
+  expect(regenBodies).toEqual([{ expected_message_id: 20 }]);
+
+  // Back-to-back regenerate uses the in-place synced ID (21) without requiring a reload.
+  await page.getByRole('button', { name: 'Regenerate reply' }).click();
+  await expect(page.getByText('Third version answer')).toBeVisible();
+  expect(regenBodies).toEqual([{ expected_message_id: 20 }, { expected_message_id: 21 }]);
+
+  // Persisted replacement survives reload.
+  await page.reload();
+  await expect(page.getByText('Third version answer')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Regenerate reply' })).toHaveCount(1);
+
+  // Immediate Regenerate after Send carries the newly synced persisted ID.
+  await draft.fill('Third question');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('Sent answer')).toBeVisible();
+  await page.getByRole('button', { name: 'Regenerate reply' }).click();
+  await expect.poll(() => regenBodies.length).toBe(3);
+  expect(regenBodies[2]).toEqual({ expected_message_id: 24 });
+});
+
+test('Regenerate handles thinking-only stopped replies, pre-token stop, errors, and 409 conflicts', async ({ page }) => {
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let mode: 'think_fix' | 'hold' | 'sse_error' | 'conflict' = 'think_fix';
+  const chat = {
+    id: 'edge-chat',
+    title: 'Edge cases',
+    updated_at: 1,
+    messages: [
+      { id: 1, role: 'user', content: 'Solve this' },
+      { id: 2, role: 'assistant', content: '<think>Stopped before any answer' }
+    ]
+  };
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === '/api/settings') {
+      await route.fulfill({ json: { active_conversation_id: chat.id, enable_thinking: true } });
+    } else if (path === '/api/settings/selection-tickets') {
+      await route.fulfill({ json: 1 });
+    } else if (path === '/api/conversations') {
+      await route.fulfill({ json: [chat] });
+    } else if (path === `/api/conversations/${chat.id}`) {
+      await route.fulfill({ json: chat });
+    } else if (path === `/api/conversations/${chat.id}/regenerate`) {
+      if (mode === 'think_fix') {
+        chat.messages[1] = { id: 3, role: 'assistant', content: 'Completed answer.' };
+        await route.fulfill({
+          contentType: 'text/event-stream',
+          body: 'data: {"type":"token","data":"Completed answer."}\n\ndata: {"type":"done"}\n\n'
+        });
+      } else if (mode === 'hold') {
+        held.resolve();
+        await release.promise;
+        await route.abort('failed');
+      } else if (mode === 'sse_error') {
+        await route.fulfill({
+          contentType: 'text/event-stream',
+          body: 'data: {"type":"error","data":"Download weights on the Weights page to run locally."}\n\n'
+        });
+      } else {
+        await route.fulfill({
+          status: 409,
+          body: 'The last assistant reply changed. Reload the chat and try again.'
+        });
+      }
+    } else if (path === '/api/weights/status') {
+      await route.fulfill({ json: { status: 'ready', weights_name: 'Test Weights' } });
+    } else {
+      await route.fulfill({ json: { weights: [] } });
+    }
+  });
+
+  try {
+    // 1. Thinking-only stopped reply hides Copy but still exposes Regenerate.
+    await page.goto(`/chat/${chat.id}`);
+    await expect(page.getByRole('button', { name: 'Copy reply' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Regenerate reply' })).toBeVisible();
+    await page.getByRole('button', { name: 'Regenerate reply' }).click();
+    await expect(page.getByText('Completed answer.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Copy reply' })).toBeVisible();
+
+    // 2. Pre-token Stop restores the prior reply without showing an alert.
+    mode = 'hold';
+    await page.getByRole('button', { name: 'Regenerate reply' }).click();
+    await held.promise;
+    await expect(page.getByRole('button', { name: 'Regenerate reply' })).toHaveCount(0);
+    await page.getByRole('button', { name: /Stop/ }).click();
+    await expect(page.getByText('Completed answer.')).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Regenerate reply' })).toBeVisible();
+
+    // 3. Pre-token SSE error (e.g. unloaded weights) restores the prior reply and shows an alert.
+    mode = 'sse_error';
+    await page.getByRole('button', { name: 'Regenerate reply' }).click();
+    await expect(page.getByRole('alert')).toContainText('Weights page');
+    await expect(page.getByText('Completed answer.')).toBeVisible();
+
+    // 4. HTTP 409 conflict restores the prior reply and shows the conflict alert.
+    mode = 'conflict';
+    await page.getByRole('button', { name: 'Regenerate reply' }).click();
+    await expect(page.getByRole('alert')).toContainText('changed');
+    await expect(page.getByText('Completed answer.')).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+});

@@ -22,12 +22,18 @@
     content,
     live,
     sources = [],
-    researchStatus = null
+    researchStatus = null,
+    canRegenerate = false,
+    regenerateDisabled = false,
+    onRegenerate
   }: {
     content: string;
     live: boolean;
     sources?: WebSource[];
     researchStatus?: ResearchStatus | null;
+    canRegenerate?: boolean;
+    regenerateDisabled?: boolean;
+    onRegenerate?: () => void;
   } = $props();
   let parsed = $derived(parseReplySegments(content));
   let safeSources = $derived(
@@ -162,6 +168,13 @@
       <path d="M3.5 11H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6.5A1.5 1.5 0 0 1 11 3v.5" />
     </svg>
   {/if}
+{/snippet}
+
+{#snippet regenerateIcon()}
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M13.5 8a5.5 5.5 0 1 1-5.5-5.5c1.54 0 3.01.61 4.12 1.68L13.5 5.5" />
+    <path d="M13.5 2.5v3h-3" />
+  </svg>
 {/snippet}
 
 <div class="reply">
@@ -334,12 +347,26 @@
     </div>
   {/if}
 
-  {#if !live && parsed.answerText}
+  {#if !live && (parsed.answerText || canRegenerate)}
     <div class="reply-actions">
-      <button type="button" class="copy-btn" aria-label="Copy reply" onclick={() => copy('reply', parsed.answerText)}>
-        {@render copyIcon(copiedKey === 'reply')}
-        {copiedKey === 'reply' ? 'Copied' : 'Copy'}
-      </button>
+      {#if parsed.answerText}
+        <button type="button" class="copy-btn" aria-label="Copy reply" onclick={() => copy('reply', parsed.answerText)}>
+          {@render copyIcon(copiedKey === 'reply')}
+          {copiedKey === 'reply' ? 'Copied' : 'Copy'}
+        </button>
+      {/if}
+      {#if canRegenerate}
+        <button
+          type="button"
+          class="copy-btn"
+          aria-label="Regenerate reply"
+          disabled={regenerateDisabled}
+          onclick={() => onRegenerate?.()}
+        >
+          {@render regenerateIcon()}
+          Regenerate
+        </button>
+      {/if}
     </div>
   {/if}
 </div>
@@ -605,6 +632,7 @@
   .reply-actions {
     display: flex;
     align-items: center;
+    gap: 4px;
     margin-top: -2px;
   }
   .copy-btn {
@@ -620,6 +648,7 @@
     font-size: var(--text-meta);
     font-weight: 600;
   }
-  .copy-btn:hover { background: var(--elevated); color: var(--text); }
+  .copy-btn:hover:enabled { background: var(--elevated); color: var(--text); }
+  .copy-btn:disabled { opacity: 0.45; cursor: default; }
   .copy-btn.running { background: var(--elevated); color: var(--text); }
 </style>

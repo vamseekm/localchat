@@ -1,4 +1,6 @@
-use protocol::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, Role, SettingsPatch};
+use std::sync::Arc;
+
+use protocol::{DEFAULT_TEMPERATURE, DEFAULT_TOP_P, Role, SettingsPatch, WebSource};
 use storage::{Storage, StorageError};
 
 #[tokio::test]
@@ -416,4 +418,201 @@ async fn settings_web_search_toggle_and_message_sources_persist() {
     let reloaded = store.get_conversation(&conv.id).await.unwrap();
     assert_eq!(reloaded.messages.len(), 1);
     assert_eq!(reloaded.messages[0].sources, sources);
+}
+
+#[tokio::test]
+async fn replace_last_assistant_message_soft_deletes_atomically_and_enforces_cas() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("lchat.db");
+
+    let (conv_id, first_id, second_id, third_id) = {
+        let store = Arc::new(Storage::open(&db_path).await.unwrap());
+        let conv = store
+            .create_conversation(Some("Keep Title"), Some("old-weight"))
+            .await
+            .unwrap();
+        let empty = store.create_conversation(None, None).await.unwrap();
+
+        // Reject invalid inputs before modifying SQLite.
+        assert!(matches!(
+            store
+                .replace_last_assistant_message(&empty.id, 1, "   ", None, None, &[])
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .replace_last_assistant_message(&empty.id, 0, "Reply", None, None, &[])
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .replace_last_assistant_message(&empty.id, -3, "Reply", None, None, &[])
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+
+        // Reject empty and unknown conversations cleanly.
+        assert!(matches!(
+            store
+                .replace_last_assistant_message(&empty.id, 1, "Reply", None, None, &[])
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+        assert!(matches!(
+            store
+                .replace_last_assistant_message("missing-conv", 1, "Reply", None, None, &[])
+                .await,
+            Err(StorageError::NotFound(_))
+        ));
+
+        let user = store
+            .append_message(&conv.id, Role::User, "Explain WAL mode", None, None)
+            .await
+            .unwrap();
+        // Latest message is a user prompt, so replacing fails with Conflict.
+        assert!(matches!(
+            store
+                .replace_last_assistant_message(&conv.id, user.id, "Reply", None, None, &[])
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+
+        let old_sources = vec![WebSource {
+            title: "Old Source".to_string(),
+            url: "https://example.com/old".to_string(),
+            snippet: None,
+        }];
+        let first = store
+            .append_message_with_sources(
+                &conv.id,
+                Role::Assistant,
+                "First draft",
+                Some("Old Weights"),
+                Some("old-weight"),
+                &old_sources,
+            )
+            .await
+            .unwrap();
+
+        // Replacing with a stale or non-matching ID leaves the active reply unchanged.
+        assert!(matches!(
+            store
+                .replace_last_assistant_message(&conv.id, user.id, "Wrong id", None, None, &[])
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+        assert!(matches!(
+            store
+                .replace_last_assistant_message(
+                    &conv.id,
+                    first.id + 99,
+                    "Wrong id",
+                    None,
+                    None,
+                    &[]
+                )
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+
+        // Atomic replacement soft-deletes `first`, inserts `second`, updates weights/sources,
+        // preserves title, and keeps active message counts exact.
+        let new_sources = vec![WebSource {
+            title: "SQLite WAL".to_string(),
+            url: "https://www.sqlite.org/wal.html".to_string(),
+            snippet: Some("WAL documentation".to_string()),
+        }];
+        let second = store
+            .replace_last_assistant_message(
+                &conv.id,
+                first.id,
+                "  Second draft with leading spaces",
+                Some("New Weights"),
+                Some("new-weight"),
+                &new_sources,
+            )
+            .await
+            .unwrap();
+        assert!(second.id > first.id);
+        assert_eq!(second.role, Role::Assistant);
+        assert_eq!(second.content, "  Second draft with leading spaces");
+        assert_eq!(second.weights_name.as_deref(), Some("New Weights"));
+        assert_eq!(second.sources, new_sources);
+
+        let loaded = store.get_conversation(&conv.id).await.unwrap();
+        assert_eq!(loaded.title, "Keep Title");
+        assert_eq!(loaded.weight_id.as_deref(), Some("new-weight"));
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.messages[0].id, user.id);
+        assert_eq!(loaded.messages[1], second);
+
+        let list = store.list_conversations().await.unwrap();
+        let summary = list.iter().find(|c| c.id == conv.id).unwrap();
+        assert_eq!(summary.message_count, 2);
+        assert_eq!(store.get_settings().await.unwrap().message_count, 2);
+
+        // Stale CAS retry with `first.id` fails cleanly with Conflict.
+        assert!(matches!(
+            store
+                .replace_last_assistant_message(&conv.id, first.id, "Stale retry", None, None, &[])
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+
+        // Back-to-back detached replacement via `spawn_replace_last_assistant_message` replaces
+        // `second` with `third`, clears sources when empty, and preserves `weight_id` when None.
+        let third = store
+            .spawn_replace_last_assistant_message(
+                conv.id.clone(),
+                second.id,
+                "Third draft".to_string(),
+                Some("Third Weights".to_string()),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert!(third.id > second.id);
+        assert!(third.sources.is_empty());
+
+        let after_third = store.get_conversation(&conv.id).await.unwrap();
+        assert_eq!(after_third.weight_id.as_deref(), Some("new-weight"));
+        assert_eq!(after_third.messages.len(), 2);
+        assert_eq!(after_third.messages[1], third);
+        assert_eq!(store.get_settings().await.unwrap().message_count, 2);
+
+        (conv.id, first.id, second.id, third.id)
+    };
+
+    // Reopening from disk preserves the latest active replacement and accurate counts.
+    let reopened = Storage::open(&db_path).await.unwrap();
+    let persisted = reopened.get_conversation(&conv_id).await.unwrap();
+    assert_eq!(persisted.messages.len(), 2);
+    assert_eq!(persisted.messages[1].id, third_id);
+    assert_eq!(persisted.messages[1].content, "Third draft");
+    assert_eq!(reopened.get_settings().await.unwrap().message_count, 2);
+    assert!(first_id < second_id && second_id < third_id);
+
+    // Appending a follow-up user prompt makes the previous assistant ID stale for replacement.
+    reopened
+        .append_message(&conv_id, Role::User, "Follow up", None, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened
+            .replace_last_assistant_message(&conv_id, third_id, "Too late", None, None, &[])
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+
+    // Soft-deleting the conversation causes replacement to return NotFound.
+    reopened.delete_conversation(&conv_id).await.unwrap();
+    assert!(matches!(
+        reopened
+            .replace_last_assistant_message(&conv_id, third_id, "After delete", None, None, &[])
+            .await,
+        Err(StorageError::NotFound(_))
+    ));
 }
