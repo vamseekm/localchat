@@ -34,4 +34,4 @@ export interface Details {
     created_at?: string | null; last_modified: string | null; source_url: string;
   };
 }
-export type Action = 'download' | 'pause' | 'cancel' | 'load' | 'delete';
+export type Action = 'download' | 'pause' | 'cancel' | 'load' | 'unload' | 'delete';

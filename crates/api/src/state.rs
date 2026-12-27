@@ -1,7 +1,11 @@
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use inference::{InferenceEngine, WeightsTarget};
-use protocol::{ChatMessage, EngineStatus, GenerationParams, WeightsResponse};
+use futures::Stream;
+use inference::{ActivityGuard, InferenceEngine, WeightsTarget};
+use protocol::{ChatMessage, EngineStatus, GenerationParams, StreamEvent, WeightsResponse};
 use sandbox::SandboxRunner;
 use storage::Storage;
 use tools::ToolRegistry;
@@ -52,8 +56,42 @@ impl AppState {
         self.weights.snapshot(active_name.as_deref().unwrap_or(""))
     }
 
+    /// Syncs the persisted `idle_unload_minutes` setting to the inference engine's idle reaper.
+    pub(crate) fn apply_idle_unload_minutes(&self, minutes: Option<u32>) {
+        let timeout = minutes.map(|m| Duration::from_secs(u64::from(m) * 60));
+        self.engine.set_idle_unload(timeout);
+    }
+
+    /// Auto-reloads the last saved weights when the engine is unloaded solely because the idle
+    /// timeout fired. Never reloads after a manual unload or when no cached weight is saved.
+    ///
+    /// # Errors
+    /// Returns a human-readable error message if the saved weight cannot be resolved from cache or
+    /// fails to load into the inference engine.
+    pub(crate) async fn ensure_weights_ready_for_chat(
+        &self,
+        active_weight_id: Option<&str>,
+    ) -> Result<(), String> {
+        if self.engine.status().status != EngineStatus::Unloaded || !self.engine.was_idle_unloaded()
+        {
+            return Ok(());
+        }
+        let Some(weight_id) = active_weight_id else {
+            return Ok(());
+        };
+        let target = self
+            .resolve_weights_target(weight_id)
+            .map_err(|err| format!("Failed to reload idle weights: {err}"))?;
+        self.engine
+            .load_weights(target)
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("Failed to reload idle weights: {err}"))
+    }
+
     /// Starts either direct local inference or a tool-enabled chat stream combining optional web
-    /// research (`enable_web_search`) and bounded embedded Python execution (`params.enable_python`).
+    /// research (`enable_web_search`) and bounded embedded Python execution (`params.enable_python`),
+    /// keeping `guard` pinned until the returned stream finishes or drops.
     ///
     /// # Errors
     /// Returns the inference engine's readiness error when weights are not ready.
@@ -62,6 +100,7 @@ impl AppState {
         messages: Vec<ChatMessage>,
         params: GenerationParams,
         enable_web_search: bool,
+        guard: ActivityGuard,
     ) -> Result<ChatEventStream, String> {
         let initial_rx = if !enable_web_search || self.engine.status().status != EngineStatus::Ready
         {
@@ -73,12 +112,45 @@ impl AppState {
                     engine.stream_chat(msgs, p)
                 })
         };
-        Ok(wrap_python_tool_loop(
+        let inner = wrap_python_tool_loop(
             Arc::clone(&self.engine),
             Arc::clone(&self.sandbox),
             initial_rx,
             messages,
             params,
-        ))
+        );
+        Ok(Box::pin(GuardedStream {
+            inner,
+            guard: Some(guard),
+        }))
+    }
+}
+
+/// Stream adapter that keeps an [`ActivityGuard`] alive until the inner chat stream emits a
+/// terminal event, ends, or is dropped on client disconnect.
+///
+/// Field declaration order guarantees `inner` drops before `guard` on early disconnect.
+struct GuardedStream {
+    inner: ChatEventStream,
+    guard: Option<ActivityGuard>,
+}
+
+impl Stream for GuardedStream {
+    type Item = StreamEvent;
+
+    /// Polls the inner [`ChatEventStream`], releasing the [`ActivityGuard`] as soon as a terminal
+    /// event or stream end arrives so an immediate unload after `Done` never races.
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let next = this.inner.as_mut().poll_next(cx);
+        if matches!(
+            next,
+            Poll::Ready(None)
+                | Poll::Ready(Some(StreamEvent::Done))
+                | Poll::Ready(Some(StreamEvent::Error(_)))
+        ) {
+            this.guard = None;
+        }
+        next
     }
 }

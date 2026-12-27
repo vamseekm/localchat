@@ -6,6 +6,7 @@
  * @returns {{path: `/api/${string}`, options: {method: string, body?: unknown}}}
  */
 export function actionRequest(action, row, hubRepo) {
+  if (action === 'unload') return { path: '/api/weights/unload', options: { method: 'POST' } };
   if (action === 'download' && hubRepo) {
     const { repo, files, size_bytes, quantization } = row;
     return {

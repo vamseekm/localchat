@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { defaults, step } from '../../src/lib/settings/editor.js';
+import { defaults, idleUnloadOptions, step } from '../../src/lib/settings/editor.js';
 
-test('defaults enable thinking and Python execution', () => {
+test('defaults enable thinking and Python execution and disable idle unload', () => {
   assert.equal(defaults.auto_load_last_weights, true);
+  assert.equal(defaults.idle_unload_minutes, null);
   assert.equal(defaults.enable_thinking, true);
   assert.equal(defaults.enable_python, true);
+  assert.deepEqual(idleUnloadOptions, [
+    { label: 'Off', value: null },
+    { label: '5m', value: 5 },
+    { label: '15m', value: 15 },
+    { label: '30m', value: 30 },
+    { label: '1h', value: 60 }
+  ]);
 });
 
 test('steps round and clamp at the Settings limits', () => {

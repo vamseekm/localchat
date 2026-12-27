@@ -65,6 +65,15 @@ pub(crate) async fn handle(
         })
         .collect();
 
+    // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
+    let turn_guard = state.engine.acquire_activity_guard();
+    if let Err(message) = state
+        .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
+        .await
+    {
+        return Ok(single_error_sse(message));
+    }
+
     // Start streaming and wrap the receiver so complete or stopped non-empty replies save once.
     let weights_name = state
         .active_weights_name()
@@ -73,9 +82,10 @@ pub(crate) async fn handle(
         messages,
         settings.generation_params(),
         settings.enable_web_search,
+        turn_guard,
     ) {
         Ok(rx) => sse_response(PersistingStream {
-            rx,
+            rx: Some(rx),
             storage: Arc::clone(&state.storage),
             conversation_id: id,
             weights_name,
@@ -106,7 +116,7 @@ enum PersistState {
 /// SSE stream wrapper that forwards [`StreamEvent`] items while persisting the assistant reply
 /// once on normal completion, error, stream end, or early client disconnect when non-empty.
 struct PersistingStream {
-    rx: ChatEventStream,
+    rx: Option<ChatEventStream>,
     storage: Arc<Storage>,
     conversation_id: String,
     weights_name: String,
@@ -192,7 +202,11 @@ impl Stream for PersistingStream {
             return poll;
         }
 
-        match Pin::new(&mut this.rx).poll_next(cx) {
+        let Some(rx) = this.rx.as_mut() else {
+            return Poll::Ready(None);
+        };
+
+        match Pin::new(rx).poll_next(cx) {
             Poll::Ready(Some(StreamEvent::Token(chunk))) => {
                 if let PersistState::Buffering { text, .. } = &mut this.persist {
                     text.push_str(&chunk);
@@ -212,8 +226,16 @@ impl Stream for PersistingStream {
                 }
                 Poll::Ready(Some(Ok(to_axum_event(&StreamEvent::Sources(sources)))))
             }
-            Poll::Ready(Some(terminal)) => this.flush_or_emit(cx, Some(terminal)),
-            Poll::Ready(None) => this.flush_or_emit(cx, None),
+            Poll::Ready(Some(terminal)) => {
+                // Drop the upstream GuardedStream immediately so the turn ActivityGuard releases
+                // before the terminal SSE frame reaches the client.
+                this.rx = None;
+                this.flush_or_emit(cx, Some(terminal))
+            }
+            Poll::Ready(None) => {
+                this.rx = None;
+                this.flush_or_emit(cx, None)
+            }
             Poll::Pending => Poll::Pending,
         }
     }

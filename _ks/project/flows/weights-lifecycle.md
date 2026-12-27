@@ -20,11 +20,18 @@ Covers weight discovery, downloads, cancellation, deletion, loading, and startup
 3. `LlamaCppEngine` (`crates/inference`) validates the target file path first, releases any previously loaded weights, and loads the new GGUF file with Metal GPU offload.
 4. `crates/api` persists `active_weight_id` in `crates/storage` (`settings`).
 
-## 4. Delete
-1. `DELETE /api/weights/{id}` blocks deletion when the entry is `Ready`, `Loading`, actively downloading, or queued (allowing `Failed` weights to be deleted), and removes snapshot pointers and unreferenced blobs from the HF cache via `WeightStore`.
+## 4. Unload Active Weights (On-Demand) and Idle Auto-Unload
+1. Clicking **Unload** on Weights or **Unload weights** in the Chat switcher popover calls `POST /api/weights/unload`.
+2. `LlamaCppEngine` (`crates/inference`) rejects with `409 Conflict` if a chat stream / `ActivityGuard` turn lease is active (`UnloadError::Busy`) or a load is in progress (`UnloadError::Loading`). Otherwise it transitions `Ready` / `Failed` -> `Unloaded`, cancels any pending idle timer, clears the `idle_unloaded` flag, and drops `LlamaModel` on `spawn_blocking` before returning `200 OK`.
+3. `crates/api` clears `active_weight_id` in `crates/storage` while keeping `auto_load_last_weights` untouched, and returns the updated `WeightsResponse` (so the weight can immediately be reloaded or deleted).
+4. **Idle auto-unload**: Selecting a timeout in Settings (`Idle auto-unload`: `Off`, `5m`, `15m`, `30m`, `1h`) saves `idle_unload_minutes` via `PATCH /api/settings` and calls `InferenceEngine::set_idle_unload`. When weights stay `Ready` with zero active leases for the configured timeout, the reaper drops `LlamaModel` off-thread, transitions to `Unloaded` with `was_idle_unloaded() == true`, and keeps `settings.active_weight_id` intact.
+5. **Automatic reload on next chat turn**: When a user sends a chat message (`POST /api/conversations/{id}/messages` or `POST /api/chat`) after an idle unload, `AppState::ensure_weights_ready_for_chat` automatically reloads the saved cached `active_weight_id` while holding a turn `ActivityGuard`. Manual unloads clear `active_weight_id` and `idle_unloaded`, so they never auto-reload.
+
+## 5. Delete
+1. `DELETE /api/weights/{id}` blocks deletion when the entry is `Ready`, `Loading`, actively downloading, or queued (allowing `Failed` or unloaded weights to be deleted), and removes snapshot pointers and unreferenced blobs from the HF cache via `WeightStore`.
 2. `crates/api` clears stale `active_weight_id` in `crates/storage` if the deleted weight was saved as active.
 
-## 5. Startup Auto-Restore and Queue Auto-Resume
+## 6. Startup Auto-Restore and Queue Auto-Resume
 - `crates/backend` starts `ApiServer::build_with_restore` (`crates/api/src/server.rs`) and spawns the returned `StartupTask`.
 - `StartupTask` first calls `WeightStore::resume_queued_downloads()`, automatically resuming any active or queued downloads persisted in `.lchat-download-queue.json` in exact FIFO order (from saved `.incomplete.resume` byte ranges when present) while leaving manually paused weights in `Paused`.
-- When `settings.auto_load_last_weights` is enabled and `settings.active_weight_id` is in the catalog and cached locally, the background task also loads those weights into `LlamaCppEngine` automatically. Missing or removed IDs are ignored cleanly.
+- `restore_saved_weights` applies persisted `settings.idle_unload_minutes` to the inference engine even when `settings.auto_load_last_weights` is disabled. When `settings.auto_load_last_weights` is enabled and `settings.active_weight_id` is in the catalog and cached locally, it also loads those weights into `LlamaCppEngine` automatically. Missing or removed IDs are ignored cleanly.

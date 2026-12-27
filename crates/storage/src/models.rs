@@ -23,6 +23,7 @@ pub(crate) struct SettingsRow {
     pub(crate) issued_selection_ticket: i64,
     pub(crate) enable_web_search: bool,
     pub(crate) enable_python: bool,
+    pub(crate) idle_unload_minutes: Option<i32>,
 }
 
 /// Database row for the `conversations` table.

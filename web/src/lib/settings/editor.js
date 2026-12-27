@@ -1,5 +1,6 @@
 export const defaults = {
   auto_load_last_weights: true,
+  idle_unload_minutes: /** @type {number | null} */ (null),
   enable_thinking: true,
   enable_web_search: true,
   enable_python: true,
@@ -7,6 +8,14 @@ export const defaults = {
   top_p: 0.9,
   system_prompt: ''
 };
+
+export const idleUnloadOptions = /** @type {const} */ ([
+  { label: 'Off', value: null },
+  { label: '5m', value: 5 },
+  { label: '15m', value: 15 },
+  { label: '30m', value: 30 },
+  { label: '1h', value: 60 }
+]);
 
 /** @param {'temperature' | 'top_p'} field
  * @param {number} value

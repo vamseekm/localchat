@@ -42,8 +42,9 @@ async function mockApp(page: Page) {
   };
   let settings = {
     active_conversation_id: 'c1',
-    active_weight_id: 'qwen3-8b:q4',
+    active_weight_id: 'qwen3-8b:q4' as string | null,
     auto_load_last_weights: true,
+    idle_unload_minutes: null as number | null,
     enable_thinking: true,
     enable_web_search: true,
     enable_python: true,
@@ -54,6 +55,8 @@ async function mockApp(page: Page) {
   };
   let activeId = 'qwen3-8b:q4';
   const loadCalls: string[] = [];
+  let unloadCalls = 0;
+  const settingsPatches: Record<string, unknown>[] = [];
   const makeWeights = () => [
     {
       id: 'qwen3-14b', name: 'Qwen3 14B', parameters: '14.8B', license: 'Apache-2.0',
@@ -100,16 +103,36 @@ async function mockApp(page: Page) {
     if (path === '/api/conversations/c2') return route.fulfill({ json: { ...conversations[1], messages: [] } });
     if (path === '/api/settings/selection-tickets') return route.fulfill({ json: 1 });
     if (path === '/api/settings') {
-      if (req.method() === 'PATCH') settings = { ...settings, ...req.postDataJSON() };
+      if (req.method() === 'PATCH') {
+        const patch = req.postDataJSON();
+        settingsPatches.push(patch);
+        settings = { ...settings, ...patch };
+      }
       return route.fulfill({ json: settings });
     }
     if (path === '/api/weights/status') {
+      if (!activeId) {
+        return route.fulfill({
+          json: {
+            status: 'unloaded',
+            weights_name: 'No weights loaded',
+            error: 'Download weights on the Weights page to run locally.'
+          }
+        });
+      }
       const weightsName = activeId === 'qwen3-14b:q8' ? 'Qwen3 14B · Q8_0' : 'Qwen3 8B · Q4_K_M';
       return route.fulfill({ json: { status: 'ready', weights_name: weightsName } });
     }
     if (path === '/api/weights') return route.fulfill({ json: { weights: makeWeights() } });
+    if (path === '/api/weights/unload' && req.method() === 'POST') {
+      unloadCalls += 1;
+      activeId = '';
+      settings = { ...settings, active_weight_id: null };
+      return route.fulfill({ json: { weights: makeWeights() } });
+    }
     if (path.startsWith('/api/weights/') && path.endsWith('/load') && req.method() === 'POST') {
       activeId = decodeURIComponent(path.slice('/api/weights/'.length, -'/load'.length));
+      settings = { ...settings, active_weight_id: activeId };
       loadCalls.push(activeId);
       return route.fulfill({ json: { weights: makeWeights() } });
     }
@@ -241,7 +264,7 @@ async function mockApp(page: Page) {
     }
     return route.fulfill({ json: {} });
   });
-  return { loadCalls };
+  return { loadCalls, getUnloadCalls: () => unloadCalls, settingsPatches };
 }
 
 test('Option A desktop Chat renders full-height rail, Markdown, thinking toggle, filter, and weights switcher', async ({ page }) => {
@@ -570,4 +593,99 @@ test('Chat supports Python toggle, collapsible Python runs, and manual Python Ru
     };
   });
   expect(narrowGeometry).toEqual({ wrappedTwoRows: true, overflowX: false, weightsLabelFits: true });
+});
+
+test('Weights Unload, Chat popover unload + quiet unloaded state, and Settings idle auto-unload work cleanly', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const api = await mockApp(page);
+
+  // 1. Weights shows Active + Unload inline on desktop and narrow, and clicking Unload releases weights.
+  await page.goto('/weights');
+  const activeRow = page.locator('.local-box .variant').filter({ hasText: 'Qwen3 8B' }).filter({ hasText: 'Q4_K_M' });
+  await expect(activeRow).toContainText('Active');
+  const unloadBtn = activeRow.getByRole('button', { name: 'Unload', exact: true });
+  await expect(unloadBtn).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(unloadBtn).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await unloadBtn.click();
+  await expect.poll(() => api.getUnloadCalls()).toBe(1);
+  await expect(activeRow.getByRole('button', { name: 'Use in chat', exact: true })).toBeVisible();
+  await expect(activeRow.getByRole('button', { name: 'Delete', exact: true })).toBeVisible();
+
+  // Load weights back for Chat switcher tests.
+  await activeRow.getByRole('button', { name: 'Use in chat', exact: true }).click();
+  await expect(activeRow.getByRole('button', { name: 'Unload', exact: true })).toBeVisible();
+
+  // 2. Chat switcher disables Unload weights during an active stream and enables it when idle.
+  await page.goto('/chat/c1');
+  const releaseStream = Promise.withResolvers<void>();
+  await page.route('**/api/conversations/c1/messages', async route => {
+    await releaseStream.promise;
+    await route.fulfill({ contentType: 'text/event-stream', body: 'data: {"type":"done"}\n\n' });
+  });
+  await page.getByRole('textbox', { name: 'Message' }).fill('Streaming guard check');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByRole('button', { name: /Stop/ })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Qwen3 8B · Q4_K_M' }).click();
+  const menu = page.getByRole('menu', { name: 'Switch weights' });
+  const popUnload = menu.getByRole('menuitem', { name: 'Unload weights' });
+  await expect(popUnload).toBeDisabled();
+  await page.getByRole('button', { name: /Stop/ }).click();
+  releaseStream.resolve();
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeVisible();
+  await page.unroute('**/api/conversations/c1/messages');
+
+  // 3. Unloading from empty Chat keeps canvas quiet (no alert, no Open Weights when downloaded weights exist).
+  await page.getByRole('link', { name: 'Compare Q4_K_M and Q6_K memory' }).click();
+  await expect(page.locator('.centered-stage')).toBeVisible();
+  await page.getByRole('button', { name: 'Qwen3 8B · Q4_K_M' }).click();
+  await expect(popUnload).toBeEnabled();
+  await popUnload.click();
+  await expect.poll(() => api.getUnloadCalls()).toBe(2);
+  await expect(page.getByRole('button', { name: 'Select weights' })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.locator('.centered-stage')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Open Weights' })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+
+  await page.getByRole('button', { name: 'Select weights' }).click();
+  await expect(menu.getByRole('menuitem', { name: 'Unload weights' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // 4. Settings renames Startup to Weights and saves Idle auto-unload without disturbing unsaved edits.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/settings');
+  await expect(page.getByRole('region', { name: 'Weights' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Weights', exact: true })).toBeVisible();
+
+  const idleGroup = page.getByRole('group', { name: 'Idle auto-unload' });
+  await expect(idleGroup.getByRole('button', { name: 'Off', exact: true })).toHaveAttribute('aria-pressed', 'true');
+
+  // Make an unsaved Generation edit first, then select 15m idle auto-unload.
+  await page.getByRole('button', { name: 'Increase Temperature' }).click();
+  await expect(page.getByRole('status', { name: 'Temperature' })).toHaveText('0.80');
+  await expect(page.getByText('Unsaved', { exact: true })).toBeVisible();
+
+  await idleGroup.getByRole('button', { name: '15m', exact: true }).click();
+  await expect(idleGroup.getByRole('button', { name: '15m', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(idleGroup.getByRole('button', { name: 'Off', exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByRole('status', { name: 'Temperature' })).toHaveText('0.80');
+  await expect(page.getByText('Unsaved', { exact: true })).toBeVisible();
+  expect(api.settingsPatches.at(-1)).toEqual({ idle_unload_minutes: 15 });
+
+  await idleGroup.getByRole('button', { name: 'Off', exact: true }).click();
+  await expect(idleGroup.getByRole('button', { name: 'Off', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  expect(api.settingsPatches.at(-1)).toEqual({ idle_unload_minutes: null });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+
+  // 5. Empty Chat with zero downloaded weights shows Open Weights cleanly with zero alert.
+  await page.route('**/api/weights', route => route.fulfill({ json: { weights: [] } }));
+  await page.goto('/chat/c2');
+  await expect(page.getByRole('link', { name: 'Open Weights' })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });

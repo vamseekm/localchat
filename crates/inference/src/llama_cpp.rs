@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::num::NonZeroU32;
-use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -17,9 +17,8 @@ use protocol::{
 };
 
 use crate::{
-    BoxFuture, ChatSession, InferenceEngine, WeightsTarget,
-    state::{WeightsLifecycle, validate_target},
-    utf8::Utf8StreamDecoder,
+    ActivityGuard, BoxFuture, ChatSession, InferenceEngine, UnloadError, WeightsLifecycle,
+    WeightsTarget, state::validate_target, utf8::Utf8StreamDecoder,
 };
 
 /// Initializes and returns the process-wide `llama.cpp` backend singleton with verbose C logs muted.
@@ -47,7 +46,6 @@ struct LoadedWeights {
 /// Deep in-process `llama.cpp` GGUF inference engine with Metal GPU offload on macOS.
 pub struct LlamaCppEngine {
     lifecycle: WeightsLifecycle<LoadedWeights>,
-    switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for LlamaCppEngine {
@@ -62,7 +60,6 @@ impl LlamaCppEngine {
     pub fn new() -> Self {
         Self {
             lifecycle: WeightsLifecycle::new(),
-            switch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -89,32 +86,67 @@ impl InferenceEngine for LlamaCppEngine {
     /// Panics if the internal engine state mutex is poisoned.
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            // Validate file path under the switch lock before unloading current weights.
-            let _guard = self.switch_lock.lock().await;
-            validate_target(&target)?;
-            let WeightsTarget { name, path, .. } = target;
-
-            // Release any previously loaded weights before loading the next file.
-            self.lifecycle.begin_loading(name.clone());
-
-            // Load the GGUF checkpoint on a blocking thread with full GPU layer offload.
+            let name = target.name.clone();
+            let path = target.path.clone();
             let name_for_load = name.clone();
-            let loaded = tokio::task::spawn_blocking(move || {
-                let backend = global_llama_backend()?;
-                let params = LlamaModelParams::default().with_n_gpu_layers(999);
-                let weights = LlamaModel::load_from_file(backend, &path, &params)
-                    .with_context(|| format!("failed to load GGUF weights `{}`", path.display()))?;
-                Ok::<LoadedWeights, anyhow::Error>(LoadedWeights {
-                    name: name_for_load,
-                    weights,
-                })
-            })
-            .await
-            .context("weights load worker panicked")?;
-
-            // Commit the Ready or Failed engine state visible to /api/weights/status and chat requests.
-            self.lifecycle.finish_loading(name, loaded)
+            self.lifecycle
+                .load(
+                    name,
+                    || validate_target(&target),
+                    move || {
+                        let backend = global_llama_backend()?;
+                        let params = LlamaModelParams::default().with_n_gpu_layers(999);
+                        let weights = LlamaModel::load_from_file(backend, &path, &params)
+                            .with_context(|| {
+                                format!("failed to load GGUF weights `{}`", path.display())
+                            })?;
+                        Ok(LoadedWeights {
+                            name: name_for_load,
+                            weights,
+                        })
+                    },
+                )
+                .await
         })
+    }
+
+    /// Unloads any currently loaded or failed GGUF weights off the async worker thread, releasing
+    /// RAM/VRAM before returning.
+    ///
+    /// # Errors
+    /// Returns [`UnloadError::Busy`] while a chat reply or turn lease is active,
+    /// [`UnloadError::Loading`] while a load is running, or [`UnloadError::Internal`] if the
+    /// unload worker panics.
+    ///
+    /// # Panics
+    /// Panics if the internal engine state mutex is poisoned.
+    fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+        Box::pin(async move { self.lifecycle.unload().await })
+    }
+
+    /// Acquires an RAII [`ActivityGuard`] preventing manual or idle unloading until dropped.
+    ///
+    /// # Panics
+    /// Panics if the internal engine state mutex is poisoned.
+    fn acquire_activity_guard(&self) -> ActivityGuard {
+        self.lifecycle.acquire_activity_guard()
+    }
+
+    /// Sets or disables the idle auto-unload timeout, resetting the countdown from now when
+    /// enabled while weights are ready and idle.
+    ///
+    /// # Panics
+    /// Panics if the internal engine state mutex is poisoned.
+    fn set_idle_unload(&self, timeout: Option<Duration>) {
+        self.lifecycle.set_idle_unload(timeout);
+    }
+
+    /// Returns `true` when weights are currently unloaded because the idle timer fired.
+    ///
+    /// # Panics
+    /// Panics if the internal engine state mutex is poisoned.
+    fn was_idle_unloaded(&self) -> bool {
+        self.lifecycle.was_idle_unloaded()
     }
 
     /// Spawns token generation on a blocking thread for the active weights and streams
@@ -133,13 +165,26 @@ impl InferenceEngine for LlamaCppEngine {
         messages: Vec<ChatMessage>,
         params: GenerationParams,
     ) -> Result<UnboundedReceiver<StreamEvent>, String> {
-        let loaded = self.lifecycle.ready_handle()?;
+        let (loaded, guard) = self.lifecycle.acquire_ready()?;
 
-        // Run autoregressive decoding on a blocking thread and stream events over the channel.
+        // Run autoregressive decoding on a blocking thread; drop `LlamaContext`, `LoadedWeights`,
+        // and `_activity` BEFORE sending the terminal event so an immediate unload after `Done`
+        // never races with cleanup.
         let (tx, rx) = mpsc::unbounded();
         tokio::task::spawn_blocking(move || {
-            if let Err(err) = run_generation(&loaded.weights, &messages, &params, &tx) {
-                let _ = tx.unbounded_send(StreamEvent::Error(err.to_string()));
+            let outcome = {
+                let _activity = guard;
+                let loaded = loaded;
+                run_generation(&loaded.weights, &messages, &params, &tx)
+            };
+            match outcome {
+                Ok(true) => {
+                    let _ = tx.unbounded_send(StreamEvent::Done);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    let _ = tx.unbounded_send(StreamEvent::Error(err.to_string()));
+                }
             }
         });
         Ok(rx)
@@ -147,9 +192,10 @@ impl InferenceEngine for LlamaCppEngine {
 }
 
 /// Runs prompt prefill and autoregressive token sampling for `messages`, pushing UTF-8-safe
-/// [`StreamEvent::Token`] chunks and a trailing [`StreamEvent::Done`] to `tx`.
+/// [`StreamEvent::Token`] chunks to `tx`.
 ///
-/// Exits early with `Ok(())` if `tx` is closed by the caller.
+/// Returns `Ok(true)` when generation finished normally (caller emits [`StreamEvent::Done`] after
+/// releasing the context and activity lease) or `Ok(false)` if `tx` was closed early by the caller.
 ///
 /// # Errors
 /// Returns an error if backend initialization fails, chat template initialization fails, the
@@ -160,7 +206,7 @@ fn run_generation(
     messages: &[ChatMessage],
     params: &GenerationParams,
     tx: &UnboundedSender<StreamEvent>,
-) -> Result<()> {
+) -> Result<bool> {
     // Initialize the model-agnostic `llama.cpp` chat template and streaming parser session.
     let backend = global_llama_backend()?;
     let vocab = weights.vocab();
@@ -237,7 +283,7 @@ fn run_generation(
     let mut pos: i32 = 0;
     for chunk in prompt_tokens.chunks(n_batch as usize) {
         if tx.is_closed() {
-            return Ok(());
+            return Ok(false);
         }
         batch.clear();
         for &token in chunk {
@@ -283,7 +329,7 @@ fn run_generation(
 
     while pos < max_pos {
         if tx.is_closed() {
-            return Ok(());
+            return Ok(false);
         }
         // `LlamaSampler::sample` already invokes `llama_sampler_accept` internally.
         let token = sampler.sample(&ctx, last_idx);
@@ -315,7 +361,7 @@ fn run_generation(
             if let Some(emitted) = session.feed_formatted(&text, token.0)?
                 && tx.unbounded_send(StreamEvent::Token(emitted)).is_err()
             {
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -329,19 +375,20 @@ fn run_generation(
         last_idx = 0;
     }
 
-    // Flush any remaining buffered UTF-8 bytes, finalize the chat parser, and emit Done.
+    // Flush any remaining buffered UTF-8 bytes and finalize the chat parser before returning.
     if let Some(tail) = utf8.finish()
         && !tail.is_empty()
         && let Some(emitted) = session.feed_formatted(&tail, -1)?
         && tx.unbounded_send(StreamEvent::Token(emitted)).is_err()
     {
-        return Ok(());
+        return Ok(false);
     }
-    if let Some(emitted) = session.finish_formatted()? {
-        let _ = tx.unbounded_send(StreamEvent::Token(emitted));
+    if let Some(emitted) = session.finish_formatted()?
+        && tx.unbounded_send(StreamEvent::Token(emitted)).is_err()
+    {
+        return Ok(false);
     }
-    let _ = tx.unbounded_send(StreamEvent::Done);
-    Ok(())
+    Ok(true)
 }
 
 /// Decodes a single special vocabulary token to its UTF-8 piece when valid (`token.0 >= 0`).

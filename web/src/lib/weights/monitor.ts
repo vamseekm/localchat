@@ -57,14 +57,17 @@ export function monitorDownloads() {
 
 // Serialize full-catalog mutation snapshots while guarding duplicate actions per row.
 let queue = Promise.resolve();
-export function act(action: Action, row: Variant, hubRepo?: HubRepo) {
-  if (get(pending)[row.id]) return;
-  pending.update(value => ({...value, [row.id]: action}));
-  queue = queue.then(async () => {
+
+function enqueueMutation(
+  pendingId: string | undefined,
+  action: Action,
+  runRequest: () => Promise<{weights: Model[]} | undefined>
+): Promise<void> {
+  if (pendingId) pending.update(value => ({...value, [pendingId]: action}));
+  const run = queue.then(async () => {
     actionError.set('');
     try {
-      const {path, options} = actionRequest(action, row, hubRepo);
-      const data = await requestJson<{weights: Model[]}>(path, options);
+      const data = await runRequest();
       ++generation;
       reader?.abort();
       if (data) accept(data.weights);
@@ -72,12 +75,34 @@ export function act(action: Action, row: Variant, hubRepo?: HubRepo) {
     } catch (error) {
       actionError.set(String(error));
       await refresh();
+      throw error;
     } finally {
-      pending.update(value => {
-        const next = {...value};
-        delete next[row.id];
-        return next;
-      });
+      if (pendingId) {
+        pending.update(value => {
+          const next = {...value};
+          delete next[pendingId];
+          return next;
+        });
+      }
     }
   });
+  queue = run.then(() => {}, () => {});
+  return run;
+}
+
+export function act(action: Action, row: Variant, hubRepo?: HubRepo): Promise<boolean> {
+  if (get(pending)[row.id]) return Promise.resolve(false);
+  return enqueueMutation(row.id, action, () => {
+    const {path, options} = actionRequest(action, row, hubRepo);
+    return requestJson<{weights: Model[]}>(path, options);
+  }).then(() => true, () => false);
+}
+
+/** Unload active weights through the shared mutation queue, surfacing failures to the caller. */
+export function unloadActive(): Promise<void> {
+  const activeId = get(catalog)?.flatMap(model => model.variants).find(v => v.active)?.id;
+  if (activeId && get(pending)[activeId]) return queue;
+  return enqueueMutation(activeId, 'unload', () =>
+    requestJson<{weights: Model[]}>('/api/weights/unload', {method: 'POST'})
+  );
 }

@@ -21,4 +21,12 @@ test('a Hub repository download uses its own repo, name, license, and shards', (
     }
   });
   assert.equal(actionRequest('pause', row, hubRepo).path, '/api/weights/variant/pause');
+  assert.deepEqual(actionRequest('unload', row), {
+    path: '/api/weights/unload',
+    options: { method: 'POST' }
+  });
+  assert.deepEqual(actionRequest('unload', row, hubRepo), {
+    path: '/api/weights/unload',
+    options: { method: 'POST' }
+  });
 });

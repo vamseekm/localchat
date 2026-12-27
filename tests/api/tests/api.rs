@@ -3,7 +3,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use axum::{
 };
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
-use inference::{BoxFuture, InferenceEngine, WeightsTarget};
+use inference::{ActivityGuard, BoxFuture, InferenceEngine, UnloadError, WeightsTarget};
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
     DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse,
@@ -267,6 +267,10 @@ struct MockEngine {
     stream_forever: bool,
     cancelled: Arc<AtomicBool>,
     last_params: Arc<Mutex<Option<GenerationParams>>>,
+    active_leases: Arc<AtomicUsize>,
+    idle_unloaded: Arc<AtomicBool>,
+    idle_updates: Arc<Mutex<Vec<Option<Duration>>>>,
+    load_calls: Arc<AtomicUsize>,
 }
 
 impl MockEngine {
@@ -276,6 +280,10 @@ impl MockEngine {
             stream_forever: false,
             cancelled: Arc::new(AtomicBool::new(false)),
             last_params: Arc::new(Mutex::new(None)),
+            active_leases: Arc::new(AtomicUsize::new(0)),
+            idle_unloaded: Arc::new(AtomicBool::new(false)),
+            idle_updates: Arc::new(Mutex::new(Vec::new())),
+            load_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -306,6 +314,23 @@ impl MockEngine {
         engine.cancelled = cancelled;
         engine
     }
+
+    fn simulate_idle_unload(&self) {
+        *self.status.lock().unwrap() = WeightHealthResponse {
+            status: EngineStatus::Unloaded,
+            weights_name: "No weights loaded".to_string(),
+            error: Some("Download weights on the Weights page to run locally.".to_string()),
+        };
+        self.idle_unloaded.store(true, Ordering::SeqCst);
+    }
+
+    fn idle_updates(&self) -> Vec<Option<Duration>> {
+        self.idle_updates.lock().unwrap().clone()
+    }
+
+    fn load_call_count(&self) -> usize {
+        self.load_calls.load(Ordering::SeqCst)
+    }
 }
 
 impl InferenceEngine for MockEngine {
@@ -315,14 +340,51 @@ impl InferenceEngine for MockEngine {
 
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
             let name = target.name;
             *self.status.lock().unwrap() = WeightHealthResponse {
                 status: EngineStatus::Ready,
                 weights_name: name.clone(),
                 error: None,
             };
+            self.idle_unloaded.store(false, Ordering::SeqCst);
             Ok(name)
         })
+    }
+
+    fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+        Box::pin(async move {
+            let mut status = self.status.lock().unwrap();
+            if status.status == EngineStatus::Loading {
+                return Err(UnloadError::Loading);
+            }
+            if self.active_leases.load(Ordering::SeqCst) > 0 {
+                return Err(UnloadError::Busy);
+            }
+            *status = WeightHealthResponse {
+                status: EngineStatus::Unloaded,
+                weights_name: "No weights loaded".to_string(),
+                error: Some("Download weights on the Weights page to run locally.".to_string()),
+            };
+            self.idle_unloaded.store(false, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn acquire_activity_guard(&self) -> ActivityGuard {
+        self.active_leases.fetch_add(1, Ordering::SeqCst);
+        let leases = Arc::clone(&self.active_leases);
+        ActivityGuard::on_release(move || {
+            leases.fetch_sub(1, Ordering::SeqCst);
+        })
+    }
+
+    fn set_idle_unload(&self, timeout: Option<Duration>) {
+        self.idle_updates.lock().unwrap().push(timeout);
+    }
+
+    fn was_idle_unloaded(&self) -> bool {
+        self.idle_unloaded.load(Ordering::SeqCst)
     }
 
     fn stream_chat(
@@ -1303,6 +1365,16 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
         fn load_weights(&self, _target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
             Box::pin(async { Ok("Test Weights".to_string()) })
         }
+        fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn acquire_activity_guard(&self) -> ActivityGuard {
+            ActivityGuard::default()
+        }
+        fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+        fn was_idle_unloaded(&self) -> bool {
+            false
+        }
         fn stream_chat(
             &self,
             _messages: Vec<ChatMessage>,
@@ -1393,6 +1465,20 @@ impl InferenceEngine for ScriptedToolEngine {
 
     fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move { Ok(target.name) })
+    }
+
+    fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn acquire_activity_guard(&self) -> ActivityGuard {
+        ActivityGuard::default()
+    }
+
+    fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+
+    fn was_idle_unloaded(&self) -> bool {
+        false
     }
 
     fn stream_chat(
@@ -1889,4 +1975,286 @@ async fn startup_restore_auto_resumes_persisted_download_queue_end_to_end() {
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn weights_unload_clears_active_preserves_auto_load_and_unblocks_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = b"fake-gguf-bytes";
+    seed_cached_weight(
+        dir.path(),
+        "test--small-gguf",
+        "small-blob",
+        "small.gguf",
+        payload,
+    );
+    let weight = test_weight(
+        "small-gguf",
+        "Small Test",
+        "test/small-gguf",
+        "small.gguf",
+        payload.len() as u64,
+    );
+    let weights = Arc::new(WeightStore::new(dir.path().to_path_buf(), vec![weight]));
+    let engine = Arc::new(MockEngine::unloaded());
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_weights(weights)
+            .with_engine(engine)
+            .with_storage(Arc::clone(&storage)),
+    )
+    .await;
+
+    // Load weights and verify active state plus delete protection.
+    let loaded: WeightsResponse = post_ok_json!(api, "/api/weights/small-gguf/load");
+    assert!(loaded.weights[0].variants[0].active);
+    assert_eq!(
+        api.delete_status("/api/weights/small-gguf").await,
+        StatusCode::CONFLICT
+    );
+    let saved_before: Settings = get_json!(api, "/api/settings");
+    assert_eq!(saved_before.active_weight_id.as_deref(), Some("small-gguf"));
+    assert!(saved_before.auto_load_last_weights);
+
+    // Unload clears active flag and active_weight_id while keeping auto_load_last_weights enabled.
+    let unloaded: WeightsResponse = post_ok_json!(api, "/api/weights/unload");
+    assert!(!unloaded.weights[0].variants[0].active);
+    let status: WeightHealthResponse = get_json!(api, "/api/weights/status");
+    assert_eq!(status.status, EngineStatus::Unloaded);
+    let saved_after: Settings = get_json!(api, "/api/settings");
+    assert_eq!(saved_after.active_weight_id, None);
+    assert!(saved_after.auto_load_last_weights);
+
+    // Repeated unload is idempotent and cached weights can now be deleted.
+    assert_eq!(api.post_status("/api/weights/unload").await, StatusCode::OK);
+    assert_eq!(
+        api.delete_status("/api/weights/small-gguf").await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn weights_unload_returns_conflict_while_streaming_or_loading() {
+    // 1. Active chat stream holds ActivityGuard and blocks unload with 409 Conflict until stopped.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let engine = Arc::new(MockEngine::infinite_stream(Arc::clone(&cancelled)));
+    let api = TestApi::spawn(
+        ApiConfig::new().with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>),
+    )
+    .await;
+
+    let mut stream_resp = post_json_resp!(api, "/api/chat", &user_chat("Keep streaming"));
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let first_chunk = stream_resp.chunk().await.unwrap();
+    assert!(first_chunk.is_some());
+
+    let busy = api.post("/api/weights/unload").await;
+    assert_eq!(busy.status(), StatusCode::CONFLICT);
+    assert!(busy.text().await.unwrap().contains("streaming"));
+
+    // Dropping the SSE response ends the stream and releases the activity lease.
+    drop(stream_resp);
+    wait_until(
+        3,
+        "cancelled stream should release activity guard",
+        || async { cancelled.load(Ordering::SeqCst) },
+    )
+    .await;
+    wait_until(3, "unload should succeed after stream closes", || async {
+        api.post_status("/api/weights/unload").await == StatusCode::OK
+    })
+    .await;
+
+    // 2. Loading weights returns 409 Conflict immediately.
+    let loading_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
+        status: EngineStatus::Loading,
+        weights_name: "Loading Test".to_string(),
+        error: Some("Loading weights...".to_string()),
+    }));
+    let loading_api = TestApi::spawn(ApiConfig::new().with_engine(loading_engine)).await;
+    let conflict = loading_api.post("/api/weights/unload").await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert!(conflict.text().await.unwrap().contains("loading"));
+}
+
+#[tokio::test]
+async fn settings_idle_unload_syncs_engine_and_startup_applies_even_when_auto_load_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("data");
+    let storage = Arc::new(Storage::open_in_dir(&db_dir).await.unwrap());
+    let engine = Arc::new(MockEngine::unloaded());
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>),
+    )
+    .await;
+
+    // Setting idle_unload_minutes forwards to the engine; unrelated patches do not reset it.
+    let patched: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            idle_unload_minutes: Some(Some(15)),
+            ..Default::default()
+        }
+    );
+    assert_eq!(patched.idle_unload_minutes, Some(15));
+    assert_eq!(
+        engine.idle_updates(),
+        vec![Some(Duration::from_secs(15 * 60))]
+    );
+
+    let _: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            enable_thinking: Some(false),
+            ..Default::default()
+        }
+    );
+    assert_eq!(engine.idle_updates().len(), 1);
+
+    // Invalid minutes return 400 Bad Request without touching the engine.
+    let invalid = patch_json_resp!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            idle_unload_minutes: Some(Some(0)),
+            ..Default::default()
+        }
+    );
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(engine.idle_updates().len(), 1);
+
+    // Clearing idle_unload_minutes forwards None to the engine.
+    let cleared: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            idle_unload_minutes: Some(None),
+            ..Default::default()
+        }
+    );
+    assert_eq!(cleared.idle_unload_minutes, None);
+    assert_eq!(
+        engine.idle_updates(),
+        vec![Some(Duration::from_secs(15 * 60)), None]
+    );
+
+    // Persist idle_unload_minutes = 30 with auto_load_last_weights = false and test startup restore.
+    let _: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            auto_load_last_weights: Some(false),
+            idle_unload_minutes: Some(Some(30)),
+            active_weight_id: Some(Some("small-gguf".to_string())),
+            ..Default::default()
+        }
+    );
+    drop(storage);
+
+    let restored_engine = Arc::new(MockEngine::unloaded());
+    let (_router, restore) = ApiServer::build_with_restore(
+        ApiConfig::new()
+            .with_data_dir(db_dir)
+            .with_engine(Arc::clone(&restored_engine) as Arc<dyn InferenceEngine>),
+    )
+    .await
+    .unwrap();
+    restore.await;
+    assert_eq!(restored_engine.status().status, EngineStatus::Unloaded);
+    assert_eq!(
+        restored_engine.idle_updates(),
+        vec![Some(Duration::from_secs(30 * 60))]
+    );
+}
+
+#[tokio::test]
+async fn idle_unloaded_weights_auto_reload_on_next_chat_but_manual_unload_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = b"fake-gguf-bytes";
+    seed_cached_weight(
+        dir.path(),
+        "test--idle-gguf",
+        "idle-blob",
+        "idle.gguf",
+        payload,
+    );
+    let weight = test_weight(
+        "idle-gguf",
+        "Idle Reload Model",
+        "test/idle-gguf",
+        "idle.gguf",
+        payload.len() as u64,
+    );
+    let weights = Arc::new(WeightStore::new(dir.path().to_path_buf(), vec![weight]));
+    let engine = Arc::new(MockEngine::unloaded());
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_weights(weights)
+            .with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>)
+            .with_storage(Arc::clone(&storage)),
+    )
+    .await;
+
+    // Load weights, then simulate an idle unload (keeps active_weight_id in settings).
+    let _: WeightsResponse = post_ok_json!(api, "/api/weights/idle-gguf/load");
+    assert_eq!(engine.load_call_count(), 1);
+    engine.simulate_idle_unload();
+    assert!(engine.was_idle_unloaded());
+    assert_eq!(
+        storage
+            .get_settings()
+            .await
+            .unwrap()
+            .active_weight_id
+            .as_deref(),
+        Some("idle-gguf")
+    );
+
+    // Next conversation turn auto-reloads saved weights, streams reply, and persists weights_name.
+    let create_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest::default()
+    );
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let conv: Conversation = create_resp.json().await.unwrap();
+    let events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: "Wake up after idle unload".to_string(),
+        }
+    );
+    assert_eq!(events, mock_reply_events());
+    assert_eq!(engine.load_call_count(), 2);
+    assert_eq!(engine.status().status, EngineStatus::Ready);
+    let reloaded_conv: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    assert_eq!(
+        reloaded_conv.messages[1].weights_name.as_deref(),
+        Some("Idle Reload Model · Q4_K_M")
+    );
+
+    // Stateless POST /api/chat also auto-reloads after an idle unload.
+    engine.simulate_idle_unload();
+    let stateless_events = post_sse!(api, "/api/chat", &user_chat("Stateless wake up"));
+    assert_eq!(stateless_events, mock_reply_events());
+    assert_eq!(engine.load_call_count(), 3);
+
+    // Manual unload clears active_weight_id and must NEVER auto-reload on the next chat turn.
+    assert_eq!(api.post_status("/api/weights/unload").await, StatusCode::OK);
+    let after_manual = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: "Should not auto-reload".to_string(),
+        }
+    );
+    assert_eq!(engine.load_call_count(), 3);
+    assert!(matches!(after_manual.as_slice(), [StreamEvent::Error(_)]));
 }

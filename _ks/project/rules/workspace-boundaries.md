@@ -6,7 +6,7 @@ Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/mo
 - `crates/protocol`: Shared target-agnostic wire DTOs, `<think>` parser, `garde` IO validators, and `sse` parser (`native` and `wasm32`).
 - `crates/storage`: Async embedded SQLite (`diesel` + `diesel-async`) persistence crate exporting `Storage` and `StorageError` (zero HTTP server or UI coupling).
 - `crates/weights`: Local GGUF weights crate owning `CatalogWeight`, `WeightStore`, `ResolvedWeights`, and `WeightError` (zero HTTP server coupling).
-- `crates/inference`: Embedded in-process GGUF inference crate (`llama-cpp-2`) exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, and `LlamaCppEngine`.
+- `crates/inference`: Embedded in-process GGUF inference crate (`llama-cpp-2`) exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, `UnloadError`, `ActivityGuard`, `WeightsLifecycle`, `ChatSession`, `ChatDelta`, `ChatToolCall`, and `LlamaCppEngine`.
 - `crates/research`: Online research domain crate exporting `ResearchClient`, `SearchResult`, `PageContent`, `ResearchError`, `WebTransport`, `TransportResponse`, and `TransportFuture` (DuckDuckGo web search with official Instant Answer and Wikipedia fallbacks, plus SSRF-guarded page reading; zero HTTP server coupling).
 - `crates/tools`: Reusable LLM tools domain crate exporting `Tool`, `ToolCall`, `ToolOutput`, `ToolFuture`, `ToolError`, `ToolPrompt`, `ToolRegistry`, and `WebSearchTool` (zero HTTP server or storage coupling).
 - `crates/sandbox`: Pure-Rust embedded Python sandbox crate (`monty`) exporting `SandboxRunner`, `MontySandbox`, `SandboxLimits`, `SandboxError`, and `BoxFuture` (zero HTTP, storage, weights, or inference coupling).

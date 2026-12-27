@@ -14,7 +14,7 @@ llama-cpp-sys-2 = { git = "https://github.com/ocavue-forks/llama-cpp-rs", rev = 
 protocol = { path = "../protocol" }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["rt", "sync"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 llama-cpp-2 = { git = "https://github.com/ocavue-forks/llama-cpp-rs", rev = "125e89165384bdb52c1ba37aa026e9cf3410bc4d", default-features = false, features = ["metal"] }

@@ -6,11 +6,12 @@ use protocol::{
     DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH,
     DownloadHubWeightRequest, EngineStatus, GenerationParams, HealthResponse, HubAuxiliaryFile,
     HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
-    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, ParsedMessage, ResearchPhase,
-    ResearchStatus, Role, SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage,
-    StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX,
-    TOP_P_MIN, UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse,
-    WeightRecord, WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
+    IDLE_UNLOAD_MINUTES_MIN, ParsedMessage, ResearchPhase, ResearchStatus, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
+    TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
+    UpdateConversationRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord,
+    WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -159,6 +160,7 @@ fn settings_patch_distinguishes_omitted_null_and_present_values() {
         serde_json::from_str(r#"{"system_prompt": null, "temperature": 0.4}"#).unwrap();
     assert_eq!(patch.active_weight_id, None);
     assert_eq!(patch.active_conversation_id, None);
+    assert_eq!(patch.idle_unload_minutes, None);
     assert_eq!(patch.system_prompt, Some(None));
     assert_eq!(patch.temperature, Some(0.4));
     assert_eq!(patch.top_p, None);
@@ -166,6 +168,15 @@ fn settings_patch_distinguishes_omitted_null_and_present_values() {
     let reencoded = serde_json::to_string(&patch).unwrap();
     let round_tripped: SettingsPatch = serde_json::from_str(&reencoded).unwrap();
     assert_eq!(round_tripped, patch);
+
+    let clear_idle: SettingsPatch =
+        serde_json::from_str(r#"{"idle_unload_minutes": null}"#).unwrap();
+    assert_eq!(clear_idle.idle_unload_minutes, Some(None));
+    assert!(clear_idle.validate().is_ok());
+
+    let set_idle: SettingsPatch = serde_json::from_str(r#"{"idle_unload_minutes": 15}"#).unwrap();
+    assert_eq!(set_idle.idle_unload_minutes, Some(Some(15)));
+    assert!(set_idle.validate().is_ok());
 }
 
 #[test]
@@ -173,6 +184,7 @@ fn settings_and_conversations_round_trip_json() {
     let settings = Settings {
         active_weight_id: Some("qwen3.5-0.8b-gguf-q4_k_m".to_string()),
         auto_load_last_weights: true,
+        idle_unload_minutes: Some(15),
         active_conversation_id: Some("conv-1".to_string()),
         system_prompt: Some("Be concise.".to_string()),
         temperature: 0.7,
@@ -184,6 +196,8 @@ fn settings_and_conversations_round_trip_json() {
         conversation_count: 1,
         message_count: 2,
     };
+    const { assert!(IDLE_UNLOAD_MINUTES_MIN == 1) };
+    const { assert!(IDLE_UNLOAD_MINUTES_MAX == 1440) };
     const { assert!(DEFAULT_ENABLE_THINKING) };
     const { assert!(DEFAULT_ENABLE_WEB_SEARCH) };
     const { assert!(protocol::DEFAULT_ENABLE_PYTHON) };
@@ -328,10 +342,43 @@ fn garde_validates_all_inbound_io_request_payloads() {
             temperature: Some(0.7),
             top_p: Some(0.9),
             enable_thinking: Some(false),
+            idle_unload_minutes: Some(Some(IDLE_UNLOAD_MINUTES_MIN)),
             ..Default::default()
         }
         .validate()
         .is_ok()
+    );
+    assert!(
+        SettingsPatch {
+            idle_unload_minutes: Some(Some(IDLE_UNLOAD_MINUTES_MAX)),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        SettingsPatch {
+            idle_unload_minutes: Some(None),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        SettingsPatch {
+            idle_unload_minutes: Some(Some(0)),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SettingsPatch {
+            idle_unload_minutes: Some(Some(IDLE_UNLOAD_MINUTES_MAX + 1)),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
     );
 }
 

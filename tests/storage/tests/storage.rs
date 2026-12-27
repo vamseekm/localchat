@@ -11,6 +11,7 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
         let initial = store.get_settings().await.unwrap();
         assert_eq!(initial.active_weight_id, None);
         assert!(initial.auto_load_last_weights);
+        assert_eq!(initial.idle_unload_minutes, None);
         assert_eq!(initial.active_conversation_id, None);
         assert_eq!(initial.system_prompt, None);
         assert!((initial.temperature - DEFAULT_TEMPERATURE).abs() < 1e-6);
@@ -25,6 +26,7 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
             .patch_settings(SettingsPatch {
                 active_weight_id: Some(Some("qwen3.5-0.8b-gguf-q4_k_m".to_string())),
                 auto_load_last_weights: Some(false),
+                idle_unload_minutes: Some(Some(15)),
                 system_prompt: Some(Some("Be concise.".to_string())),
                 temperature: Some(0.35),
                 top_p: Some(0.85),
@@ -39,6 +41,7 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
             Some("qwen3.5-0.8b-gguf-q4_k_m")
         );
         assert!(!updated.auto_load_last_weights);
+        assert_eq!(updated.idle_unload_minutes, Some(15));
         assert_eq!(updated.system_prompt.as_deref(), Some("Be concise."));
         assert!((updated.temperature - 0.35).abs() < 1e-6);
         assert!((updated.top_p - 0.85).abs() < 1e-6);
@@ -59,10 +62,29 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
             Some("qwen3.5-0.8b-gguf-q4_k_m")
         );
         assert!(!cleared.auto_load_last_weights);
+        assert_eq!(cleared.idle_unload_minutes, Some(15));
         assert!(!cleared.enable_thinking);
         assert!(!cleared.enable_python);
 
         // Invalid ranges are rejected without mutating saved state.
+        assert!(matches!(
+            store
+                .patch_settings(SettingsPatch {
+                    idle_unload_minutes: Some(Some(0)),
+                    ..Default::default()
+                })
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .patch_settings(SettingsPatch {
+                    idle_unload_minutes: Some(Some(1441)),
+                    ..Default::default()
+                })
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
         assert!(matches!(
             store
                 .patch_settings(SettingsPatch {
@@ -91,11 +113,35 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
         Some("qwen3.5-0.8b-gguf-q4_k_m")
     );
     assert!(!persisted.auto_load_last_weights);
+    assert_eq!(persisted.idle_unload_minutes, Some(15));
     assert_eq!(persisted.system_prompt, None);
     assert!((persisted.temperature - 0.35).abs() < 1e-6);
     assert!((persisted.top_p - 0.85).abs() < 1e-6);
     assert!(!persisted.enable_thinking);
     assert!(!persisted.enable_python);
+
+    // Clearing idle_unload_minutes to None persists cleanly across reopen.
+    let disabled_idle = reopened
+        .patch_settings(SettingsPatch {
+            auto_load_last_weights: Some(true),
+            idle_unload_minutes: Some(None),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(disabled_idle.idle_unload_minutes, None);
+    assert!(disabled_idle.auto_load_last_weights);
+
+    // Manual unload clears active_weight_id without changing auto_load_last_weights.
+    reopened.set_active_weight_id(None).await.unwrap();
+    let after_manual_clear = reopened.get_settings().await.unwrap();
+    assert_eq!(after_manual_clear.active_weight_id, None);
+    assert!(after_manual_clear.auto_load_last_weights);
+    assert_eq!(after_manual_clear.idle_unload_minutes, None);
+    reopened
+        .set_active_weight_id(Some("qwen3.5-0.8b-gguf-q4_k_m".to_string()))
+        .await
+        .unwrap();
 
     reopened
         .clear_active_weight_if_matches("other-weight")

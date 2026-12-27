@@ -92,6 +92,7 @@ pub(crate) async fn open_and_initialize(db_url: String) -> Result<AsyncSqliteCon
         issued_selection_ticket: 0,
         enable_web_search: DEFAULT_ENABLE_WEB_SEARCH,
         enable_python: DEFAULT_ENABLE_PYTHON,
+        idle_unload_minutes: None,
     };
     diesel::insert_into(settings::table)
         .values(&defaults)

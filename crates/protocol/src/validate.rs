@@ -2,7 +2,10 @@ use std::collections::HashSet;
 
 use crate::{
     sandbox::{SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS, SANDBOX_MIN_TIMEOUT_MS},
-    storage::{TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN},
+    storage::{
+        IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, TEMPERATURE_MAX, TEMPERATURE_MIN,
+        TOP_P_MAX, TOP_P_MIN,
+    },
 };
 
 /// Rejects empty or whitespace-only text fields.
@@ -89,6 +92,23 @@ fn is_safe_path_segment(segment: &str) -> bool {
         && !segment
             .chars()
             .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '?' | '#' | ':'))
+}
+
+/// Validates an optional `idle_unload_minutes` override, requiring a value in
+/// [`IDLE_UNLOAD_MINUTES_MIN`]..=[`IDLE_UNLOAD_MINUTES_MAX`] when set to `Some(Some(minutes))`.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `Some(Some(minutes))` falls outside `1..=1440`.
+pub(crate) fn optional_idle_unload_minutes(
+    value: &Option<Option<u32>>,
+    _context: &(),
+) -> garde::Result {
+    if let Some(Some(minutes)) = value
+        && !(IDLE_UNLOAD_MINUTES_MIN..=IDLE_UNLOAD_MINUTES_MAX).contains(minutes)
+    {
+        return Err(garde::Error::new("must be between 1 and 1440 minutes"));
+    }
+    Ok(())
 }
 
 /// Validates an optional `temperature` override, requiring a finite value in

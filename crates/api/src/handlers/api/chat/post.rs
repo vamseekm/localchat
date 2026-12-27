@@ -28,14 +28,29 @@ pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     ValidatedJson(req): ValidatedJson<ChatRequest>,
 ) -> Response {
-    let (params, enable_web_search) = state
+    let (params, enable_web_search, active_weight_id) = state
         .storage
         .get_settings()
         .await
-        .map(|settings| (settings.generation_params(), settings.enable_web_search))
+        .map(|settings| {
+            (
+                settings.generation_params(),
+                settings.enable_web_search,
+                settings.active_weight_id,
+            )
+        })
         .unwrap_or_default();
 
-    match state.start_chat_stream(req.messages, params, enable_web_search) {
+    // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
+    let turn_guard = state.engine.acquire_activity_guard();
+    if let Err(message) = state
+        .ensure_weights_ready_for_chat(active_weight_id.as_deref())
+        .await
+    {
+        return single_error_sse(message);
+    }
+
+    match state.start_chat_stream(req.messages, params, enable_web_search, turn_guard) {
         Ok(rx) => sse_response(rx.map(|event| Ok::<Event, Infallible>(to_axum_event(&event)))),
         Err(message) => single_error_sse(message),
     }

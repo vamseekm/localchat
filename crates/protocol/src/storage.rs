@@ -6,6 +6,12 @@ use crate::{chat::Role, research::WebSource, validate};
 /// Default title assigned to new untitled conversations.
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New chat";
 
+/// Minimum allowed idle auto-unload timeout in minutes (`1`, inclusive).
+pub const IDLE_UNLOAD_MINUTES_MIN: u32 = 1;
+
+/// Maximum allowed idle auto-unload timeout in minutes (`1440`, inclusive, 24 hours).
+pub const IDLE_UNLOAD_MINUTES_MAX: u32 = 1440;
+
 /// Minimum allowed sampling temperature (`0.0`, inclusive).
 pub const TEMPERATURE_MIN: f32 = 0.0;
 
@@ -77,6 +83,8 @@ impl Default for GenerationParams {
 pub struct Settings {
     pub active_weight_id: Option<String>,
     pub auto_load_last_weights: bool,
+    #[serde(default)]
+    pub idle_unload_minutes: Option<u32>,
     pub active_conversation_id: Option<String>,
     pub system_prompt: Option<String>,
     pub temperature: f32,
@@ -126,6 +134,13 @@ pub struct SettingsPatch {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_double_option"
     )]
+    #[garde(custom(validate::optional_idle_unload_minutes))]
+    pub idle_unload_minutes: Option<Option<u32>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     #[garde(skip)]
     pub active_conversation_id: Option<Option<String>>,
     /// Optional server-issued order for this conversation selection and its retries.
@@ -156,7 +171,7 @@ pub struct SettingsPatch {
     pub enable_python: Option<bool>,
 }
 
-/// Deserializes a JSON key that is present as either `null` (`Some(None)`) or a string
+/// Deserializes a JSON key that is present as either `null` (`Some(None)`) or a value
 /// (`Some(Some(value))`), allowing `#[serde(default)]` to map an absent key to `None`.
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where

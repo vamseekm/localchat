@@ -10,7 +10,7 @@
   } from '$lib/shared/shell';
   import { readReply } from '$lib/chat/protocol.js';
   import { ordered } from '$lib/settings/editor.js';
-  import { act, catalog, pending as weightPending } from '$lib/weights/monitor';
+  import { act, catalog, pending as weightPending, unloadActive } from '$lib/weights/monitor';
   import { bytes } from '$lib/weights/format.js';
   import type { Variant } from '$lib/weights/types';
   import Reply from '$lib/chat/Reply.svelte';
@@ -53,6 +53,7 @@
   let savingAuto = $state(false);
   let awayFromBottom = $state(false);
   let weightsMenuOpen = $state(false);
+  let unloading = $state(false);
 
   let prompt = $state<HTMLTextAreaElement>();
   let thread = $state<HTMLElement>();
@@ -87,8 +88,9 @@
     }
     return downloadedWeights.length ? 'Select weights' : '';
   });
+  let healthError = $derived(health?.status === 'failed' ? (health.error ?? '') : '');
   let emptyCanvas = $derived(
-    !messages.length && phase !== 'loading' && phase !== 'failed' && !error && !health?.error
+    !messages.length && phase !== 'loading' && phase !== 'failed' && !error && !healthError
   );
 
   $effect(() => {
@@ -175,6 +177,7 @@
     savingWebSearch = false;
     researchStatus = null;
     savingAuto = false;
+    unloading = false;
     awayFromBottom = false;
     try {
       const [settings] = await Promise.all([
@@ -343,11 +346,31 @@
   function switchWeight(variant: Variant) {
     weightsMenuOpen = false;
     if (!variant.active) {
-      act('load', variant);
+      void act('load', variant).finally(() => pollNow?.());
       clearTimeout(switchTimer);
       switchTimer = setTimeout(() => pollNow?.(), 250);
     }
     prompt?.focus();
+  }
+
+  /** Unload active weights via the shared catalog queue and refresh status immediately. */
+  async function unloadWeight() {
+    if (unloading || phase === 'preparing' || phase === 'streaming') return;
+    const { signal } = session;
+    weightsMenuOpen = false;
+    unloading = true;
+    error = '';
+    try {
+      await unloadActive();
+    } catch (e) {
+      if (!signal.aborted) error = String(e);
+    } finally {
+      if (!signal.aborted) {
+        unloading = false;
+        pollNow?.();
+        prompt?.focus();
+      }
+    }
   }
 
   /** Track whether the reader scrolled up from the latest message. */
@@ -652,6 +675,17 @@
                   </button>
                 {/each}
                 <div class="pop-footer" class:spaced={downloadedWeights.length > 0}>
+                  {#if health?.status === 'ready'}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      class="pop-action"
+                      disabled={phase === 'preparing' || phase === 'streaming' || unloading}
+                      onclick={unloadWeight}
+                    >
+                      {unloading ? 'Unloading...' : 'Unload weights'}
+                    </button>
+                  {/if}
                   <a class="pop-link" href="/weights" onclick={() => { weightsMenuOpen = false; }}>
                     Manage weights
                     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -691,7 +725,7 @@
   {#if emptyCanvas}
     <div class="centered-stage">
       <div class="column centered-col">
-        {#if health?.status === 'unloaded'}
+        {#if health?.status === 'unloaded' && $catalog !== null && downloadedWeights.length === 0}
           <div class="empty-action"><a class="open" href="/weights">Open Weights</a></div>
         {/if}
         {@render composerBlock()}
@@ -701,7 +735,7 @@
     <div class="thread" bind:this={thread} onscroll={handleThreadScroll}>
       <div class="column">
         {#if phase === 'loading'}<div role="status">Loading...</div>{/if}
-        {#if health?.error}<div role="alert">{health.error}</div>{/if}
+        {#if healthError}<div role="alert">{healthError}</div>{/if}
         {#if error}<div role="alert">{error}</div>{/if}
         {#if phase === 'failed'}
           <button class="retry" onclick={() => load(decodeURIComponent(location.pathname.split('/')[2] ?? ''), id)}>Retry</button>
@@ -1073,19 +1107,25 @@
   .pop-item:disabled { opacity: 0.5; cursor: wait; }
   .pop-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
   .pop-size { font-variant-numeric: tabular-nums; color: var(--muted); flex: none; }
+  .pop-footer { display: flex; flex-direction: column; gap: 2px; }
   .pop-footer.spaced { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--hairline); }
-  .pop-link {
+  .pop-action, .pop-link {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    width: 100%;
     padding: 8px 10px;
+    border: 0;
     border-radius: var(--control-radius);
+    background: transparent;
     font-size: var(--text-meta);
     font-weight: 600;
     color: var(--muted);
     text-decoration: none;
+    text-align: left;
   }
-  .pop-link:hover { background: var(--elevated); color: var(--text); }
+  .pop-action:hover:enabled, .pop-link:hover { background: var(--elevated); color: var(--text); }
+  .pop-action:disabled { opacity: 0.45; cursor: default; }
 
   .stop { height: 34px; padding: 0 14px; background: var(--elevated); color: var(--text); box-shadow: var(--shadow-raise-md); }
   .stop:hover { background: var(--selected); }

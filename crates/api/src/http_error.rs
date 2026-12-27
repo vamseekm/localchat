@@ -2,6 +2,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use inference::UnloadError;
 use sandbox::SandboxError;
 use storage::StorageError;
 use weights::WeightError;
@@ -65,5 +66,16 @@ impl From<SandboxError> for ApiError {
             SandboxError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
         };
         Self::new(status, msg)
+    }
+}
+
+impl From<UnloadError> for ApiError {
+    /// Maps an inference [`UnloadError`] into a plain-text HTTP `409` or `500` response.
+    fn from(err: UnloadError) -> Self {
+        let status = match err {
+            UnloadError::Busy | UnloadError::Loading => StatusCode::CONFLICT,
+            UnloadError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, err.to_string())
     }
 }

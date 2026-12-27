@@ -91,6 +91,10 @@ impl ApiServer {
                 post(api::weights::download::post::handle),
             )
             .route(
+                "/api/weights/unload",
+                post(api::weights::unload::post::handle),
+            )
+            .route(
                 "/api/weights/{id}/download",
                 post(api::weights::_id::download::post::handle),
             )
@@ -159,13 +163,15 @@ async fn resolve_storage(config: &ApiConfig) -> Result<Arc<Storage>, String> {
     storage.map(Arc::new).map_err(|err| err.to_string())
 }
 
-/// Auto-loads the saved `active_weight_id` into the inference engine when enabled and still cached
-/// locally; ignores missing/removed weights so startup stays resilient.
+/// Configures the persisted idle auto-unload timeout and auto-loads the saved `active_weight_id`
+/// into the inference engine when enabled and still cached locally; ignores missing/removed weights
+/// so startup stays resilient.
 async fn restore_saved_weights(state: Arc<AppState>) {
-    // Skip restore when settings cannot be read, auto-load is disabled, or no weight was saved.
+    // Load persisted settings and apply idle auto-unload even when startup auto-load is off.
     let Ok(settings) = state.storage.get_settings().await else {
         return;
     };
+    state.apply_idle_unload_minutes(settings.idle_unload_minutes);
     if !settings.auto_load_last_weights {
         return;
     }

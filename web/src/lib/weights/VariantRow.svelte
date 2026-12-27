@@ -27,7 +27,8 @@
     pause: 'Pausing...',
     cancel: 'Cancelling...',
     delete: 'Deleting...',
-    load: 'Loading...'
+    load: 'Loading...',
+    unload: 'Unloading...'
   };
 </script>
 
@@ -61,7 +62,7 @@
     <span class="size">{bytes(size)}</span>
     <div class="actions">
       {#if row.active}
-        <span class="active"><i></i>Active</span>
+        <span class="active"><i></i>Active</span>{@render button('unload', 'Unload')}
       {:else if transfer.state === 'downloaded'}
         {@render button('load', 'Use in chat', true)}{@render button('delete', 'Delete')}
       {:else if transfer.state === 'downloading'}

@@ -3,7 +3,7 @@
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use garde::Validate;
-use protocol::{Settings, SettingsPatch};
+use protocol::{IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, Settings, SettingsPatch};
 
 use crate::{
     db::{AsyncSqliteConn, SETTINGS_ROW_ID, normalize_optional_text, now_millis},
@@ -42,9 +42,9 @@ impl Storage {
     ///
     /// # Errors
     /// Returns [`StorageError::InvalidInput`] if `temperature` is outside `0.0..=2.0`, `top_p` is
-    /// outside `(0.0, 1.0]`, or the conversation or ticket is invalid. Returns
-    /// [`StorageError::SelectionChanged`] if a newer selection has already been saved, or
-    /// [`StorageError::Internal`] if updating SQLite fails.
+    /// outside `(0.0, 1.0]`, `idle_unload_minutes` is outside `1..=1440`, or the conversation or
+    /// ticket is invalid. Returns [`StorageError::SelectionChanged`] if a newer selection has
+    /// already been saved, or [`StorageError::Internal`] if updating SQLite fails.
     pub async fn patch_settings(&self, patch: SettingsPatch) -> Result<Settings, StorageError> {
         // Enforce declarative garde rules before opening a SQLite transaction.
         patch
@@ -82,6 +82,10 @@ impl Storage {
                 enable_thinking: patch.enable_thinking.unwrap_or(current.enable_thinking),
                 enable_web_search: patch.enable_web_search.unwrap_or(current.enable_web_search),
                 enable_python: patch.enable_python.unwrap_or(current.enable_python),
+                idle_unload_minutes: apply_nullable_minutes_patch(
+                    patch.idle_unload_minutes,
+                    current.idle_unload_minutes,
+                ),
             };
 
             // Reject unknown or soft-deleted conversation IDs cleanly as 400 InvalidInput.
@@ -231,6 +235,12 @@ async fn read_settings(
     Ok(Settings {
         active_weight_id: row.active_weight_id,
         auto_load_last_weights: row.auto_load_last_weights,
+        idle_unload_minutes: row
+            .idle_unload_minutes
+            .and_then(|minutes| u32::try_from(minutes).ok())
+            .filter(|minutes| {
+                (IDLE_UNLOAD_MINUTES_MIN..=IDLE_UNLOAD_MINUTES_MAX).contains(minutes)
+            }),
         active_conversation_id: row.active_conversation_id,
         system_prompt: row.system_prompt,
         temperature: row.temperature,
@@ -248,6 +258,15 @@ async fn read_settings(
 fn apply_nullable_patch(patch: Option<Option<String>>, current: Option<String>) -> Option<String> {
     match patch {
         Some(value) => normalize_optional_text(value.as_deref()),
+        None => current,
+    }
+}
+
+/// Applies a tri-state nullable minute patch, keeping `current` when omitted or clearing on `None`.
+fn apply_nullable_minutes_patch(patch: Option<Option<u32>>, current: Option<i32>) -> Option<i32> {
+    match patch {
+        Some(Some(minutes)) => i32::try_from(minutes).ok(),
+        Some(None) => None,
         None => current,
     }
 }

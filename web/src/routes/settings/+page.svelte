@@ -1,9 +1,9 @@
-<!-- Settings manages startup auto-load, generation defaults, and read-only storage info. -->
+<!-- Settings manages weights lifecycle defaults, generation defaults, and read-only storage info. -->
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { requestJson } from '$lib/shared/api.js';
   import { copyText } from '$lib/shared/clipboard';
-  import { defaults, ordered, step } from '$lib/settings/editor.js';
+  import { defaults, idleUnloadOptions, ordered, step } from '$lib/settings/editor.js';
   import type { Settings } from '$lib/settings/types';
 
   type Toggle = 'auto_load_last_weights' | 'enable_thinking' | 'enable_web_search' | 'enable_python';
@@ -42,6 +42,7 @@
   function fields(s: Settings) {
     return {
       auto_load_last_weights: s.auto_load_last_weights,
+      idle_unload_minutes: s.idle_unload_minutes ?? null,
       enable_thinking: s.enable_thinking,
       enable_web_search: Boolean(s.enable_web_search),
       enable_python: s.enable_python ?? defaults.enable_python,
@@ -83,16 +84,16 @@
     if (status !== 'saving') status = 'dirty';
   }
 
-  /** Persist a single switch change or the full generation form cleanly. */
-  async function persist(toggle?: Toggle, reset = false) {
+  /** Persist one immediate Weights/Generation control change without disturbing unsaved edits. */
+  async function persistImmediate(
+    patch: Record<string, unknown>,
+    syncDraft: (saved: Settings) => void,
+    rollback: (prev: Settings) => void
+  ) {
     if (busy || !stored) return;
+    const prev = stored;
     const wasDirty = status === 'dirty';
     const submitted = revision;
-    if (reset) draft = { ...defaults };
-    if (toggle) draft[toggle] = !draft[toggle];
-    const patch = toggle
-      ? { [toggle]: draft[toggle] }
-      : { ...draft, system_prompt: draft.system_prompt.trim() || null };
     status = 'saving';
     error = '';
     try {
@@ -101,13 +102,64 @@
       );
       if (!response) throw new Error('Empty settings response');
       stored = response;
-      if (toggle) draft[toggle] = response[toggle];
-      else if (revision === submitted) draft = fields(response);
-      status = revision !== submitted || (toggle && wasDirty) ? 'dirty' : 'saved';
+      syncDraft(response);
+      status = revision !== submitted || wasDirty ? 'dirty' : 'saved';
     } catch (cause) {
       error = String(cause);
-      if (toggle) draft[toggle] = stored[toggle];
-      status = !toggle || wasDirty || revision !== submitted ? 'dirty' : 'clean';
+      rollback(prev);
+      status = wasDirty || revision !== submitted ? 'dirty' : 'clean';
+    }
+  }
+
+  /** Persist an immediate idle auto-unload choice without disturbing unsaved Generation edits. */
+  function saveIdleUnload(minutes: number | null) {
+    if (busy || !stored || draft.idle_unload_minutes === minutes) return;
+    draft.idle_unload_minutes = minutes;
+    void persistImmediate(
+      { idle_unload_minutes: minutes },
+      saved => { draft.idle_unload_minutes = saved.idle_unload_minutes ?? null; },
+      prev => { draft.idle_unload_minutes = prev.idle_unload_minutes ?? null; }
+    );
+  }
+
+  /** Persist a single switch change or the full generation form cleanly. */
+  async function persist(toggle?: Toggle, reset = false) {
+    if (busy || !stored) return;
+    if (toggle) {
+      draft[toggle] = !draft[toggle];
+      await persistImmediate(
+        { [toggle]: draft[toggle] },
+        saved => { draft[toggle] = saved[toggle]; },
+        prev => { draft[toggle] = prev[toggle]; }
+      );
+      return;
+    }
+    const submitted = revision;
+    if (reset) draft = { ...defaults };
+    const patch = reset
+      ? { ...draft, system_prompt: draft.system_prompt.trim() || null }
+      : {
+          auto_load_last_weights: draft.auto_load_last_weights,
+          enable_thinking: draft.enable_thinking,
+          enable_web_search: draft.enable_web_search,
+          enable_python: draft.enable_python,
+          temperature: draft.temperature,
+          top_p: draft.top_p,
+          system_prompt: draft.system_prompt.trim() || null
+        };
+    status = 'saving';
+    error = '';
+    try {
+      const response: Settings | undefined = await ordered(() =>
+        requestJson('/api/settings', { method: 'PATCH', body: patch })
+      );
+      if (!response) throw new Error('Empty settings response');
+      stored = response;
+      if (revision === submitted) draft = fields(response);
+      status = revision !== submitted ? 'dirty' : 'saved';
+    } catch (cause) {
+      error = String(cause);
+      status = 'dirty';
     }
   }
 
@@ -146,9 +198,22 @@
     <div role="alert">{error} {#if status === 'failed'}<button onclick={read}>Retry</button>{/if}</div>
   {/if}
 
-  <section aria-label="Startup">
-    <h2>Startup</h2>
+  <section aria-label="Weights">
+    <h2>Weights</h2>
     {@render toggle('auto_load_last_weights', 'Auto-load last weights')}
+    <div class="row">
+      <strong>Idle auto-unload</strong>
+      <div class="choices" role="group" aria-label="Idle auto-unload">
+        {#each idleUnloadOptions as option (option.label)}
+          <button
+            type="button"
+            aria-pressed={draft.idle_unload_minutes === option.value}
+            disabled={busy}
+            onclick={() => saveIdleUnload(option.value)}
+          >{option.label}</button>
+        {/each}
+      </div>
+    </div>
     {#if active}
       <div class="row">
         <span class="muted">Last active</span>
@@ -338,6 +403,28 @@
   button:disabled { opacity: 0.45; cursor: default; }
   .step { width: 28px; height: 28px; padding: 0; border-radius: 7px; flex: none; font-size: var(--text-body); }
   .copy { height: 30px; padding: 0 11px; flex: none; }
+  .choices {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .choices button {
+    height: 30px;
+    padding: 0 10px;
+    background: transparent;
+    color: var(--muted);
+    box-shadow: none;
+    border-radius: var(--control-radius);
+    font-variant-numeric: tabular-nums;
+  }
+  .choices button:hover:enabled { background: var(--elevated); color: var(--text); }
+  .choices button[aria-pressed=true],
+  .choices button[aria-pressed=true]:hover:enabled {
+    background: var(--surface-inset);
+    color: var(--text);
+    box-shadow: var(--shadow-inset-sm);
+  }
   .primary { background: var(--text); color: var(--on-primary); font-weight: 700; box-shadow: var(--shadow-primary); }
   .primary:hover:enabled { background: #ffffff; }
 

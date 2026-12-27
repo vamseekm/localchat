@@ -1,7 +1,14 @@
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
 
 use futures::StreamExt;
-use inference::{ChatSession, InferenceEngine, LlamaCppEngine, WeightsTarget};
+use inference::{
+    ChatSession, InferenceEngine, LlamaCppEngine, UnloadError, WeightsLifecycle, WeightsTarget,
+};
 use protocol::{
     ChatMessage, EngineStatus, GenerationParams, ParsedMessage, PythonToolCall, Role, StreamEvent,
     WeightsFormat,
@@ -887,4 +894,242 @@ fn chat_session_matrix_covers_native_models_thinking_and_tool_roundtrips() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn llama_cpp_engine_unload_clears_failed_and_respects_activity_guard() {
+    let engine = LlamaCppEngine::new();
+    assert!(!engine.was_idle_unloaded());
+    // Unloading when already unloaded is idempotent.
+    assert_eq!(engine.unload_weights().await, Ok(()));
+    assert_eq!(engine.status().status, EngineStatus::Unloaded);
+
+    // Configuring idle timeout outside a Tokio runtime must never panic.
+    std::thread::spawn(|| {
+        let sync_engine = LlamaCppEngine::new();
+        sync_engine.set_idle_unload(Some(Duration::from_millis(50)));
+        sync_engine.set_idle_unload(None);
+    })
+    .join()
+    .unwrap();
+
+    // Load a corrupt file so the engine enters Failed state.
+    let dir = tempfile::tempdir().unwrap();
+    let fake_gguf = dir.path().join("broken.gguf");
+    std::fs::write(&fake_gguf, b"not-a-real-gguf-file").unwrap();
+    assert!(
+        engine
+            .load_weights(gguf_target("Broken (GGUF)", fake_gguf))
+            .await
+            .is_err()
+    );
+    assert_eq!(engine.status().status, EngineStatus::Failed);
+
+    // Holding an ActivityGuard blocks unloading without altering state.
+    let guard = engine.acquire_activity_guard();
+    assert_eq!(engine.unload_weights().await, Err(UnloadError::Busy));
+    assert_eq!(engine.status().status, EngineStatus::Failed);
+    drop(guard);
+
+    // Dropping the guard permits unload and clears Failed back to Unloaded.
+    assert_eq!(engine.unload_weights().await, Ok(()));
+    assert_eq!(engine.status().status, EngineStatus::Unloaded);
+    assert!(!engine.was_idle_unloaded());
+}
+
+#[tokio::test]
+async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
+    struct TrackedWeights {
+        name: String,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for TrackedWeights {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let lifecycle = Arc::new(WeightsLifecycle::<TrackedWeights>::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let load_one = |lc: Arc<WeightsLifecycle<TrackedWeights>>, label: &'static str| {
+        let drops = Arc::clone(&drops);
+        async move {
+            lc.load(
+                label.to_string(),
+                || Ok(()),
+                move || {
+                    Ok(TrackedWeights {
+                        name: label.to_string(),
+                        drops,
+                    })
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 1. Load, reject unload while ActivityGuard or ready lease is held, then unload and drop T.
+    load_one(Arc::clone(&lifecycle), "Model A").await;
+    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    let guard = lifecycle.acquire_activity_guard();
+    assert_eq!(lifecycle.unload().await, Err(UnloadError::Busy));
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(guard);
+
+    let (ready_handle, ready_guard) = lifecycle.acquire_ready().unwrap();
+    assert_eq!(lifecycle.unload().await, Err(UnloadError::Busy));
+    drop(ready_handle);
+    drop(ready_guard);
+
+    assert_eq!(lifecycle.unload().await, Ok(()));
+    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Unloaded);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(!lifecycle.was_idle_unloaded());
+
+    // 2. Concurrent unload while a load is running fails immediately with UnloadError::Loading.
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let lc_for_load = Arc::clone(&lifecycle);
+    let drops_for_load = Arc::clone(&drops);
+    let load_task = tokio::spawn(async move {
+        lc_for_load
+            .load(
+                "Slow Model".to_string(),
+                || Ok(()),
+                move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(TrackedWeights {
+                        name: "Slow Model".to_string(),
+                        drops: drops_for_load,
+                    })
+                },
+            )
+            .await
+            .unwrap()
+    });
+    started_rx.await.unwrap();
+    assert_eq!(lifecycle.unload().await, Err(UnloadError::Loading));
+    release_tx.send(()).unwrap();
+    load_task.await.unwrap();
+    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+
+    // 3. Idle timer respects ActivityGuard, fires after drop, drops T, and flags was_idle_unloaded.
+    lifecycle.set_idle_unload(Some(Duration::from_millis(60)));
+    let active = lifecycle.acquire_activity_guard();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(active);
+
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while lifecycle.status(|w| &w.name).status != EngineStatus::Unloaded
+            || drops.load(Ordering::SeqCst) < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle timer should unload and drop weights after activity guard drops");
+    assert!(lifecycle.was_idle_unloaded());
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+    // Manual unload after idle unload clears the idle-unloaded flag.
+    assert_eq!(lifecycle.unload().await, Ok(()));
+    assert!(!lifecycle.was_idle_unloaded());
+
+    // 4. Changing idle timeout resets the countdown from now instead of unloading immediately.
+    load_one(Arc::clone(&lifecycle), "Model B").await;
+    lifecycle.set_idle_unload(Some(Duration::from_millis(70)));
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    lifecycle.set_idle_unload(Some(Duration::from_millis(140)));
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while lifecycle.status(|w| &w.name).status != EngineStatus::Unloaded
+            || drops.load(Ordering::SeqCst) < 3
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reset idle timer should unload and drop weights after the new timeout");
+    assert!(lifecycle.was_idle_unloaded());
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+
+    // 5. Setting idle timeout to None cancels any pending timer.
+    load_one(Arc::clone(&lifecycle), "Model C").await;
+    lifecycle.set_idle_unload(Some(Duration::from_millis(60)));
+    lifecycle.set_idle_unload(None);
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+    assert!(!lifecycle.was_idle_unloaded());
+}
+
+/// Verifies live GGUF load -> unload -> reload cycle releases weights cleanly and resumes chat.
+#[tokio::test]
+#[ignore = "requires LCHAT_TEST_QWEN35_GGUF pointing to a local GGUF file"]
+async fn live_gguf_load_unload_and_reload() {
+    let engine = LlamaCppEngine::new();
+    let path = std::env::var_os("LCHAT_TEST_QWEN35_GGUF").unwrap();
+    engine
+        .load_weights(gguf_target("Qwen3.5", &path))
+        .await
+        .unwrap();
+    assert_eq!(engine.status().status, EngineStatus::Ready);
+
+    let first = collect_stream(
+        &engine,
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Reply with hello.".to_string(),
+        }],
+        GenerationParams {
+            temperature: 0.0,
+            enable_thinking: false,
+            enable_python: false,
+            ..GenerationParams::default()
+        },
+    )
+    .await;
+    assert!(!first.trim().is_empty());
+
+    engine.unload_weights().await.unwrap();
+    assert_eq!(engine.status().status, EngineStatus::Unloaded);
+    assert!(
+        engine
+            .stream_chat(
+                vec![ChatMessage {
+                    role: Role::User,
+                    content: "Hello".to_string(),
+                }],
+                GenerationParams::default(),
+            )
+            .is_err()
+    );
+
+    engine
+        .load_weights(gguf_target("Qwen3.5", &path))
+        .await
+        .unwrap();
+    assert_eq!(engine.status().status, EngineStatus::Ready);
+    let second = collect_stream(
+        &engine,
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Reply with hello.".to_string(),
+        }],
+        GenerationParams {
+            temperature: 0.0,
+            enable_thinking: false,
+            enable_python: false,
+            ..GenerationParams::default()
+        },
+    )
+    .await;
+    assert!(!second.trim().is_empty());
 }
