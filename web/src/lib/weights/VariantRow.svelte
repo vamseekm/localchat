@@ -101,8 +101,9 @@
     border-radius: 7px;
   }
   .variant.hub {
-    background: var(--canvas);
+    background: var(--surface-inset);
     border-radius: var(--control-radius);
+    box-shadow: var(--shadow-inset-sm);
     padding: 7px 10px;
     justify-content: center;
   }
@@ -152,7 +153,7 @@
   .actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
   .actions button { height: 28px; padding: 0 11px; border-radius: 7px; }
   .actions button.quiet { background: var(--elevated); color: var(--text); }
-  .actions button.quiet:hover:enabled { background: var(--text); color: var(--canvas); }
+  .actions button.quiet:hover:enabled { background: var(--text); color: var(--on-primary); box-shadow: var(--shadow-primary); }
   .active {
     display: inline-flex;
     align-items: center;
@@ -175,9 +176,11 @@
     width: 100%;
     height: 4px;
     border-radius: 3px;
-    background: var(--elevated);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
     overflow: hidden;
   }
+  .variant.hub .track { background: var(--surface-deep); }
   .fill { height: 100%; background: var(--text); border-radius: 3px; }
   .fill.paused { background: var(--muted); }
   .stats {

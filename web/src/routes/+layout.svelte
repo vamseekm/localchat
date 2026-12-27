@@ -146,11 +146,14 @@
     background: var(--canvas);
   }
   .rail {
+    position: relative;
+    z-index: 2;
     width: var(--rail-width);
     flex: none;
     height: 100%;
     background: var(--surface);
-    padding: 14px 12px;
+    box-shadow: var(--shadow-rail);
+    padding: 14px;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -219,10 +222,15 @@
     width: 36px;
     height: 36px;
   }
-  .rail-nav a:hover,
-  .rail-nav a[aria-current] {
+  .rail-nav a:hover {
     background: var(--elevated);
     color: var(--text);
+  }
+  .rail-nav a[aria-current],
+  .rail-nav a[aria-current]:hover {
+    background: var(--surface-inset);
+    color: var(--text);
+    box-shadow: var(--shadow-inset-sm);
   }
   .live-dot {
     width: 6px;
@@ -250,7 +258,7 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    overflow: hidden;
+    overflow: visible;
   }
   .stage {
     flex: 1;
@@ -305,5 +313,6 @@
     width: min(280px, 85vw);
     border-top-right-radius: var(--card-radius);
     border-bottom-right-radius: var(--card-radius);
+    box-shadow: 8px 0 28px rgba(0, 0, 0, 0.55);
   }
 </style>

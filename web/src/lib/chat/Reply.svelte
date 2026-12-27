@@ -389,6 +389,7 @@
     padding: 0 10px;
     border-radius: var(--control-radius);
     background: var(--surface);
+    box-shadow: var(--shadow-raise-md);
     color: var(--text);
     font-size: var(--text-meta);
     text-decoration: none;
@@ -480,7 +481,8 @@
   .answer code {
     font-family: var(--font-mono);
     font-size: var(--text-meta);
-    background: var(--surface);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
     padding: 1px 6px;
     border-radius: 5px;
   }
@@ -507,9 +509,9 @@
   }
 
   .code-block {
-    background: var(--surface);
+    background: var(--surface-inset);
     border-radius: var(--card-radius);
-    box-shadow: inset 0 0 0 1px var(--hairline);
+    box-shadow: var(--shadow-inset-md);
     overflow: hidden;
   }
   .code-head {
@@ -537,6 +539,7 @@
   }
   .code-block pre code {
     background: none;
+    box-shadow: none;
     padding: 0;
     border-radius: 0;
     font-size: inherit;
@@ -569,8 +572,9 @@
   .table-wrap {
     width: 100%;
     overflow-x: auto;
-    background: var(--surface);
+    background: var(--surface-inset);
     border-radius: var(--card-radius);
+    box-shadow: var(--shadow-inset-md);
   }
   table {
     width: 100%;
@@ -592,6 +596,7 @@
   }
   .answer td code {
     background: none;
+    box-shadow: none;
     padding: 0;
     border-radius: 0;
     white-space: nowrap;

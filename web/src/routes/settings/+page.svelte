@@ -265,10 +265,12 @@
     background: var(--surface);
     padding: 18px 20px;
     border-radius: var(--card-radius);
+    box-shadow: var(--shadow-raise-lg);
   }
   [role=alert] {
     background: var(--surface);
     border-radius: var(--card-radius);
+    box-shadow: var(--shadow-raise-md);
     padding: 12px 16px;
     display: flex;
     align-items: center;
@@ -296,20 +298,21 @@
     padding: 11px 13px;
     border: 0;
     border-radius: var(--control-radius);
-    background: var(--canvas);
+    background: var(--surface-inset);
     color: var(--text);
     font-size: var(--text-body);
     font-weight: 400;
     line-height: 1.55;
-    box-shadow: inset 0 0 0 1px var(--hairline);
+    box-shadow: var(--shadow-inset-md);
   }
   textarea::placeholder { color: var(--muted); }
-  textarea:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--hairline-focus); }
+  textarea:focus-visible { outline: none; box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus); }
 
   .ranges { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
   .slider-box {
-    background: var(--surface-deep);
+    background: var(--surface-inset);
     border-radius: var(--control-radius);
+    box-shadow: var(--shadow-inset-md);
     padding: 12px 14px;
     display: flex;
     flex-direction: column;
@@ -322,6 +325,7 @@
     border-radius: var(--control-radius);
     color: var(--text);
     background: var(--elevated);
+    box-shadow: var(--shadow-raise-md);
     font-size: var(--text-meta);
     height: 34px;
     padding: 0 14px;
@@ -334,7 +338,7 @@
   button:disabled { opacity: 0.45; cursor: default; }
   .step { width: 28px; height: 28px; padding: 0; border-radius: 7px; flex: none; font-size: var(--text-body); }
   .copy { height: 30px; padding: 0 11px; flex: none; }
-  .primary { background: var(--text); color: var(--canvas); font-weight: 700; }
+  .primary { background: var(--text); color: var(--on-primary); font-weight: 700; box-shadow: var(--shadow-primary); }
   .primary:hover:enabled { background: #ffffff; }
 
   input[type=range] {
@@ -343,7 +347,8 @@
     min-width: 0;
     height: 4px;
     border-radius: 3px;
-    background: linear-gradient(to right, var(--text) 0%, var(--text) var(--pct), var(--elevated) var(--pct), var(--elevated) 100%);
+    background: linear-gradient(to right, var(--text) 0%, var(--text) var(--pct), var(--surface-deep) var(--pct), var(--surface-deep) 100%);
+    box-shadow: var(--shadow-inset-sm);
     cursor: pointer;
   }
   input[type=range]:disabled { opacity: 0.45; cursor: default; }
@@ -353,6 +358,7 @@
     height: 14px;
     border-radius: var(--round-radius);
     background: var(--text);
+    box-shadow: var(--shadow-knob);
     border: 0;
   }
   input[type=range]::-moz-range-thumb {
@@ -360,6 +366,7 @@
     height: 14px;
     border-radius: var(--round-radius);
     background: var(--text);
+    box-shadow: var(--shadow-knob);
     border: 0;
   }
 
@@ -368,8 +375,13 @@
     height: 22px;
     border-radius: var(--switch-radius);
     padding: 3px;
-    background: var(--elevated);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
     justify-content: flex-start;
+  }
+  [role=switch]:hover:enabled {
+    background: var(--elevated);
+    box-shadow: var(--shadow-inset-sm);
   }
   [role=switch] span {
     display: block;
@@ -377,10 +389,21 @@
     width: 16px;
     height: 16px;
     background: var(--muted);
+    box-shadow: var(--shadow-knob);
   }
-  [aria-checked=true] { background: var(--text); }
-  [aria-checked=true]:hover:enabled { background: #ffffff; }
-  [aria-checked=true] span { margin-left: auto; background: var(--canvas); }
+  [aria-checked=true] {
+    background: var(--text);
+    box-shadow: var(--shadow-switch-on);
+  }
+  [aria-checked=true]:hover:enabled {
+    background: #ffffff;
+    box-shadow: var(--shadow-switch-on);
+  }
+  [aria-checked=true] span {
+    margin-left: auto;
+    background: var(--on-primary);
+    box-shadow: var(--shadow-knob);
+  }
 
   .storage-right { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; }
   .storage-path { font-size: var(--text-meta); color: var(--muted); overflow-wrap: anywhere; }

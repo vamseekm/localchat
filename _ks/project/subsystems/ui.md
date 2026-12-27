@@ -7,7 +7,7 @@ The browser loads one static SvelteKit app. It calls the Rust server through sam
 - `web/src/routes/+layout.svelte` renders the full-height left workspace rail on desktop (collapsible to a `52px` icon rail), a single `48px` header and slide-over drawer on narrow views, and starts the download monitor. Opening the root URL redirects to Chat. Direct links and browser history use SvelteKit routes.
 - `web/src/lib/shared/shell.ts` owns workspace rail visibility, the `< 760px` viewport store, route rail slots (`ShellSlots`), and the active download indicator. The rail starts open at widths of `760px` and above.
 - `web/src/lib/shared/clipboard.ts` provides clipboard copy helpers shared by Chat and Settings.
-- `web/src/app.css` defines shared neutral dark charcoal tokens (`--canvas`, `--surface-deep`, `--surface`, `--elevated`, `--selected`), fonts, four type scales, and corner sizes. See the [interface guide](../references/ui-guide.md) for screen layouts.
+- `web/src/app.css` defines shared neutral dark charcoal tokens (`--canvas`, `--surface-deep`, `--surface`, `--surface-inset`, `--elevated`, `--selected`, `--on-primary`), paired matte shadow tokens (`--shadow-*`), fonts, four type scales, and corner sizes. See the [interface guide](../references/ui-guide.md) for screen layouts.
 - `web/src/lib/shared/api.js` sends same-origin JSON requests and reports response errors. Tests live in `web/tests/shared/`.
 
 ## Screens

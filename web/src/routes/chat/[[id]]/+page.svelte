@@ -777,6 +777,7 @@
     border-radius: var(--control-radius);
     background: var(--elevated);
     color: var(--text);
+    box-shadow: var(--shadow-raise-md);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -792,6 +793,7 @@
     border-radius: var(--control-radius);
     background: var(--elevated);
     color: var(--text);
+    box-shadow: var(--shadow-raise-md);
     font-size: var(--text-meta);
     font-weight: 600;
     display: flex;
@@ -805,14 +807,14 @@
     height: 34px;
     padding: 0 10px;
     border-radius: var(--control-radius);
-    background: var(--canvas);
-    box-shadow: inset 0 0 0 1px var(--hairline);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-md);
     display: flex;
     align-items: center;
     gap: 8px;
     color: var(--muted);
   }
-  .filter:focus-within { box-shadow: inset 0 0 0 1px var(--hairline-focus); }
+  .filter:focus-within { box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus); }
   .filter input {
     width: 100%;
     min-width: 0;
@@ -829,6 +831,7 @@
     flex: 1;
     min-height: 0;
     overflow: auto;
+    padding: 3px 2px;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -850,7 +853,13 @@
     font-size: var(--text-meta);
     color: var(--muted);
   }
-  .row:hover, .row.selected { background: var(--elevated); color: var(--text); }
+  .row:hover { background: var(--elevated); color: var(--text); }
+  .row.selected,
+  .row.selected:hover {
+    background: var(--surface-inset);
+    color: var(--text);
+    box-shadow: var(--shadow-inset-sm);
+  }
   .row a {
     flex: 1;
     min-width: 0;
@@ -875,7 +884,7 @@
     align-items: center;
     justify-content: center;
   }
-  .row-icon:hover:enabled { background: var(--surface); color: var(--text); }
+  .row-icon:hover:enabled { background: var(--selected); color: var(--text); }
   .row-icon:disabled { opacity: 0.4; cursor: default; }
   .row form { gap: 6px; min-width: 0; width: 100%; }
   .row input {
@@ -885,10 +894,10 @@
     padding: 0 8px;
     border: 0;
     border-radius: var(--control-radius);
-    background: var(--canvas);
+    background: var(--surface-inset);
     color: var(--text);
     font-size: var(--text-meta);
-    box-shadow: inset 0 0 0 1px var(--hairline-focus);
+    box-shadow: var(--shadow-inset-sm), inset 0 0 0 1px var(--hairline-focus);
   }
   .row .save {
     height: 28px;
@@ -896,9 +905,10 @@
     border: 0;
     border-radius: var(--control-radius);
     font-size: var(--text-meta);
-    font-weight: 600;
+    font-weight: 700;
     background: var(--text);
-    color: var(--canvas);
+    color: var(--on-primary);
+    box-shadow: var(--shadow-primary);
   }
 
   /* Thread and messages */
@@ -914,16 +924,17 @@
     font-size: var(--text-meta);
     text-decoration: none;
   }
-  .open { background: var(--text); color: var(--canvas); font-weight: 700; padding: 9px 18px; }
+  .open { background: var(--text); color: var(--on-primary); font-weight: 700; padding: 9px 18px; box-shadow: var(--shadow-primary); }
   .open:hover { background: #ffffff; }
-  .retry { background: var(--elevated); color: var(--text); font-weight: 600; padding: 7px 14px; }
+  .retry { background: var(--elevated); color: var(--text); font-weight: 600; padding: 7px 14px; box-shadow: var(--shadow-raise-md); }
   .retry:hover { background: var(--selected); }
-  [role=alert] { width: 100%; background: var(--surface); border-radius: var(--card-radius); padding: 12px 16px; }
+  [role=alert] { width: 100%; background: var(--surface); border-radius: var(--card-radius); padding: 12px 16px; box-shadow: var(--shadow-raise-md); }
   .user {
     align-self: flex-end;
     max-width: 76%;
     background: var(--surface);
     border-radius: var(--card-radius);
+    box-shadow: var(--shadow-raise-md);
     padding: 12px 16px;
     line-height: 1.6;
     white-space: pre-wrap;
@@ -947,14 +958,14 @@
     padding: 0;
     border: 0;
     border-radius: var(--control-radius);
-    background: var(--surface);
+    background: var(--elevated);
     color: var(--text);
-    box-shadow: inset 0 0 0 1px var(--hairline-focus);
+    box-shadow: var(--shadow-raise-md);
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
-  .jump:hover { background: var(--elevated); }
+  .jump:hover { background: var(--selected); }
 
   .composer {
     position: relative;
@@ -964,9 +975,9 @@
     padding: 14px 14px 10px 16px;
     border-radius: var(--composer-radius);
     background: var(--surface);
-    box-shadow: inset 0 0 0 1px var(--hairline);
+    box-shadow: var(--shadow-raise-lg);
   }
-  .composer:has(textarea:focus-visible) { box-shadow: inset 0 0 0 1px var(--hairline-focus); }
+  .composer:has(textarea:focus-visible) { box-shadow: var(--shadow-raise-lg), inset 0 0 0 1px var(--hairline-focus); }
   textarea {
     width: 100%;
     min-height: 24px;
@@ -997,7 +1008,13 @@
     white-space: nowrap;
   }
   .think { height: 32px; padding: 0 11px; background: transparent; color: var(--muted); }
-  .think:hover:enabled, .think[aria-pressed=true] { background: var(--elevated); color: var(--text); }
+  .think:hover:enabled { background: var(--elevated); color: var(--text); }
+  .think[aria-pressed=true],
+  .think[aria-pressed=true]:hover:enabled {
+    background: var(--surface-inset);
+    color: var(--text);
+    box-shadow: var(--shadow-inset-sm);
+  }
   .think:disabled { opacity: 0.45; cursor: default; }
 
   .weights-menu { min-width: 0; }
@@ -1009,7 +1026,13 @@
     max-width: 260px;
   }
   .weights-trigger span { overflow: hidden; text-overflow: ellipsis; }
-  .weights-trigger:hover, .weights-trigger.open { background: var(--elevated); color: var(--text); }
+  .weights-trigger:hover { background: var(--elevated); color: var(--text); }
+  .weights-trigger.open,
+  .weights-trigger.open:hover {
+    background: var(--surface-inset);
+    color: var(--text);
+    box-shadow: var(--shadow-inset-sm);
+  }
 
   .weights-popover {
     position: absolute;
@@ -1019,7 +1042,7 @@
     max-width: calc(100vw - 32px);
     background: var(--surface);
     border-radius: var(--card-radius);
-    box-shadow: inset 0 0 0 1px var(--hairline-focus), 0 16px 40px rgba(0, 0, 0, 0.65);
+    box-shadow: var(--shadow-raise-lg), 0 14px 36px rgba(0, 0, 0, 0.55);
     padding: 6px;
     display: flex;
     flex-direction: column;
@@ -1039,8 +1062,14 @@
     font-size: var(--text-meta);
     text-align: left;
   }
-  .pop-item:hover:enabled, .pop-item.active { background: var(--elevated); color: var(--text); }
-  .pop-item.active { font-weight: 600; }
+  .pop-item:hover:enabled { background: var(--elevated); color: var(--text); }
+  .pop-item.active,
+  .pop-item.active:hover:enabled {
+    background: var(--surface-inset);
+    color: var(--text);
+    box-shadow: var(--shadow-inset-sm);
+    font-weight: 600;
+  }
   .pop-item:disabled { opacity: 0.5; cursor: wait; }
   .pop-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
   .pop-size { font-variant-numeric: tabular-nums; color: var(--muted); flex: none; }
@@ -1058,11 +1087,11 @@
   }
   .pop-link:hover { background: var(--elevated); color: var(--text); }
 
-  .stop { height: 34px; padding: 0 14px; background: var(--elevated); color: var(--text); }
+  .stop { height: 34px; padding: 0 14px; background: var(--elevated); color: var(--text); box-shadow: var(--shadow-raise-md); }
   .stop:hover { background: var(--selected); }
-  .send { height: 34px; padding: 0 14px; background: var(--text); color: var(--canvas); font-weight: 700; }
+  .send { height: 34px; padding: 0 14px; background: var(--text); color: var(--on-primary); font-weight: 700; box-shadow: var(--shadow-primary); }
   .send:hover:enabled { background: #ffffff; }
-  .send:disabled { background: var(--elevated); color: var(--muted); opacity: 1; cursor: default; }
+  .send:disabled { background: var(--elevated); color: var(--muted); box-shadow: none; opacity: 1; cursor: default; }
 
   i { display: inline-block; background: var(--muted); width: 6px; height: 6px; border-radius: var(--round-radius); flex: none; }
   i.live { background: var(--live); }
@@ -1072,7 +1101,7 @@
     .thread { padding: 12px 14px 14px; }
     .thread .column { gap: 18px; }
     .user { max-width: 86%; padding: 10px 14px; }
-    footer { padding: 6px 14px 14px; }
+    footer { padding: 6px 14px 16px; }
     .composer-bar { flex-wrap: wrap; row-gap: 8px; }
     .composer-left { flex: 1 0 100%; }
     .composer-right { flex: 1 0 100%; justify-content: flex-end; }
