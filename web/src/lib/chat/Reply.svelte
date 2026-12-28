@@ -10,6 +10,8 @@
     type ToolActivityStatus
   } from './protocol.js';
   import { parseMarkdown, type InlineRun } from './markdown.js';
+  import { highlightCode } from './highlight.js';
+  import { mountMath } from './math.js';
   import {
     formatRunOutput,
     formatRunPreview,
@@ -142,12 +144,17 @@
 {#snippet inline(runs: InlineRun[])}
   {#each runs as run}
     {#if run.type === 'code'}<code>{run.text}</code>
+    {:else if run.type === 'math'}<span class={run.display ? 'math-block' : 'math-inline'} use:mountMath={{ tex: run.tex, display: run.display }}></span>
     {:else if run.type === 'strong'}<strong>{run.text}</strong>
     {:else if run.type === 'em'}<em>{run.text}</em>
     {:else if run.type === 'strike'}<del>{run.text}</del>
     {:else if run.type === 'link'}<a href={run.href} target="_blank" rel="noreferrer">{run.text}</a>
     {:else}{run.text}{/if}
   {/each}
+{/snippet}
+
+{#snippet highlightedCode(code: string, language: string)}
+  {#each highlightCode(code, language) as span}{#if span.kind}<span class={`tok-${span.kind}`}>{span.text}</span>{:else}{span.text}{/if}{/each}
 {/snippet}
 
 {#snippet chevronIcon(open: boolean)}
@@ -280,7 +287,7 @@
                   {copiedKey === autoCopyKey ? 'Copied' : 'Copy'}
                 </button>
               </div>
-              <pre><code>{segment.record.code}</code></pre>
+              <pre><code>{@render highlightedCode(segment.record.code, 'python')}</code></pre>
               {@render outputPane(output.text, output.isError)}
             </div>
           </div>
@@ -349,6 +356,8 @@
               {:else}<h3>{@render inline(block.runs)}</h3>{/if}
             {:else if block.type === 'paragraph'}
               <p>{@render inline(block.runs)}</p>
+            {:else if block.type === 'math'}
+              <div class="math-block" use:mountMath={{ tex: block.tex, display: true }}></div>
             {:else if block.type === 'code'}
               {@const key = `code-${segIdx}-${blockIdx}`}
               {@const runnable = !live && isRunnablePython(block.language)}
@@ -375,7 +384,7 @@
                     </button>
                   </div>
                 </div>
-                <pre><code>{block.code}</code></pre>
+                <pre><code>{@render highlightedCode(block.code, block.language)}</code></pre>
                 {#if runState && runState.status === 'done'}
                   {@render outputPane(runState.text, runState.isError, key)}
                 {/if}
@@ -669,6 +678,30 @@
     border-radius: 0;
     font-size: inherit;
   }
+  .tok-comment { color: var(--syn-comment); }
+  .tok-keyword { color: var(--syn-keyword); }
+  .tok-string { color: var(--syn-string); }
+  .tok-literal { color: var(--syn-literal); }
+  .tok-fn { color: var(--syn-fn); font-weight: 600; }
+  .tok-punct { color: var(--syn-punct); }
+
+  .math-inline {
+    white-space: normal;
+    overflow-wrap: normal;
+  }
+  .math-inline :global(.katex) { font-size: 1.05em; }
+  .math-block {
+    display: block;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    white-space: normal;
+    overflow-wrap: normal;
+    padding: 6px 2px;
+  }
+  .math-block :global(.katex-display) { margin: 0; }
+  .math-block :global(.katex) { font-size: 1.08em; }
 
   .code-output {
     background: var(--surface-deep);

@@ -27,6 +27,12 @@
   --warn: #e2b765;
   --fit-dim-title: #b5b5b5;
   --fit-dim-text: #858585;
+  --syn-comment: #808080;
+  --syn-keyword: #a6bfd8;
+  --syn-string: #8fd1b5;
+  --syn-literal: #d8c096;
+  --syn-fn: #f2f2f2;
+  --syn-punct: #9a9a9a;
   --mobile-bar-height: 48px;
   --rail-width: 264px;
   --rail-collapsed: 52px;

@@ -1,11 +1,14 @@
-// Streaming-safe Markdown parser returning structured blocks for XSS-free Svelte rendering.
+// Streaming-safe Markdown and LaTeX math parser returning structured blocks for XSS-free Svelte rendering.
+// Owns block/inline tokenization with code-span precedence, currency-safe math rules, and exports parseInline and parseMarkdown.
 
 /**
  * @typedef {{ type: 'text' | 'code' | 'strong' | 'em' | 'strike'; text: string }
- *   | { type: 'link'; text: string; href: string }} InlineRun
+ *   | { type: 'link'; text: string; href: string }
+ *   | { type: 'math'; tex: string; display: boolean }} InlineRun
  * @typedef {{ type: 'heading'; level: 1 | 2 | 3; runs: InlineRun[] }
  *   | { type: 'paragraph'; runs: InlineRun[] }
  *   | { type: 'code'; language: string; code: string }
+ *   | { type: 'math'; tex: string }
  *   | { type: 'list'; ordered: boolean; items: InlineRun[][] }
  *   | { type: 'blockquote'; runs: InlineRun[] }
  *   | { type: 'table'; headers: InlineRun[][]; rows: InlineRun[][][] }
@@ -13,6 +16,7 @@
  */
 
 const FENCE_RE = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/;
+const MATH_OPEN_RE = /^ {0,3}\$\$(.*)$/;
 const HEADING_RE = /^ {0,3}(#{1,6})\s+(.+?)\s*#*$/;
 const RULE_RE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const UL_RE = /^ {0,3}[-*+]\s+(.+)$/;
@@ -30,6 +34,64 @@ function pushText(runs, text) {
   else runs.push({ type: 'text', text });
 }
 
+/** Check whether the character at `index` is preceded by an odd number of backslashes.
+ * @param {string} source
+ * @param {number} index */
+function isEscaped(source, index) {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && source[i] === '\\'; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+/** Find the first unescaped occurrence of `token` in `source` within `[start, limit)`.
+ * @param {string} source
+ * @param {string} token
+ * @param {number} start
+ * @param {number} [limit] */
+function findUnescaped(source, token, start, limit = source.length) {
+  let pos = source.indexOf(token, start);
+  while (pos >= 0 && pos + token.length <= limit) {
+    if (!isEscaped(source, pos)) return pos;
+    pos = source.indexOf(token, pos + 1);
+  }
+  return -1;
+}
+
+/** Match a complete single-line or multi-line `$$...$$` display math block at `index`.
+ * Returns `null` for empty delimiters, lines with trailing text, or unclosed streaming blocks.
+ * @param {string[]} lines
+ * @param {number} index
+ * @returns {{ tex: string; nextIndex: number } | null} */
+function matchMathBlock(lines, index) {
+  const open = lines[index].match(MATH_OPEN_RE);
+  if (!open) return null;
+
+  // Single-line display math requires only whitespace after the first unescaped closing `$$`.
+  const rest = open[1];
+  const sameLineClose = findUnescaped(rest, '$$', 0);
+  if (sameLineClose >= 0) {
+    if (rest.slice(sameLineClose + 2).trim() !== '') return null;
+    const tex = rest.slice(0, sameLineClose).trim();
+    return tex ? { tex, nextIndex: index + 1 } : null;
+  }
+
+  // Multi-line display math scans forward until a closing `$$` line, stopping before code fences.
+  const body = [];
+  if (rest.trim()) body.push(rest);
+  for (let j = index + 1; j < lines.length; j++) {
+    if (FENCE_RE.test(lines[j])) return null;
+    const close = findUnescaped(lines[j], '$$', 0);
+    if (close >= 0 && lines[j].slice(close + 2).trim() === '') {
+      const beforeClose = lines[j].slice(0, close);
+      if (beforeClose.trim()) body.push(beforeClose);
+      const tex = body.join('\n').trim();
+      return tex ? { tex, nextIndex: j + 1 } : null;
+    }
+    body.push(lines[j]);
+  }
+  return null;
+}
+
 /** Split one Markdown table row into trimmed cell strings.
  * @param {string} line */
 function splitTableRow(line) {
@@ -45,10 +107,11 @@ function startsBlock(lines, index) {
   if (!line.trim()) return true;
   if (FENCE_RE.test(line) || HEADING_RE.test(line) || RULE_RE.test(line)) return true;
   if (UL_RE.test(line) || OL_RE.test(line) || QUOTE_RE.test(line)) return true;
+  if (matchMathBlock(lines, index) !== null) return true;
   return index + 1 < lines.length && line.includes('|') && TABLE_SEP_RE.test(lines[index + 1]);
 }
 
-/** Parse inline code, emphasis, strikethrough, and safe HTTP(S) links.
+/** Parse inline code, currency-safe LaTeX math, emphasis, strikethrough, and safe HTTP(S) links.
  * Unclosed markers stay plain text so partial streaming tokens remain readable.
  * @param {string} source
  * @returns {InlineRun[]} */
@@ -58,11 +121,50 @@ export function parseInline(source) {
   let i = 0;
 
   while (i < source.length) {
-    // Inline code spans protect inner punctuation from further formatting.
+    // Inline code spans have highest precedence and protect inner `$` and emphasis punctuation.
     if (source[i] === '`') {
       const end = source.indexOf('`', i + 1);
       if (end > i + 1) {
         runs.push({ type: 'code', text: source.slice(i + 1, end) });
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // Escaped `\$` emits a literal dollar sign and never opens or closes math.
+    if (source[i] === '\\' && source[i + 1] === '$') {
+      pushText(runs, '$');
+      i += 2;
+      continue;
+    }
+
+    // Inline display math `$$...$$` runs before single `$...$` and never falls through when unclosed.
+    if (source[i] === '$' && source[i + 1] === '$') {
+      const end = findUnescaped(source, '$$', i + 2);
+      if (end > i + 2) {
+        const tex = source.slice(i + 2, end).trim();
+        if (tex) {
+          runs.push({ type: 'math', tex, display: true });
+          i = end + 2;
+          continue;
+        }
+      }
+      pushText(runs, '$$');
+      i += 2;
+      continue;
+    }
+
+    // Single-line inline math `$...$` rejects whitespace boundaries and currency/digit follow-ups.
+    if (source[i] === '$' && i + 1 < source.length && !/\s/.test(source[i + 1])) {
+      const lineEnd = source.indexOf('\n', i + 1);
+      const limit = lineEnd >= 0 ? lineEnd : source.length;
+      const end = findUnescaped(source, '$', i + 1, limit);
+      if (
+        end > i + 1
+        && !/\s/.test(source[end - 1])
+        && !/[\d$]/.test(source[end + 1] ?? '')
+      ) {
+        runs.push({ type: 'math', tex: source.slice(i + 1, end), display: false });
         i = end + 1;
         continue;
       }
@@ -142,6 +244,14 @@ export function parseMarkdown(source) {
       }
       if (i < lines.length) i++;
       blocks.push({ type: 'code', language, code: body.join('\n') });
+      continue;
+    }
+
+    // Closed display math blocks run after code fences so `$$` inside fences stays code.
+    const mathBlock = matchMathBlock(lines, i);
+    if (mathBlock) {
+      blocks.push({ type: 'math', tex: mathBlock.tex });
+      i = mathBlock.nextIndex;
       continue;
     }
 

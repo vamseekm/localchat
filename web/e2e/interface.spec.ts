@@ -2884,3 +2884,172 @@ test('Option A full-text sidebar search renders snippets, preserves hover height
     )
     .toBe(true);
 });
+
+test('Chat renders syntax-highlighted code, KaTeX math, neutralized XSS payloads, and safe streaming math across viewports', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await mockApp(page);
+
+  const autoRecord = {
+    code: 'def series_sum(n):\n    # verify partial sum\n    return round(sum(1 / (i * i) for i in range(1, n + 1)), 6)\n\nprint(series_sum(100))',
+    status: 'completed',
+    stdout: '1.634984\n',
+    stderr: '',
+    result: null,
+    duration_ms: 3,
+    truncated: false
+  };
+  const replyContent = [
+    `<python_run>${JSON.stringify(autoRecord)}</python_run>`,
+    'Inline energy $E = mc^2$ and product $a_i * b_j$ keep currency $5 and $10 or $5-$10 literal.',
+    '',
+    '$$',
+    '\\sum_{i=1}^{\\infty} \\frac{1}{i^2} = \\frac{\\pi^2}{6} \\quad \\text{and} \\quad \\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}',
+    '$$',
+    '',
+    'XSS link test: $\\href{javascript:alert(1)}{click}$',
+    '',
+    '```rust',
+    '// neutralize HTML in code',
+    'fn render(tag: &str) -> String {',
+    '    let payload = "<img src=x onerror=window.__xss=1>";',
+    '    format!("{tag}:{payload}")',
+    '}',
+    '```'
+  ].join('\n');
+
+  await page.route('**/api/conversations/c1', route =>
+    route.fulfill({
+      json: {
+        id: 'c1',
+        title: 'Syntax and math verification',
+        updated_at: Date.now(),
+        messages: [
+          { id: 1, role: 'user', content: 'Show Basel sum math and Rust code.' },
+          { id: 2, role: 'assistant', content: replyContent }
+        ]
+      }
+    })
+  );
+
+  // Intercept live chat streaming with a controllable ReadableStream to test partial math mid-stream.
+  await page.addInitScript(() => {
+    const origFetch = window.fetch.bind(window);
+    const enc = new TextEncoder();
+    let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const w = window as unknown as {
+      __pushToken: (text: string) => void;
+      __finishStream: () => void;
+      __xss?: number;
+    };
+    w.__pushToken = text => {
+      ctrl?.enqueue(enc.encode(`data: ${JSON.stringify({ type: 'token', data: text })}\n\n`));
+    };
+    w.__finishStream = () => {
+      ctrl?.enqueue(enc.encode('data: {"type":"done"}\n\n'));
+      ctrl?.close();
+      ctrl = null;
+    };
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith('/api/conversations/c1/messages') && init?.method === 'POST') {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) { ctrl = controller; }
+        });
+        return Promise.resolve(new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' }
+        }));
+      }
+      return origFetch(input, init);
+    };
+  });
+
+  await page.goto('/chat/c1');
+
+  // 1. Fenced Rust code renders highlighted spans with exact text and zero injected DOM nodes.
+  const rustCode = page.locator('.answer .code-block pre code');
+  await expect(rustCode).toHaveText([
+    '// neutralize HTML in code',
+    'fn render(tag: &str) -> String {',
+    '    let payload = "<img src=x onerror=window.__xss=1>";',
+    '    format!("{tag}:{payload}")',
+    '}'
+  ].join('\n'));
+  await expect(rustCode.locator('.tok-comment')).toContainText('// neutralize HTML in code');
+  await expect(rustCode.locator('.tok-keyword').first()).toHaveText('fn');
+  await expect(rustCode.locator('.tok-fn').first()).toHaveText('render');
+  await expect(rustCode.locator('.tok-string').first()).toHaveText('"<img src=x onerror=window.__xss=1>"');
+
+  // 2. Expanded <python_run> code card renders Python syntax tokens.
+  await page.getByRole('button', { name: /Python\s+1\.634984/ }).click();
+  const autoCode = page.locator('.auto-body .code-block pre code');
+  await expect(autoCode.locator('.tok-keyword').first()).toHaveText('def');
+  await expect(autoCode.locator('.tok-fn').first()).toHaveText('series_sum');
+  await expect(autoCode.locator('.tok-comment')).toContainText('# verify partial sum');
+  await expect(autoCode.locator('.tok-literal').first()).toHaveText('round');
+  await expect(autoCode.locator('.tok-literal').last()).toHaveText('100');
+
+  // 3. Inline and borderless display KaTeX math render while currency text stays plain.
+  await expect(page.locator('.answer .math-inline .katex')).toHaveCount(3);
+  await expect(page.locator('.answer .math-block .katex-display')).toHaveCount(1);
+  await expect(page.locator('.answer p').first()).toContainText('keep currency $5 and $10 or $5-$10 literal.');
+
+  // 4. XSS payloads inside both KaTeX (\href{javascript:...}) and code fences stay neutralized.
+  const xssAudit = await page.evaluate(() => {
+    const mathBlock = document.querySelector('.answer .math-block')!;
+    const blockStyle = getComputedStyle(mathBlock);
+    return {
+      xssFlag: (window as unknown as { __xss?: number }).__xss ?? null,
+      injectedImgs: document.querySelectorAll('.answer img').length,
+      jsLinks: document.querySelectorAll('.answer a[href^="javascript:"]').length,
+      mathBlockBorder: blockStyle.borderTopWidth,
+      mathBlockBg: blockStyle.backgroundColor,
+      overflowX: document.documentElement.scrollWidth > window.innerWidth
+    };
+  });
+  expect(xssAudit).toEqual({
+    xssFlag: null,
+    injectedImgs: 0,
+    jsLinks: 0,
+    mathBlockBorder: '0px',
+    mathBlockBg: 'rgba(0, 0, 0, 0)',
+    overflowX: false
+  });
+
+  // 5. Narrow 390px viewport keeps zero page overflow even with a wide display formula.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const narrowAudit = await page.evaluate(() => {
+    const mathBlock = document.querySelector('.answer .math-block')!;
+    return {
+      overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      mathScrollable: mathBlock.scrollWidth >= mathBlock.clientWidth
+    };
+  });
+  expect(narrowAudit).toEqual({ overflowX: false, mathScrollable: true });
+
+  // 6. Live streaming keeps unclosed `$` and `$$` as plain text until closing delimiters arrive.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.getByRole('textbox', { name: 'Message' }).fill('Stream a formula');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByRole('button', { name: /Stop/ })).toBeVisible();
+
+  const liveReply = page.locator('.reply').last();
+  await page.evaluate(() => (window as unknown as { __pushToken: (t: string) => void }).__pushToken('Step 1: $x + '));
+  await expect(liveReply).toContainText('Step 1: $x +');
+  await expect(liveReply.locator('.katex')).toHaveCount(0);
+
+  await page.evaluate(() =>
+    (window as unknown as { __pushToken: (t: string) => void }).__pushToken('y = 1$\n\n$$\n\\frac{a}{b')
+  );
+  await expect(liveReply.locator('.math-inline .katex')).toHaveCount(1);
+  await expect(liveReply.locator('.math-block')).toHaveCount(0);
+  await expect(liveReply).toContainText('\\frac{a}{b');
+
+  await page.evaluate(() => {
+    const w = window as unknown as { __pushToken: (t: string) => void; __finishStream: () => void };
+    w.__pushToken('}\n$$');
+    w.__finishStream();
+  });
+  await expect(liveReply.locator('.math-block .katex-display')).toHaveCount(1);
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeVisible();
+});
