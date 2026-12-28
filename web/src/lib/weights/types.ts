@@ -21,6 +21,7 @@ export interface MemoryFit {
   level: MemoryFitLevel;
   estimated_bytes: number;
   weights_bytes: number;
+  vision_bytes?: number;
   kv_overhead_bytes: number;
   budget_bytes: number;
 }
@@ -29,6 +30,27 @@ export interface Variant {
   id: string; repo: string; files: string[]; quantization: string;
   size_bytes: number; active: boolean; download: Transfer; fit?: MemoryFit | null;
   source?: WeightSource; local_path?: string | null;
+  supports_vision?: boolean;
+  vision_size_bytes?: number | null;
+  vision_quantization?: string | null;
+  vision_id?: string | null;
+  vision_path?: string | null;
+  vision_missing?: boolean;
+}
+export interface VisionSidecar {
+  id: string;
+  repo: string;
+  model_name: string;
+  quantization: string;
+  files: string[];
+  size_bytes: number;
+  download: Transfer;
+  in_use?: boolean;
+}
+export interface VisionDownloadOption {
+  files: string[];
+  size_bytes: number;
+  quantization?: string | null;
 }
 export interface Model {
   id: string; name: string; parameters: string; license: string; variants: Variant[];
@@ -42,6 +64,7 @@ export interface HubRepo {
 export type AuxiliaryRole = 'draft' | 'vision' | 'calibration' | 'adapter';
 export interface AuxiliaryFile {
   path: string; role: AuxiliaryRole; size_bytes: number; files: string[];
+  weight_id?: string | null; quantization?: string | null; download?: Transfer | null;
 }
 export interface Details {
   repo: string;
@@ -54,3 +77,4 @@ export interface Details {
   };
 }
 export type Action = 'download' | 'pause' | 'cancel' | 'load' | 'unload' | 'delete';
+export type VisionAction = 'download' | 'pause' | 'cancel' | 'delete';

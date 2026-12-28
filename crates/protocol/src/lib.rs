@@ -18,9 +18,11 @@ mod weights;
 
 pub use attachments::{
     ATTACHMENT_MAX_EXTRACTED_BYTES, ATTACHMENT_MAX_FILENAME_CHARS,
-    ATTACHMENT_MAX_FILES_PER_MESSAGE, ATTACHMENT_MAX_PDF_PAGES, ATTACHMENT_MAX_PDF_UPLOAD_BYTES,
-    ATTACHMENT_MAX_TEXT_UPLOAD_BYTES, ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES, ATTACHMENT_SANDBOX_DIR,
-    AttachmentDetail, AttachmentKind, AttachmentSummary,
+    ATTACHMENT_MAX_FILES_PER_MESSAGE, ATTACHMENT_MAX_IMAGE_PIXELS, ATTACHMENT_MAX_IMAGE_SIDE_PX,
+    ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES, ATTACHMENT_MAX_PDF_PAGES, ATTACHMENT_MAX_PDF_UPLOAD_BYTES,
+    ATTACHMENT_MAX_TEXT_UPLOAD_BYTES, ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES,
+    ATTACHMENT_MAX_TOTAL_IMAGE_BYTES, ATTACHMENT_SANDBOX_DIR, AttachmentDetail, AttachmentKind,
+    AttachmentSummary,
 };
 pub use chat::{
     ChatMessage, ChatRequest, ContextUsage, EngineStatus, HealthResponse, Role, StreamEvent,
@@ -54,13 +56,13 @@ pub use storage::{
 };
 pub use thinking::{ParsedMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG};
 pub use tools::{
-    InferenceEvent, InferenceMessage, PYTHON_TOOL_NAME, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG,
-    ToolCall, ToolDefinition, WEB_SEARCH_TOOL_NAME,
+    InferenceEvent, InferenceImage, InferenceMessage, PYTHON_TOOL_NAME, TOOL_CALL_CLOSE_TAG,
+    TOOL_CALL_OPEN_TAG, ToolCall, ToolDefinition, WEB_SEARCH_TOOL_NAME,
 };
 pub use weights::{
-    DownloadHubWeightRequest, HostMemory, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
-    HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
-    HubWeightVariant, LinkLocalWeightRequest, LinkedLocalWeight, MemoryFit, MemoryFitLevel,
-    MemoryKind, WeightDownloadState, WeightRecord, WeightSource, WeightVariant, WeightsFormat,
-    WeightsResponse,
+    DownloadHubVisionRequest, DownloadHubWeightRequest, HostMemory, HubAuxiliaryFile,
+    HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
+    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, LinkLocalWeightRequest,
+    LinkedLocalWeight, MemoryFit, MemoryFitLevel, MemoryKind, VisionSidecar, WeightDownloadState,
+    WeightRecord, WeightSource, WeightVariant, WeightsFormat, WeightsResponse,
 };

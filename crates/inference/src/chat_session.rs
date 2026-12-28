@@ -89,7 +89,7 @@ impl ChatSession {
         enable_thinking: bool,
         tools: &[ToolDefinition],
     ) -> Result<Self> {
-        Self::new_with_generation_prompt(
+        Self::new_with_options(
             chat_template,
             bos_token,
             eos_token,
@@ -97,6 +97,37 @@ impl ChatSession {
             system_prompt,
             enable_thinking,
             tools,
+            None,
+            true,
+        )
+    }
+
+    /// Compiles and renders `messages` with an optional multimodal `media_marker` placed directly
+    /// before user text for every image in [`InferenceMessage::User::images`].
+    ///
+    /// # Errors
+    /// Returns an error if any input string contains an interior NUL byte or if `llama.cpp` fails
+    /// to compile or apply the chat template.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_media_marker(
+        chat_template: Option<&str>,
+        bos_token: Option<&str>,
+        eos_token: Option<&str>,
+        messages: &[InferenceMessage],
+        system_prompt: Option<&str>,
+        enable_thinking: bool,
+        tools: &[ToolDefinition],
+        media_marker: Option<&str>,
+    ) -> Result<Self> {
+        Self::new_with_options(
+            chat_template,
+            bos_token,
+            eos_token,
+            messages,
+            system_prompt,
+            enable_thinking,
+            tools,
+            media_marker,
             true,
         )
     }
@@ -108,6 +139,7 @@ impl ChatSession {
     /// # Errors
     /// Returns an error if any input string contains an interior NUL byte or if `llama.cpp` fails
     /// to compile or apply the chat template.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_history_prefix(
         chat_template: Option<&str>,
         bos_token: Option<&str>,
@@ -116,8 +148,9 @@ impl ChatSession {
         system_prompt: Option<&str>,
         enable_thinking: bool,
         tools: &[ToolDefinition],
+        media_marker: Option<&str>,
     ) -> Result<String> {
-        let session = Self::new_with_generation_prompt(
+        let session = Self::new_with_options(
             chat_template,
             bos_token,
             eos_token,
@@ -125,19 +158,20 @@ impl ChatSession {
             system_prompt,
             enable_thinking,
             tools,
+            media_marker,
             false,
         )?;
         Ok(session.prompt().to_string())
     }
 
     /// Compiles and applies the chat template via `llama_rs_chat_session_init` using the requested
-    /// `add_generation_prompt` flag.
+    /// `media_marker` and `add_generation_prompt` flag.
     ///
     /// # Errors
     /// Returns an error if any input string contains an interior NUL byte or if `llama.cpp` fails
     /// to compile or apply the chat template.
     #[allow(clippy::too_many_arguments)]
-    fn new_with_generation_prompt(
+    fn new_with_options(
         chat_template: Option<&str>,
         bos_token: Option<&str>,
         eos_token: Option<&str>,
@@ -145,10 +179,11 @@ impl ChatSession {
         system_prompt: Option<&str>,
         enable_thinking: bool,
         tools: &[ToolDefinition],
+        media_marker: Option<&str>,
         add_generation_prompt: bool,
     ) -> Result<Self> {
         // Phase 1: Sanitize prior turns and convert tools and fallback prompt into FFI C strings.
-        let prepared = prepare_messages(messages, system_prompt);
+        let prepared = prepare_messages(messages, system_prompt, media_marker);
 
         let c_template = to_c_string(chat_template.unwrap_or(""), "chat_template")?;
         let c_bos = to_c_string(bos_token.unwrap_or(""), "bos_token")?;

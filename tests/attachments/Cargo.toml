@@ -11,5 +11,6 @@ path = "tests/attachments.rs"
 
 [dev-dependencies]
 attachments = { path = "../../crates/attachments" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 protocol = { path = "../../crates/protocol" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

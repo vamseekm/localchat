@@ -33,6 +33,24 @@ pub(crate) async fn handle(
     // Load current settings so sampling defaults and active weight ID stay consistent for this turn.
     let settings = state.storage.get_settings().await?;
 
+    // Hold a turn activity lease across optional idle auto-reload, vision checks, and the SSE stream.
+    let turn_guard = state.engine.acquire_activity_guard();
+    let has_new_images = state
+        .storage
+        .attachments_include_image(&req.attachment_ids)
+        .await?;
+    if has_new_images {
+        if let Err(message) = state
+            .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
+            .await
+        {
+            return Err(ApiError::new(axum::http::StatusCode::BAD_REQUEST, message));
+        }
+        // Reject new user turns carrying images BEFORE persisting when active weights lack Vision,
+        // preserving the composer draft and staged image attachments cleanly.
+        state.ensure_vision_supported()?;
+    }
+
     // Save the user message and bind any staged attachments before inference starts so the turn is
     // preserved even if generation fails or no weights are loaded.
     state
@@ -48,6 +66,15 @@ pub(crate) async fn handle(
         )
         .await?;
 
+    // Auto-reload idle-unloaded weights for text-only turns after saving the user turn.
+    if !has_new_images
+        && let Err(message) = state
+            .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
+            .await
+    {
+        return Ok(single_error_sse(message));
+    }
+
     // Reload the full saved conversation, active attachments, and effective system prompt.
     let conversation = state.storage.get_conversation(&id).await?;
     let conv_attachments = state.storage.load_conversation_attachments(&id).await?;
@@ -57,11 +84,13 @@ pub(crate) async fn handle(
         .resolve_conversation_system_prompt(&id)
         .await?;
 
+    let supports_vision = state.engine.status().supports_vision;
     let (messages, mounted) = assemble_turn_context(
         &conversation.messages,
         &conv_attachments,
         None,
         params.context_length,
+        supports_vision,
     );
     append_sandbox_system_note(
         &mut params.system_prompt,
@@ -69,15 +98,6 @@ pub(crate) async fn handle(
         &mounted,
     );
     let sandbox_files = to_sandbox_files(&mounted);
-
-    // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
-    let turn_guard = state.engine.acquire_activity_guard();
-    if let Err(message) = state
-        .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
-        .await
-    {
-        return Ok(single_error_sse(message));
-    }
 
     // Start streaming and wrap the receiver so complete or stopped non-empty replies save once.
     let weights_name = state

@@ -88,6 +88,8 @@ pub struct WeightHealthResponse {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_length: Option<u32>,
+    #[serde(default)]
+    pub supports_vision: bool,
 }
 
 /// Token accounting and context-window state emitted during chat generation.

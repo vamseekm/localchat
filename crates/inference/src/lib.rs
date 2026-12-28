@@ -3,10 +3,10 @@
 //!
 //! Exports the minimal [`InferenceEngine`] trait, [`WeightsTarget`] descriptor, [`BoxFuture`]
 //! alias, [`UnloadError`], [`ActivityGuard`], [`WeightsLifecycle`], [`ContextWindow`] /
-//! [`ContextSelection`] context-window planning, [`ContextPoolConfig`] / [`PrefixReusePlan`] /
-//! [`PartialCheckpoint`] / [`PartialCheckpointStore`] / [`PrefixCacheTracker`] KV-cache reuse
-//! planning, [`ChatSession`] / [`ChatDelta`] / [`ChatStep`] template-and-stream parser, and
-//! [`LlamaCppEngine`].
+//! [`ContextSelection`] context-window planning, [`CachedPrefixUnit`] / [`ContextPoolConfig`] /
+//! [`PrefixReusePlan`] / [`PartialCheckpoint`] / [`PartialCheckpointStore`] /
+//! [`PrefixCacheTracker`] KV-cache reuse planning, [`ChatSession`] / [`ChatDelta`] / [`ChatStep`]
+//! template-and-stream parser, and [`LlamaCppEngine`].
 
 mod chat_session;
 mod context;
@@ -25,7 +25,7 @@ pub use error::UnloadError;
 pub use interface::{BoxFuture, InferenceEngine, WeightsTarget};
 pub use llama_cpp::LlamaCppEngine;
 pub use prefix_cache::{
-    ContextPoolConfig, PartialCheckpoint, PartialCheckpointStore, PrefixCacheTracker,
-    PrefixReusePlan,
+    CachedPrefixUnit, ContextPoolConfig, PartialCheckpoint, PartialCheckpointStore,
+    PrefixCacheTracker, PrefixReusePlan,
 };
 pub use state::{ActivityGuard, WeightsLifecycle};

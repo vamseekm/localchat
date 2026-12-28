@@ -9,4 +9,6 @@ pub struct ResolvedWeights {
     pub format: WeightsFormat,
     /// Single `.gguf` file path for [`WeightsFormat::Gguf`].
     pub path: PathBuf,
+    /// Optional paired Vision (`mmproj`) projector `.gguf` path when cached or linked.
+    pub mmproj_path: Option<PathBuf>,
 }

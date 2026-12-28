@@ -113,19 +113,29 @@ export function repoAuthor(repo) {
 
 /**
  * Format the compact inline metadata for a local strip row (`Q4_K_M · unsloth`, `Q4_K_M · Local`,
- * or `Q4_K · 3 shards · Local`).
- * @param {Pick<import('./types').Variant, 'source' | 'quantization' | 'repo' | 'files'>} variant
+ * `Q4_K · 3 shards · Local`, or with `· Vision` / `· Vision missing`).
+ * @param {Pick<import('./types').Variant, 'source' | 'quantization' | 'repo' | 'files' | 'supports_vision' | 'vision_missing'>} variant
  */
 export function localRowMeta(variant) {
+  const vision = variant.supports_vision ? 'Vision' : variant.vision_missing ? 'Vision missing' : '';
   if (variant.source === 'local') {
     const shards = variant.files.length > 1 ? `${variant.files.length} shards` : '';
-    return [variant.quantization.trim(), shards, 'Local'].filter(Boolean).join(' · ');
+    return [variant.quantization.trim(), shards, 'Local', vision].filter(Boolean).join(' · ');
   }
   const author = repoAuthor(variant.repo.trim());
-  return [variant.quantization.trim(), author].filter(Boolean).join(' · ');
+  return [variant.quantization.trim(), author, vision].filter(Boolean).join(' · ');
 }
 
-/** @param {import('./types').Variant} variant */
+/**
+ * Format the compact inline metadata for a standalone or active Vision sidecar row.
+ * @param {Pick<import('./types').VisionSidecar, 'quantization' | 'repo'>} sidecar
+ */
+export function visionRowMeta(sidecar) {
+  const author = repoAuthor(sidecar.repo.trim());
+  return ['Vision', sidecar.quantization.trim(), author].filter(Boolean).join(' · ');
+}
+
+/** @param {Pick<import('./types').Variant, 'active' | 'download'>} variant */
 export function variantRank(variant) {
   if (variant.download.state === 'downloading') return 0;
   if (variant.download.state === 'queued') return 1;
@@ -172,23 +182,92 @@ export function fitLabel(fit) {
 }
 
 /**
+ * Recompute additive memory fit and tier when toggling Vision or switching Vision precision.
+ * Mirrors `crates/weights/src/memory.rs` (`estimate_fit` + `classify_fit`).
+ * @param {import('./types').MemoryFit | null | undefined} fit
+ * @param {number} targetVisionBytes
+ * @param {import('./types').HostMemory | null | undefined} [host]
+ * @returns {import('./types').MemoryFit | null}
+ */
+export function adjustFitForVision(fit, targetVisionBytes, host = null) {
+  if (!fit) return null;
+  const currentVision = Math.max(0, fit.vision_bytes ?? 0);
+  const nextVision = Math.max(0, targetVisionBytes || 0);
+  if (nextVision === currentVision) return fit;
+
+  const maxExtraRuntime = 2 * GB;
+  const currentExtra = Math.min(Math.floor((fit.weights_bytes + currentVision) / 25), maxExtraRuntime);
+  const nextExtra = Math.min(Math.floor((fit.weights_bytes + nextVision) / 25), maxExtraRuntime);
+  const kvOverheadBytes = Math.max(0, fit.kv_overhead_bytes + (nextExtra - currentExtra));
+  const estimatedBytes = fit.weights_bytes + nextVision + kvOverheadBytes;
+
+  const budget = fit.budget_bytes;
+  const kind = host?.kind ?? 'unified';
+  /** @type {import('./types').MemoryFitLevel} */
+  let level = 'too_large';
+  if (kind === 'discrete_gpu') {
+    const vram = host?.gpu_memory_bytes ?? budget;
+    const totalRam = host?.total_ram_bytes ?? 0;
+    const reserve = Math.min(Math.max(Math.floor(totalRam / 5), 2 * GB), 8 * GB);
+    const usableRam = Math.max(0, totalRam - reserve);
+    if (vram > 0 && estimatedBytes * 100 <= vram * 85) level = 'fits';
+    else if ((vram > 0 && estimatedBytes <= vram) || (usableRam > 0 && estimatedBytes * 100 <= usableRam * 90)) {
+      level = 'tight';
+    }
+  } else if (kind === 'system_ram') {
+    if (budget > 0 && estimatedBytes * 100 <= budget * 80) level = 'fits';
+    else if (budget > 0 && estimatedBytes <= budget) level = 'tight';
+  } else {
+    if (budget > 0 && estimatedBytes * 100 <= budget * 85) level = 'fits';
+    else if (budget > 0 && estimatedBytes <= budget) level = 'tight';
+  }
+
+  return {
+    ...fit,
+    level,
+    vision_bytes: nextVision,
+    kv_overhead_bytes: kvOverheadBytes,
+    estimated_bytes: estimatedBytes
+  };
+}
+
+/**
  * Build a plain-English, visibly additive memory footprint breakdown for tooltips and screen readers.
  * @param {import('./types').MemoryFit | null | undefined} fit
  * @param {import('./types').HostMemory | null | undefined} [host]
  */
 export function fitSummary(fit, host = null) {
   if (!fit) return '';
+  const visionBytes = Math.max(0, fit.vision_bytes ?? 0);
   const weightsText = bytes(fit.weights_bytes);
   const estText = bytes(fit.estimated_bytes);
-  // Keep displayed GB components visibly additive to the tenth of a GB when all three are in GB.
-  const kvText =
-    fit.weights_bytes >= GB && fit.kv_overhead_bytes >= GB && fit.estimated_bytes >= GB
-      ? decimal.format(
-          Math.max(0, Number(decimal.format(fit.estimated_bytes / GB)) - Number(decimal.format(fit.weights_bytes / GB)))
-        ) + ' GB'
-      : bytes(fit.kv_overhead_bytes);
+  // Keep displayed GB components visibly additive to the tenth of a GB when every term is in GB.
+  let kvText;
+  if (visionBytes > 0) {
+    kvText =
+      fit.weights_bytes >= GB && visionBytes >= GB && fit.kv_overhead_bytes >= GB && fit.estimated_bytes >= GB
+        ? decimal.format(
+            Math.max(
+              0,
+              Number(decimal.format(fit.estimated_bytes / GB)) -
+                Number(decimal.format(fit.weights_bytes / GB)) -
+                Number(decimal.format(visionBytes / GB))
+            )
+          ) + ' GB'
+        : bytes(fit.kv_overhead_bytes);
+  } else {
+    kvText =
+      fit.weights_bytes >= GB && fit.kv_overhead_bytes >= GB && fit.estimated_bytes >= GB
+        ? decimal.format(
+            Math.max(0, Number(decimal.format(fit.estimated_bytes / GB)) - Number(decimal.format(fit.weights_bytes / GB)))
+          ) + ' GB'
+        : bytes(fit.kv_overhead_bytes);
+  }
 
-  const equation = `${weightsText} weights + ${kvText} KV & runtime = ${estText}`;
+  const equation =
+    visionBytes > 0
+      ? `${weightsText} weights + ${bytes(visionBytes)} Vision + ${kvText} KV & runtime = ${estText}`
+      : `${weightsText} weights + ${kvText} KV & runtime = ${estText}`;
   const budgetText = bytes(fit.budget_bytes);
   if (host?.kind === 'discrete_gpu') {
     if (fit.level === 'tight' && fit.estimated_bytes > fit.budget_bytes) {

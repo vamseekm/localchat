@@ -12,10 +12,12 @@ use tokio::task::JoinHandle;
 
 use crate::{UnloadError, interface::WeightsTarget};
 
-/// Validates that `target.path` points to an existing GGUF file on disk.
+/// Validates that `target.path` (and optional `target.mmproj_path`) point to existing GGUF files
+/// on disk.
 ///
 /// # Errors
-/// Returns an error if the GGUF file does not exist or is not a regular file.
+/// Returns an error if the GGUF file or paired Vision projector file does not exist or is not a
+/// regular file.
 pub(crate) fn validate_target(target: &WeightsTarget) -> Result<()> {
     let WeightsFormat::Gguf = target.format;
     anyhow::ensure!(
@@ -23,6 +25,13 @@ pub(crate) fn validate_target(target: &WeightsTarget) -> Result<()> {
         "GGUF weights file does not exist: {}",
         target.path.display()
     );
+    if let Some(mmproj) = &target.mmproj_path {
+        anyhow::ensure!(
+            mmproj.is_file(),
+            "Vision projector file does not exist: {}",
+            mmproj.display()
+        );
+    }
     Ok(())
 }
 
@@ -131,31 +140,37 @@ impl<T: Send + Sync + 'static> WeightsLifecycle<T> {
     }
 
     /// Returns the current [`WeightHealthResponse`] using `describe` to extract the loaded display
-    /// name and optional trained context-length ceiling.
+    /// name, optional trained context-length ceiling, and vision support flag.
     ///
     /// # Panics
     /// Panics if the internal state mutex is poisoned.
-    pub fn status(&self, describe: impl FnOnce(&T) -> (&str, Option<u32>)) -> WeightHealthResponse {
+    pub fn status(
+        &self,
+        describe: impl FnOnce(&T) -> (&str, Option<u32>, bool),
+    ) -> WeightHealthResponse {
         match &self.core.lock().state {
             LifecycleState::Unloaded => WeightHealthResponse {
                 status: EngineStatus::Unloaded,
                 weights_name: "No weights loaded".to_string(),
                 error: Some("Download weights on the Weights page to run locally.".to_string()),
                 max_context_length: None,
+                supports_vision: false,
             },
             LifecycleState::Loading { weights_name } => WeightHealthResponse {
                 status: EngineStatus::Loading,
                 weights_name: weights_name.clone(),
                 error: Some("Loading weights...".to_string()),
                 max_context_length: None,
+                supports_vision: false,
             },
             LifecycleState::Ready(loaded) => {
-                let (weights_name, max_context_length) = describe(loaded);
+                let (weights_name, max_context_length, supports_vision) = describe(loaded);
                 WeightHealthResponse {
                     status: EngineStatus::Ready,
                     weights_name: weights_name.to_string(),
                     error: None,
                     max_context_length,
+                    supports_vision,
                 }
             }
             LifecycleState::Failed {
@@ -166,6 +181,7 @@ impl<T: Send + Sync + 'static> WeightsLifecycle<T> {
                 weights_name: weights_name.clone(),
                 error: Some(error.clone()),
                 max_context_length: None,
+                supports_vision: false,
             },
         }
     }

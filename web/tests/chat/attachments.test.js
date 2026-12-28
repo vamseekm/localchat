@@ -2,17 +2,22 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   MAX_ATTACHMENTS_PER_MESSAGE,
+  MAX_IMAGE_UPLOAD_BYTES,
   MAX_PDF_UPLOAD_BYTES,
   MAX_TEXT_UPLOAD_BYTES,
+  MAX_TOTAL_IMAGE_BYTES,
+  attachmentContentUrl,
   deleteStagedAttachment,
   formatAttachmentBytes,
   formatAttachmentMeta,
   getAttachmentDetail,
+  isImageFile,
+  normalizeAttachmentFile,
   uploadAttachment,
   validateClientFile
 } from '../../src/lib/chat/attachments.js';
 
-test('formats attachment bytes and metadata cleanly in plain English', () => {
+test('formats attachment bytes, image dimensions, and metadata cleanly in plain English', () => {
   assert.equal(formatAttachmentBytes(0), '0 B');
   assert.equal(formatAttachmentBytes(842), '842 B');
   assert.equal(formatAttachmentBytes(14_540), '14.2 KB');
@@ -30,20 +35,36 @@ test('formats attachment bytes and metadata cleanly in plain English', () => {
     formatAttachmentMeta({ size_bytes: 1_258_291, page_count: 8 }),
     '1.2 MB · 8 pages'
   );
+  assert.equal(
+    formatAttachmentMeta({ kind: 'image', size_bytes: 204_800, page_count: null, image_width: 1200, image_height: 800 }),
+    '1200 × 800 · 200 KB'
+  );
+  assert.equal(attachmentContentUrl('att/1'), '/api/attachments/att%2F1/content');
 });
 
-test('validates file count, extension allowlist, empty files, and format size limits', () => {
+test('validates file count, images, extension allowlist, empty files, and format size limits', () => {
   assert.equal(validateClientFile({ name: 'sales.csv', size: 128 }, 0), null);
   assert.equal(validateClientFile({ name: 'Makefile', size: 64 }, 0), null);
   assert.equal(validateClientFile({ name: '.gitignore', size: 32 }, 0), null);
   assert.equal(validateClientFile({ name: 'report.pdf', size: MAX_PDF_UPLOAD_BYTES }, 0), null);
+  assert.equal(validateClientFile({ name: 'diagram.png', size: MAX_IMAGE_UPLOAD_BYTES }, 0), null);
+  assert.equal(validateClientFile({ name: 'photo.jpg', size: 4096 }, 0), null);
+  assert.equal(validateClientFile({ name: 'chart.webp', size: 4096 }, 0), null);
+  assert.equal(validateClientFile({ name: 'clip.gif', size: 4096 }, 0), null);
+  assert.equal(validateClientFile({ name: '', type: 'image/png', size: 2048 }, 0), null);
+  assert.equal(isImageFile({ name: 'photo.JPG' }), true);
+  assert.equal(isImageFile({ name: '', type: 'image/webp' }), true);
+  assert.equal(isImageFile({ name: 'notes.md', type: 'text/markdown' }), false);
+
+  const pasted = normalizeAttachmentFile(new File([new Uint8Array([1, 2, 3])], '', { type: 'image/png' }));
+  assert.equal(pasted.name, 'pasted-image.png');
 
   assert.match(
     validateClientFile({ name: 'extra.txt', size: 10 }, MAX_ATTACHMENTS_PER_MESSAGE) ?? '',
     /at most 5 files/
   );
   assert.match(
-    validateClientFile({ name: 'photo.png', size: 1024 }, 0) ?? '',
+    validateClientFile({ name: 'archive.exe', size: 1024 }, 0) ?? '',
     /Unsupported file type/
   );
   assert.match(
@@ -57,6 +78,14 @@ test('validates file count, extension allowlist, empty files, and format size li
   assert.match(
     validateClientFile({ name: 'huge.pdf', size: MAX_PDF_UPLOAD_BYTES + 1 }, 0) ?? '',
     /10 MB/
+  );
+  assert.match(
+    validateClientFile({ name: 'huge.png', size: MAX_IMAGE_UPLOAD_BYTES + 1 }, 0) ?? '',
+    /10 MB/
+  );
+  assert.match(
+    validateClientFile({ name: 'third.png', size: 6 * 1024 * 1024 }, 2, MAX_TOTAL_IMAGE_BYTES - 4 * 1024 * 1024) ?? '',
+    /20 MB/
   );
 });
 

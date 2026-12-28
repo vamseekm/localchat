@@ -15,8 +15,9 @@ use axum::{
     routing::{MethodRouter, get, head},
 };
 use protocol::{
-    DownloadHubWeightRequest, HostMemory, HubWeightSort, LinkedLocalWeight, MemoryFitLevel,
-    MemoryKind, WeightDownloadState, WeightSource, WeightsFormat,
+    DownloadHubVisionRequest, DownloadHubWeightRequest, HostMemory, HubWeightSort,
+    LinkedLocalWeight, MemoryFitLevel, MemoryKind, WeightDownloadState, WeightSource,
+    WeightsFormat,
 };
 use tokio::net::TcpListener;
 use weights::{CatalogVariant, CatalogWeight, InspectedLocalWeight, WeightError, WeightStore};
@@ -746,6 +747,9 @@ async fn custom_hub_download_persists_across_restart_and_cleans_up_on_cancel_and
             size_bytes,
             quantization: Some(quant.to_string()),
             license: license.map(str::to_string),
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         }
     };
 
@@ -911,6 +915,9 @@ async fn custom_quantization_for_builtin_model_merges_into_same_model_group() {
             size_bytes: 590_057_728,
             quantization: Some("Q5_K_M".to_string()),
             license: Some("Apache 2.0".to_string()),
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         })
         .unwrap();
     wait_downloaded(&store, &custom_id, payload.len() as u64).await;
@@ -1654,6 +1661,9 @@ async fn custom_single_file_xet_download_survives_restart_and_resumes_without_cl
             size_bytes: payload.len() as u64,
             quantization: Some("Q8_0".to_string()),
             license: Some("apache-2.0".to_string()),
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         })
         .unwrap();
 
@@ -2050,6 +2060,9 @@ async fn download_queue_persists_and_auto_resumes_after_restart_without_unpausin
             size_bytes: payload_c.len() as u64,
             quantization: Some("Q4_K_M".to_string()),
             license: None,
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         })
         .unwrap();
     let c_sidecar = blob_path(
@@ -2072,6 +2085,9 @@ async fn download_queue_persists_and_auto_resumes_after_restart_without_unpausin
             size_bytes: payload_a.len() as u64,
             quantization: Some("Q8_0".to_string()),
             license: Some("apache-2.0".to_string()),
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         })
         .unwrap();
     let id_b = store
@@ -2082,6 +2098,9 @@ async fn download_queue_persists_and_auto_resumes_after_restart_without_unpausin
             size_bytes: payload_b.len() as u64,
             quantization: Some("Q4_K_M".to_string()),
             license: Some("mit".to_string()),
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         })
         .unwrap();
     let a_sidecar = blob_path(
@@ -2587,7 +2606,7 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
     let single_path = external.join("Qwen3-8B-Q4_K_M.gguf");
     write_fake_gguf(&single_path, 3, 4096);
     let quoted = format!("  '{}'  ", single_path.display());
-    let inspected: InspectedLocalWeight = store.inspect_local_weight(&quoted).unwrap();
+    let inspected: InspectedLocalWeight = store.inspect_local_weight(&quoted, None).unwrap();
     assert_eq!(inspected.name, "Qwen3 8B");
     assert_eq!(inspected.quantization, "Q4_K_M");
     assert_eq!(inspected.files, vec!["Qwen3-8B-Q4_K_M.gguf"]);
@@ -2604,7 +2623,7 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
     let quant_only_path = quant_only_dir.join("UD-Q4_K_XL.gguf");
     write_fake_gguf(&quant_only_path, 2, 2048);
     let inspected_v2 = store
-        .inspect_local_weight(quant_only_path.to_str().unwrap())
+        .inspect_local_weight(quant_only_path.to_str().unwrap(), None)
         .unwrap();
     assert_eq!(inspected_v2.name, "Qwen3 30B A3B");
     assert_eq!(inspected_v2.quantization, "UD-Q4_K_XL");
@@ -2619,7 +2638,7 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
     write_fake_gguf(&shard2, 3, 2000);
     write_fake_gguf(&shard3, 3, 3000);
     let split_info = store
-        .inspect_local_weight(shard2.to_str().unwrap())
+        .inspect_local_weight(shard2.to_str().unwrap(), None)
         .unwrap();
     assert_eq!(split_info.name, "Qwen4 35B A3B");
     assert_eq!(split_info.quantization, "Q4_K");
@@ -2646,7 +2665,7 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
     write_fake_gguf(&inc1, 3, 1000);
     write_fake_gguf(&inc2, 3, 1000);
     assert!(matches!(
-        store.inspect_local_weight(inc1.to_str().unwrap()),
+        store.inspect_local_weight(inc1.to_str().unwrap(), None),
         Err(WeightError::InvalidInput(_))
     ));
 
@@ -2654,7 +2673,7 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
     let inc3 = incomplete_dir.join("Demo-Q4_K-00003-of-00003.gguf");
     std::fs::write(&inc3, vec![b'X'; 64]).unwrap();
     assert!(matches!(
-        store.inspect_local_weight(inc1.to_str().unwrap()),
+        store.inspect_local_weight(inc1.to_str().unwrap(), None),
         Err(WeightError::InvalidInput(_))
     ));
 
@@ -2662,53 +2681,53 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
     let too_many = external.join("Huge-Q4_K-00001-of-00065.gguf");
     write_fake_gguf(&too_many, 3, 1024);
     assert!(matches!(
-        store.inspect_local_weight(too_many.to_str().unwrap()),
+        store.inspect_local_weight(too_many.to_str().unwrap(), None),
         Err(WeightError::InvalidInput(_))
     ));
 
     // 4. Rejects missing file, relative path, ~user, directory, truncated, bad magic, bad version, and auxiliary GGUFs.
     assert!(matches!(
-        store.inspect_local_weight(external.join("does-not-exist.gguf").to_str().unwrap()),
+        store.inspect_local_weight(external.join("does-not-exist.gguf").to_str().unwrap(), None),
         Err(WeightError::NotFound(_))
     ));
     assert!(matches!(
-        store.inspect_local_weight("~/definitely-missing-lch-47-local-weight.gguf"),
+        store.inspect_local_weight("~/definitely-missing-lch-47-local-weight.gguf", None),
         Err(WeightError::NotFound(_))
     ));
     assert!(matches!(
-        store.inspect_local_weight("~otheruser/model.gguf"),
+        store.inspect_local_weight("~otheruser/model.gguf", None),
         Err(WeightError::InvalidInput(_))
     ));
     assert!(matches!(
-        store.inspect_local_weight("relative/model.gguf"),
+        store.inspect_local_weight("relative/model.gguf", None),
         Err(WeightError::InvalidInput(_))
     ));
 
     let fake_dir = external.join("folder.gguf");
     std::fs::create_dir_all(&fake_dir).unwrap();
     assert!(matches!(
-        store.inspect_local_weight(fake_dir.to_str().unwrap()),
+        store.inspect_local_weight(fake_dir.to_str().unwrap(), None),
         Err(WeightError::InvalidInput(_))
     ));
 
     let tiny = external.join("tiny-Q4_K_M.gguf");
     write_fake_gguf(&tiny, 3, 16);
     assert!(matches!(
-        store.inspect_local_weight(tiny.to_str().unwrap()),
+        store.inspect_local_weight(tiny.to_str().unwrap(), None),
         Err(WeightError::InvalidInput(_))
     ));
 
     let bad_magic = external.join("bad-magic-Q4_K_M.gguf");
     std::fs::write(&bad_magic, vec![b'N'; 64]).unwrap();
     assert!(matches!(
-        store.inspect_local_weight(bad_magic.to_str().unwrap()),
+        store.inspect_local_weight(bad_magic.to_str().unwrap(), None),
         Err(WeightError::InvalidInput(_))
     ));
 
     let bad_ver = external.join("v1-Q4_K_M.gguf");
     write_fake_gguf(&bad_ver, 1, 64);
     assert!(matches!(
-        store.inspect_local_weight(bad_ver.to_str().unwrap()),
+        store.inspect_local_weight(bad_ver.to_str().unwrap(), None),
         Err(WeightError::InvalidInput(_))
     ));
 
@@ -2722,7 +2741,7 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
         write_fake_gguf(&aux_path, 3, 64);
         assert!(
             matches!(
-                store.inspect_local_weight(aux_path.to_str().unwrap()),
+                store.inspect_local_weight(aux_path.to_str().unwrap(), None),
                 Err(WeightError::InvalidInput(_))
             ),
             "expected auxiliary GGUF `{aux_name}` to be rejected"
@@ -2733,7 +2752,7 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
     let inside_cache = cache_dir.join("models--demo--m/snapshots/rev/Demo-Q4_K_M.gguf");
     write_fake_gguf(&inside_cache, 3, 1024);
     assert!(matches!(
-        store.inspect_local_weight(inside_cache.to_str().unwrap()),
+        store.inspect_local_weight(inside_cache.to_str().unwrap(), None),
         Err(WeightError::Conflict(_))
     ));
 
@@ -2747,7 +2766,7 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
         let leaf_link = external.join("Symlink-Model-Q6_K.gguf");
         symlink(&blob_target, &leaf_link).unwrap();
         let sym_info = store
-            .inspect_local_weight(leaf_link.to_str().unwrap())
+            .inspect_local_weight(leaf_link.to_str().unwrap(), None)
             .unwrap();
         assert_eq!(sym_info.name, "Symlink Model");
         assert_eq!(sym_info.quantization, "Q6_K");
@@ -2760,14 +2779,14 @@ fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_input
         let escape_into_cache = external.join("Cache-Escape-Q4_K_M.gguf");
         symlink(&inside_cache, &escape_into_cache).unwrap();
         assert!(matches!(
-            store.inspect_local_weight(escape_into_cache.to_str().unwrap()),
+            store.inspect_local_weight(escape_into_cache.to_str().unwrap(), None),
             Err(WeightError::Conflict(_))
         ));
 
         let dangling = external.join("Dangling-Q4_K_M.gguf");
         symlink(external.join("missing-target.gguf"), &dangling).unwrap();
         assert!(matches!(
-            store.inspect_local_weight(dangling.to_str().unwrap()),
+            store.inspect_local_weight(dangling.to_str().unwrap(), None),
             Err(WeightError::InvalidInput(_))
         ));
     }
@@ -2794,7 +2813,7 @@ async fn linked_local_weights_snapshot_live_resolve_guard_mutations_and_never_de
     );
 
     let inspected = store
-        .inspect_local_weight(shard1.to_str().unwrap())
+        .inspect_local_weight(shard1.to_str().unwrap(), None)
         .unwrap();
     let linked = LinkedLocalWeight {
         id: "local--test-1".to_string(),
@@ -2805,6 +2824,8 @@ async fn linked_local_weights_snapshot_live_resolve_guard_mutations_and_never_de
         size_bytes: inspected.size_bytes,
         active_label: "Local Mix · Q4_K · Local".to_string(),
         created_at: 100,
+        mmproj_path: None,
+        mmproj_size_bytes: None,
     };
     store.load_linked_weights(vec![linked.clone()]);
     assert_eq!(store.linked_local(&linked.id), Some(linked.clone()));
@@ -2946,4 +2967,321 @@ fn memory_fit_scales_with_configured_context_length_and_kv_cache_quant() {
         .fit
         .unwrap();
     assert!(ctx32k_q4.kv_overhead_bytes < ctx32k_q8.kv_overhead_bytes);
+}
+
+/// Writes a GGUF v3 file with string and bool metadata KVs to test Vision projector header checks.
+fn write_gguf_with_kv(path: &Path, kvs: &[(&str, Result<&str, bool>)], min_len: usize) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes()); // tensor count
+    bytes.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+    for (key, val) in kvs {
+        bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(key.as_bytes());
+        match val {
+            Ok(s) => {
+                bytes.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+                bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                bytes.extend_from_slice(s.as_bytes());
+            }
+            Err(flag) => {
+                bytes.extend_from_slice(&7u32.to_le_bytes()); // GGUF_TYPE_BOOL
+                bytes.push(u8::from(*flag));
+            }
+        }
+    }
+    if bytes.len() < min_len {
+        bytes.resize(min_len, 0);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn hub_vision_sidecars_queue_pair_prioritize_f16_guard_active_and_cleanup_orphans() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let chat_q4 = b"vl-chat-q4-bytes".to_vec();
+    let chat_q8 = b"vl-chat-q8-bytes".to_vec();
+    let mmproj_bf16 = b"vl-mmproj-bf16-bytes-padded".to_vec();
+    let mmproj_f16 = b"vl-mmproj-f16-bytes".to_vec();
+
+    let mock_hf = spawn_routes([
+        (
+            "/custom/VL-4B-GGUF/resolve/main/VL-4B-Q4_K_M.gguf",
+            static_file_route("vl-q4-etag", chat_q4.clone()),
+        ),
+        (
+            "/custom/VL-4B-GGUF/resolve/main/VL-4B-Q8_0.gguf",
+            static_file_route("vl-q8-etag", chat_q8.clone()),
+        ),
+        (
+            "/custom/VL-4B-GGUF/resolve/main/mmproj-BF16.gguf",
+            static_file_route("vl-mm-bf16-etag", mmproj_bf16.clone()),
+        ),
+        (
+            "/custom/VL-4B-GGUF/resolve/main/mmproj-F16.gguf",
+            static_file_route("vl-mm-f16-etag", mmproj_f16.clone()),
+        ),
+    ])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let host = HostMemory {
+        kind: MemoryKind::Unified,
+        total_ram_bytes: 36 * GIB,
+        gpu_memory_bytes: Some(27 * GIB),
+        usable_bytes: 27 * GIB,
+    };
+    let store = Arc::new(
+        WeightStore::new(cache_dir.path().to_path_buf(), vec![])
+            .with_endpoint(Some(mock_hf))
+            .with_host_memory(Some(host)),
+    );
+
+    // 1. Downloading chat weight with optional vision_files queues Vision BF16 directly behind it.
+    let q4_id = store
+        .start_hub_download(&DownloadHubWeightRequest {
+            repo: "custom/VL-4B-GGUF".to_string(),
+            display_name: Some("VL 4B".to_string()),
+            files: vec!["VL-4B-Q4_K_M.gguf".to_string()],
+            size_bytes: chat_q4.len() as u64,
+            quantization: Some("Q4_K_M".to_string()),
+            license: Some("apache-2.0".to_string()),
+            vision_files: Some(vec!["mmproj-BF16.gguf".to_string()]),
+            vision_size_bytes: Some(mmproj_bf16.len() as u64),
+            vision_quantization: Some("BF16".to_string()),
+        })
+        .unwrap();
+
+    wait_downloaded(&store, &q4_id, chat_q4.len() as u64).await;
+    wait_until("Vision BF16 sidecar should finish downloading", || {
+        let snap = store.snapshot("");
+        snap.vision_sidecars.iter().any(|v| {
+            v.quantization == "BF16" && matches!(v.download, WeightDownloadState::Downloaded { .. })
+        })
+    })
+    .await;
+
+    let snap_bf16 = store.snapshot("");
+    // Vision sidecar stays isolated in vision_sidecars and never adds a separate chat weight row.
+    assert_eq!(snap_bf16.weights.len(), 1);
+    assert_eq!(snap_bf16.weights[0].variants.len(), 1);
+    let q4_var = find_variant(&snap_bf16, &q4_id).unwrap();
+    assert!(q4_var.supports_vision);
+    assert_eq!(q4_var.vision_quantization.as_deref(), Some("BF16"));
+    assert_eq!(q4_var.vision_size_bytes, Some(mmproj_bf16.len() as u64));
+    let fit = q4_var.fit.unwrap();
+    assert_eq!(fit.vision_bytes, mmproj_bf16.len() as u64);
+    assert_eq!(
+        fit.estimated_bytes,
+        fit.weights_bytes + fit.vision_bytes + fit.kv_overhead_bytes
+    );
+
+    let bf16_id = snap_bf16.vision_sidecars[0].id.clone();
+    assert!(bf16_id.starts_with("hf-mmproj--"));
+    // Vision sidecars cannot be loaded alone.
+    assert!(matches!(
+        store.resolve_loadable(&bf16_id),
+        Err(WeightError::Conflict(_))
+    ));
+
+    // 2. Standalone Vision F16 download takes pairing priority over BF16 (`F16 > BF16 > Q8_0 > F32`).
+    let f16_id = store
+        .start_hub_vision_download(&DownloadHubVisionRequest {
+            repo: "custom/VL-4B-GGUF".to_string(),
+            display_name: Some("VL 4B".to_string()),
+            files: vec!["mmproj-F16.gguf".to_string()],
+            size_bytes: mmproj_f16.len() as u64,
+            quantization: Some("F16".to_string()),
+        })
+        .unwrap();
+    wait_until("Vision F16 sidecar should finish downloading", || {
+        let snap = store.snapshot("");
+        snap.vision_sidecars
+            .iter()
+            .any(|v| v.id == f16_id && matches!(v.download, WeightDownloadState::Downloaded { .. }))
+    })
+    .await;
+
+    let resolved = store.resolve_loadable(&q4_id).unwrap();
+    assert!(
+        resolved
+            .mmproj_path
+            .as_ref()
+            .is_some_and(|p| p.ends_with("mmproj-F16.gguf")),
+        "expected F16 mmproj to win over BF16, got {:?}",
+        resolved.mmproj_path
+    );
+
+    // 3. Deleting a Vision sidecar is blocked while any paired chat weight from that repo is active.
+    let active_snap = store.snapshot(&resolved.name);
+    assert!(
+        active_snap
+            .vision_sidecars
+            .iter()
+            .all(|sidecar| sidecar.in_use)
+    );
+    assert!(matches!(
+        store.delete(&f16_id, &resolved.name),
+        Err(WeightError::Conflict(_))
+    ));
+
+    // 4. Download sibling Q8_0 quant: deleting Q4_K_M preserves Vision sidecars while Q8_0 remains,
+    //    then deleting the last chat weight (Q8_0) auto-cleans orphaned repo Vision sidecars.
+    let q8_id = store
+        .start_hub_download(&DownloadHubWeightRequest {
+            repo: "custom/VL-4B-GGUF".to_string(),
+            display_name: Some("VL 4B".to_string()),
+            files: vec!["VL-4B-Q8_0.gguf".to_string()],
+            size_bytes: chat_q8.len() as u64,
+            quantization: Some("Q8_0".to_string()),
+            license: None,
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
+        })
+        .unwrap();
+    wait_downloaded(&store, &q8_id, chat_q8.len() as u64).await;
+
+    store.delete(&q4_id, "").unwrap();
+    let after_q4_delete = store.snapshot("");
+    assert_eq!(after_q4_delete.vision_sidecars.len(), 2);
+    assert!(
+        find_variant(&after_q4_delete, &q8_id)
+            .unwrap()
+            .supports_vision
+    );
+
+    store.delete(&q8_id, "").unwrap();
+    let after_last_delete = store.snapshot("");
+    assert!(after_last_delete.weights.is_empty());
+    assert!(
+        after_last_delete.vision_sidecars.is_empty(),
+        "orphaned Vision sidecars must auto-clean when deleting last chat weight in repo"
+    );
+}
+
+#[test]
+fn local_mmproj_gguf_validation_additive_fit_and_missing_detection() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("hf-cache");
+    let external = tmp.path().join("external");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+
+    let model_path = external.join("Local-VL-Q4_K_M.gguf");
+    write_gguf_with_kv(
+        &model_path,
+        &[("general.architecture", Ok("qwen2vl"))],
+        4096,
+    );
+
+    let valid_clip = external.join("mmproj-F16.gguf");
+    write_gguf_with_kv(
+        &valid_clip,
+        &[
+            ("general.architecture", Ok("clip")),
+            ("clip.has_vision_encoder", Err(true)),
+        ],
+        2048,
+    );
+
+    let audio_only_clip = external.join("mmproj-audio-F16.gguf");
+    write_gguf_with_kv(
+        &audio_only_clip,
+        &[
+            ("general.architecture", Ok("clip")),
+            ("clip.has_vision_encoder", Err(false)),
+        ],
+        2048,
+    );
+
+    let plain_chat = external.join("not-a-mmproj.gguf");
+    write_gguf_with_kv(&plain_chat, &[("general.architecture", Ok("llama"))], 2048);
+
+    let store = WeightStore::new(cache_dir, vec![]).with_host_memory(Some(HostMemory {
+        kind: MemoryKind::Unified,
+        total_ram_bytes: 36 * GIB,
+        gpu_memory_bytes: Some(27 * GIB),
+        usable_bytes: 27 * GIB,
+    }));
+
+    // Rejects same file, non-vision chat GGUF, and clip.has_vision_encoder=false.
+    assert!(matches!(
+        store.inspect_local_weight(
+            model_path.to_str().unwrap(),
+            Some(model_path.to_str().unwrap())
+        ),
+        Err(WeightError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.inspect_local_weight(
+            model_path.to_str().unwrap(),
+            Some(plain_chat.to_str().unwrap())
+        ),
+        Err(WeightError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.inspect_local_weight(
+            model_path.to_str().unwrap(),
+            Some(audio_only_clip.to_str().unwrap())
+        ),
+        Err(WeightError::InvalidInput(_))
+    ));
+
+    // Accepts valid clip Vision projector and computes additive MemoryFit.
+    let inspected = store
+        .inspect_local_weight(
+            model_path.to_str().unwrap(),
+            Some(valid_clip.to_str().unwrap()),
+        )
+        .unwrap();
+    assert_eq!(inspected.mmproj_size_bytes, Some(2048));
+    assert!(inspected.mmproj_path.is_some());
+
+    let linked = LinkedLocalWeight {
+        id: "local--vl-1".to_string(),
+        name: inspected.name,
+        quantization: inspected.quantization,
+        entry_path: inspected.entry_path,
+        files: inspected.files,
+        size_bytes: inspected.size_bytes,
+        active_label: "Local VL · Q4_K_M · Local".to_string(),
+        created_at: 100,
+        mmproj_path: inspected.mmproj_path,
+        mmproj_size_bytes: inspected.mmproj_size_bytes,
+    };
+    store.register_linked_weight(linked.clone());
+
+    let snap = store.snapshot("");
+    let var = find_variant(&snap, &linked.id).unwrap();
+    assert!(var.supports_vision);
+    assert!(!var.vision_missing);
+    assert_eq!(var.vision_size_bytes, Some(2048));
+    let fit = var.fit.unwrap();
+    assert_eq!(fit.vision_bytes, 2048);
+    assert_eq!(
+        fit.estimated_bytes,
+        fit.weights_bytes + fit.vision_bytes + fit.kv_overhead_bytes
+    );
+    let resolved = store.resolve_loadable(&linked.id).unwrap();
+    assert_eq!(
+        resolved.mmproj_path,
+        linked.mmproj_path.as_deref().map(PathBuf::from)
+    );
+
+    // Removing the local mmproj file flags vision_missing and blocks load cleanly.
+    std::fs::remove_file(&valid_clip).unwrap();
+    let missing_snap = store.snapshot("");
+    let missing_var = find_variant(&missing_snap, &linked.id).unwrap();
+    assert!(!missing_var.supports_vision);
+    assert!(missing_var.vision_missing);
+    assert!(matches!(
+        store.resolve_loadable(&linked.id),
+        Err(WeightError::Conflict(_))
+    ));
 }

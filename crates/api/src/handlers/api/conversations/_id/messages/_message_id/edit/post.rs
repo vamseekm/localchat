@@ -94,6 +94,26 @@ pub(crate) async fn handle(
             "must provide a message or at least one attachment",
         ));
     }
+    // Hold a turn activity lease across optional idle auto-reload, vision checks, and the SSE stream.
+    let turn_guard = state.engine.acquire_activity_guard();
+    let edited_turn_has_images = target_attachments
+        .iter()
+        .any(|att| att.summary.kind.is_image());
+    if edited_turn_has_images {
+        if let Err(message) = state
+            .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
+            .await
+        {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
+        }
+        state.ensure_vision_supported()?;
+    } else if let Err(message) = state
+        .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
+        .await
+    {
+        return Ok(single_error_sse(message));
+    }
+
     let all_attachments = state.storage.load_conversation_attachments(&id).await?;
 
     // Resolve the effective per-conversation system prompt atomically before streaming.
@@ -103,11 +123,13 @@ pub(crate) async fn handle(
         .resolve_conversation_system_prompt(&id)
         .await?;
 
+    let supports_vision = state.engine.status().supports_vision;
     let (prompt_messages, mounted) = assemble_turn_context(
         &conversation.messages[..target_idx],
         &all_attachments,
         Some((&user_content, &target_attachments)),
         params.context_length,
+        supports_vision,
     );
     append_sandbox_system_note(
         &mut params.system_prompt,
@@ -115,15 +137,6 @@ pub(crate) async fn handle(
         &mounted,
     );
     let sandbox_files = to_sandbox_files(&mounted);
-
-    // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
-    let turn_guard = state.engine.acquire_activity_guard();
-    if let Err(message) = state
-        .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
-        .await
-    {
-        return Ok(single_error_sse(message));
-    }
 
     // Start streaming and commit soft-delete + edited turn + reply atomically only on flush.
     let weights_name = state

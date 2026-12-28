@@ -21,8 +21,10 @@ pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     ValidatedJson(request): ValidatedJson<LinkLocalWeightRequest>,
 ) -> Result<(StatusCode, Json<WeightsResponse>), ApiError> {
-    // Inspect and verify the external GGUF file (and split shards) on disk before writing to DB.
-    let inspected = state.weights.inspect_local_weight(&request.path)?;
+    // Inspect and verify the external GGUF file (plus optional Vision projector) on disk first.
+    let inspected = state
+        .weights
+        .inspect_local_weight(&request.path, request.mmproj_path.as_deref())?;
 
     // Persist the verified link atomically under SQLite's active-path unique index.
     let linked = state
@@ -33,6 +35,8 @@ pub(crate) async fn handle(
             entry_path: inspected.entry_path,
             files: inspected.files,
             size_bytes: inspected.size_bytes,
+            mmproj_path: inspected.mmproj_path,
+            mmproj_size_bytes: inspected.mmproj_size_bytes,
         })
         .await?;
 

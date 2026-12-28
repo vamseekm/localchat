@@ -10,7 +10,7 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use inference::{InferenceEngine, LlamaCppEngine};
-use protocol::ATTACHMENT_MAX_PDF_UPLOAD_BYTES;
+use protocol::{ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES, ATTACHMENT_MAX_PDF_UPLOAD_BYTES};
 use sandbox::{MontySandbox, SandboxRunner};
 use storage::Storage;
 use tools::ToolRegistry;
@@ -103,7 +103,8 @@ impl ApiServer {
             ));
 
         // Wire all `/api/*` and `/v1/*` routes against the shared application state.
-        let attachment_body_limit = ATTACHMENT_MAX_PDF_UPLOAD_BYTES + 64 * 1024;
+        let attachment_body_limit =
+            ATTACHMENT_MAX_PDF_UPLOAD_BYTES.max(ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES) + 64 * 1024;
         let router = Router::new()
             .route("/api/health", get(api::health::get::handle))
             .route(
@@ -115,6 +116,10 @@ impl ApiServer {
                 "/api/attachments/{id}",
                 get(api::attachments::_id::get::handle)
                     .delete(api::attachments::_id::delete::handle),
+            )
+            .route(
+                "/api/attachments/{id}/content",
+                get(api::attachments::_id::content::get::handle),
             )
             .route("/api/chat", post(api::chat::post::handle))
             .route("/api/sandbox/run", post(api::sandbox::run::post::handle))
@@ -134,6 +139,10 @@ impl ApiServer {
             .route(
                 "/api/weights/download",
                 post(api::weights::download::post::handle),
+            )
+            .route(
+                "/api/weights/vision/download",
+                post(api::weights::vision::download::post::handle),
             )
             .route(
                 "/api/weights/local",

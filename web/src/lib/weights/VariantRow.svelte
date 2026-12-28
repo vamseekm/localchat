@@ -2,15 +2,23 @@
 <script lang="ts">
   import { act, hostMemory, pending } from './monitor';
   import { bytes, fitLabel, fitSummary, localRowMeta, transferProgress } from './format';
-  import type { Variant, HubRepo, Action } from './types';
+  import type { Variant, HubRepo, Action, VisionDownloadOption } from './types';
 
   let {
     row,
     modelName = '',
     hubRepo,
+    visionOption = null,
     mode = 'local',
     showFit = false
-  }: { row: Variant; modelName?: string; hubRepo?: HubRepo; mode?: 'local' | 'hub'; showFit?: boolean } = $props();
+  }: {
+    row: Variant;
+    modelName?: string;
+    hubRepo?: HubRepo;
+    visionOption?: VisionDownloadOption | null;
+    mode?: 'local' | 'hub';
+    showFit?: boolean;
+  } = $props();
 
   let transfer = $derived(row.download);
   let progress = $derived(
@@ -21,10 +29,22 @@
       : null
   );
   let percent = $derived(progress ? Math.round(progress.ratio * 100) : 0);
-  let size = $derived(mode === 'local' && transfer.state === 'downloaded' ? transfer.size_bytes : row.size_bytes);
+  let baseSize = $derived(mode === 'local' && transfer.state === 'downloaded' ? transfer.size_bytes : row.size_bytes);
+  let pairedVisionSize = $derived(
+    mode === 'local' && row.supports_vision && (row.vision_size_bytes ?? 0) > 0 ? row.vision_size_bytes! : 0
+  );
+  let size = $derived(baseSize + pairedVisionSize);
+  let sizeTitle = $derived(
+    pairedVisionSize > 0 ? `${bytes(baseSize)} weights + ${bytes(pairedVisionSize)} Vision` : undefined
+  );
   let isLocal = $derived(row.source === 'local');
   let isMissing = $derived(transfer.state === 'missing');
   let metaText = $derived(localRowMeta(row));
+  let metaTitle = $derived(
+    isLocal
+      ? [row.local_path, row.vision_path].filter(Boolean).join('\n') || undefined
+      : undefined
+  );
   let fit = $derived(row.fit ?? null);
   let tooLarge = $derived(fit?.level === 'too_large');
   let fitText = $derived(fit ? fitLabel(fit) : '');
@@ -50,7 +70,7 @@
     class:primary
     class:quiet={mode === 'hub' && !primary}
     disabled={!!$pending[row.id]}
-    onclick={() => act(action, row, hubRepo)}
+    onclick={() => act(action, row, hubRepo, action === 'download' ? visionOption : null)}
   >
     {$pending[row.id] === action ? pendingLabel(action) : label}
   </button>
@@ -100,9 +120,9 @@
     {:else}
       <div class="label">
         <strong class="model-name">{modelName}</strong>
-        <span class="meta" title={isLocal ? (row.local_path ?? undefined) : undefined}>{metaText}</span>
+        <span class="meta" title={metaTitle}>{metaText}</span>
       </div>
-      <span class="size">{bytes(size)}</span>
+      <span class="size" title={sizeTitle}>{bytes(size)}</span>
       {#if hasFitCol}
         <span class="fit-col">{@render fitIndicator()}</span>
       {/if}
@@ -330,5 +350,11 @@
     .label { flex-wrap: wrap; gap: 2px 8px; }
     .hub-info { grid-column: 1 / -1; }
     .actions { grid-column: 1 / -1; justify-content: flex-start; }
+  }
+  @media (pointer: coarse) {
+    .actions button {
+      min-height: 40px;
+      padding: 0 14px;
+    }
   }
 </style>

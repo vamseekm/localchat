@@ -220,6 +220,7 @@ pub(crate) fn build_inference_inputs(
             OpenAiChatRole::User => {
                 messages.push(InferenceMessage::User {
                     content: content_text.unwrap_or_default(),
+                    images: Vec::new(),
                 });
             }
             OpenAiChatRole::Assistant => {

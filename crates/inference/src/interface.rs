@@ -20,6 +20,8 @@ pub struct WeightsTarget {
     pub format: WeightsFormat,
     /// Single `.gguf` file path for [`WeightsFormat::Gguf`].
     pub path: PathBuf,
+    /// Optional paired Vision (`mmproj`) projector `.gguf` path.
+    pub mmproj_path: Option<PathBuf>,
 }
 
 /// Minimal inference interface used by `crates/api`.

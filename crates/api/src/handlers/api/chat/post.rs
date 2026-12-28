@@ -6,7 +6,10 @@ use axum::{
     response::{Response, sse::Event},
 };
 use futures::StreamExt;
-use protocol::{ChatRequest, DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_WEB_SEARCH, GenerationParams};
+use protocol::{
+    ChatRequest, DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_WEB_SEARCH, GenerationParams,
+    InferenceMessage,
+};
 
 use crate::{
     sse::{single_error_sse, sse_response, to_axum_event},
@@ -58,8 +61,13 @@ pub(crate) async fn handle(
         return single_error_sse(message);
     }
 
+    let messages: Vec<InferenceMessage> = req
+        .messages
+        .into_iter()
+        .map(InferenceMessage::from)
+        .collect();
     match state.start_chat_stream(
-        req.messages,
+        messages,
         params,
         enable_web_search,
         enable_python,

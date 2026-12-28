@@ -864,11 +864,16 @@ pub(crate) fn partition_gguf_entries(
                     })
                     .insert(index, total, path, size);
             } else {
+                let files = vec![path.clone()];
+                let (weight_id, quantization) = vision_aux_metadata(role, repo, &files);
                 auxiliary.push(HubAuxiliaryFile {
-                    path: path.clone(),
+                    path,
                     role,
                     size_bytes: size,
-                    files: vec![path],
+                    files,
+                    weight_id,
+                    quantization,
+                    download: None,
                 });
             }
             continue;
@@ -907,11 +912,15 @@ pub(crate) fn partition_gguf_entries(
         if let Some((files, size_bytes)) = group.finalize()
             && let Some(first) = files.first()
         {
+            let (weight_id, quantization) = vision_aux_metadata(role, repo, &files);
             auxiliary.push(HubAuxiliaryFile {
                 path: first.clone(),
                 role,
                 size_bytes,
                 files,
+                weight_id,
+                quantization,
+                download: None,
             });
         }
     }
@@ -927,6 +936,15 @@ pub(crate) fn partition_gguf_entries(
     auxiliary.sort_by(|a, b| {
         a.role
             .cmp(&b.role)
+            .then_with(|| {
+                if a.role == HubAuxiliaryRole::Vision && b.role == HubAuxiliaryRole::Vision {
+                    vision_precision_rank(a.quantization.as_deref().unwrap_or("")).cmp(
+                        &vision_precision_rank(b.quantization.as_deref().unwrap_or("")),
+                    )
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
             .then_with(|| a.size_bytes.cmp(&b.size_bytes))
             .then_with(|| a.path.cmp(&b.path))
     });
@@ -934,13 +952,31 @@ pub(crate) fn partition_gguf_entries(
     RepoGgufPartition { weights, auxiliary }
 }
 
-/// Returns loadable GGUF entries for local cache discovery, excluding all classified auxiliary
-/// sidecars (`draft`, `vision`, `calibration`, `adapter`).
-pub(crate) fn group_gguf_entries(
-    raw_files: Vec<(String, u64)>,
+/// Computes `(weight_id, quantization)` metadata for [`HubAuxiliaryRole::Vision`] entries.
+fn vision_aux_metadata(
+    role: HubAuxiliaryRole,
     repo: Option<&str>,
-) -> Vec<GroupedGguf> {
-    partition_gguf_entries(raw_files, repo).weights
+    files: &[String],
+) -> (Option<String>, Option<String>) {
+    if role != HubAuxiliaryRole::Vision {
+        return (None, None);
+    }
+    let quant = files
+        .first()
+        .map_or_else(|| "GGUF".to_string(), |first| extract_quantization(first));
+    let weight_id = repo.map(|r| deterministic_vision_id(r, files, &quant));
+    (weight_id, Some(quant))
+}
+
+/// Returns the default Vision (`mmproj`) pairing priority (`F16 > BF16 > Q8_0 > F32 > other`).
+pub(crate) fn vision_precision_rank(quantization: &str) -> u8 {
+    match quantization.trim().to_ascii_uppercase().as_str() {
+        "F16" | "FP16" => 0,
+        "BF16" => 1,
+        "Q8_0" => 2,
+        "F32" | "FP32" => 3,
+        _ => 4,
+    }
 }
 
 /// Disambiguates loadable entries within a repository that share an extracted precision label
@@ -1098,8 +1134,8 @@ pub(crate) fn extract_quantization(path: &str) -> String {
         .next()
         .unwrap_or(&stem_without_shard);
 
-    // Check hyphen-delimited tokens first (handling `UD-<quant>`), then dot-delimited names.
-    for sep in ['-', '.'] {
+    // Check hyphen-delimited tokens first (handling `UD-<quant>`), then dot- and underscore-delimited names.
+    for sep in ['-', '.', '_'] {
         let parts: Vec<&str> = filename_stem.split(sep).collect();
         if let Some(found) = find_precision_in_tokens(&parts) {
             return found;
@@ -1178,6 +1214,17 @@ pub(crate) fn ascii_slug(text: &str, max_len: usize) -> String {
 /// Derives a deterministic, URL-safe custom weights ID (`hf--<slug>--<hash8>`) from `(repo, files)`
 /// so custom downloads stay stable across app restarts and startup auto-restore.
 pub(crate) fn deterministic_weight_id(repo: &str, files: &[String], quantization: &str) -> String {
+    deterministic_hf_id("hf", repo, files, quantization)
+}
+
+/// Derives a deterministic, URL-safe Vision sidecar ID (`hf-mmproj--<slug>--<hash8>`) from
+/// `(repo, files)` so repo-scoped `mmproj` downloads stay stable across restarts.
+pub(crate) fn deterministic_vision_id(repo: &str, files: &[String], quantization: &str) -> String {
+    deterministic_hf_id("hf-mmproj", repo, files, quantization)
+}
+
+/// Computes a deterministic FNV-1a-hashed identifier `<prefix>--<slug>--<hash8>` for `(repo, files)`.
+fn deterministic_hf_id(prefix: &str, repo: &str, files: &[String], quantization: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &byte in bytes {
@@ -1191,7 +1238,7 @@ pub(crate) fn deterministic_weight_id(repo: &str, files: &[String], quantization
     }
 
     let slug = ascii_slug(&format!("{repo}-{quantization}"), 48);
-    format!("hf--{slug}--{:08x}", (hash ^ (hash >> 32)) as u32)
+    format!("{prefix}--{slug}--{:08x}", (hash ^ (hash >> 32)) as u32)
 }
 
 /// Returns the trimmed string slice when `value` is present and non-empty.

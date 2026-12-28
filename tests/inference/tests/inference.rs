@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use inference::{
-    ChatSession, ChatStep, ContextPoolConfig, ContextWindow, InferenceEngine, LlamaCppEngine,
-    PartialCheckpointStore, PrefixCacheTracker, UnloadError, WeightsLifecycle, WeightsTarget,
+    CachedPrefixUnit, ChatSession, ChatStep, ContextPoolConfig, ContextWindow, InferenceEngine,
+    LlamaCppEngine, PartialCheckpointStore, PrefixCacheTracker, UnloadError, WeightsLifecycle,
+    WeightsTarget,
 };
 use protocol::{
     ContextUsage, EngineStatus, GenerationParams, InferenceEvent, InferenceMessage, KvCacheQuant,
@@ -43,6 +44,7 @@ fn both_tool_defs() -> Vec<ToolDefinition> {
 fn user_msg(content: impl Into<String>) -> InferenceMessage {
     InferenceMessage::User {
         content: content.into(),
+        images: Vec::new(),
     }
 }
 
@@ -58,6 +60,7 @@ fn gguf_target(name: &str, path: impl Into<PathBuf>) -> WeightsTarget {
         name: name.to_string(),
         format: WeightsFormat::Gguf,
         path: path.into(),
+        mmproj_path: None,
     }
 }
 
@@ -289,6 +292,7 @@ async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
     let status = engine.status();
     assert_eq!(status.status, EngineStatus::Unloaded);
     assert_eq!(status.weights_name, "No weights loaded");
+    assert!(!status.supports_vision);
 
     let chat_err = engine.stream_chat(vec![user_msg("Hello")], GenerationParams::default());
     assert!(chat_err.is_err());
@@ -302,6 +306,19 @@ async fn llama_cpp_engine_starts_unloaded_and_rejects_invalid_targets() {
     let dir = tempfile::tempdir().unwrap();
     let fake_gguf = dir.path().join("broken.gguf");
     std::fs::write(&fake_gguf, b"not-a-real-gguf-file").unwrap();
+
+    // Missing mmproj_path rejects upfront without overwriting existing engine status.
+    let missing_mmproj = engine
+        .load_weights(WeightsTarget {
+            name: "With Missing Vision".to_string(),
+            format: WeightsFormat::Gguf,
+            path: fake_gguf.clone(),
+            mmproj_path: Some(dir.path().join("missing-mmproj.gguf")),
+        })
+        .await;
+    assert!(missing_mmproj.is_err());
+    assert_eq!(engine.status().status, EngineStatus::Unloaded);
+
     let invalid = engine
         .load_weights(gguf_target("Broken (GGUF)", fake_gguf))
         .await;
@@ -1173,9 +1190,10 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
 
     // 1. Load, reject unload while ActivityGuard or ready lease is held, then unload and drop T.
     load_one(Arc::clone(&lifecycle), "Model A").await;
-    let ready_status = lifecycle.status(|w| (&w.name, Some(w.max_ctx)));
+    let ready_status = lifecycle.status(|w| (&w.name, Some(w.max_ctx), true));
     assert_eq!(ready_status.status, EngineStatus::Ready);
     assert_eq!(ready_status.max_context_length, Some(32_768));
+    assert!(ready_status.supports_vision);
     assert_eq!(drops.load(Ordering::SeqCst), 0);
 
     let guard = lifecycle.acquire_activity_guard();
@@ -1189,9 +1207,10 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
     drop(ready_guard);
 
     assert_eq!(lifecycle.unload().await, Ok(()));
-    let unloaded_status = lifecycle.status(|w| (&w.name, Some(w.max_ctx)));
+    let unloaded_status = lifecycle.status(|w| (&w.name, Some(w.max_ctx), true));
     assert_eq!(unloaded_status.status, EngineStatus::Unloaded);
     assert_eq!(unloaded_status.max_context_length, None);
+    assert!(!unloaded_status.supports_vision);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(!lifecycle.was_idle_unloaded());
 
@@ -1221,30 +1240,36 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
     started_rx.await.unwrap();
     assert_eq!(
         lifecycle
-            .status(|w| (&w.name, Some(w.max_ctx)))
+            .status(|w| (&w.name, Some(w.max_ctx), false))
             .max_context_length,
         None
     );
     assert_eq!(lifecycle.unload().await, Err(UnloadError::Loading));
     release_tx.send(()).unwrap();
     load_task.await.unwrap();
-    let loaded_slow = lifecycle.status(|w| (&w.name, Some(w.max_ctx)));
+    let loaded_slow = lifecycle.status(|w| (&w.name, Some(w.max_ctx), false));
     assert_eq!(loaded_slow.status, EngineStatus::Ready);
     assert_eq!(loaded_slow.max_context_length, Some(16_384));
+    assert!(!loaded_slow.supports_vision);
 
     // 3. Idle timer respects ActivityGuard, fires after drop, drops T, and flags was_idle_unloaded.
     lifecycle.set_idle_unload(Some(Duration::from_millis(60)));
     let active = lifecycle.acquire_activity_guard();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status,
+        lifecycle
+            .status(|w| (&w.name, Some(w.max_ctx), false))
+            .status,
         EngineStatus::Ready
     );
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     drop(active);
 
     tokio::time::timeout(Duration::from_millis(500), async {
-        while lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status != EngineStatus::Unloaded
+        while lifecycle
+            .status(|w| (&w.name, Some(w.max_ctx), false))
+            .status
+            != EngineStatus::Unloaded
             || drops.load(Ordering::SeqCst) < 2
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1266,12 +1291,17 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
     lifecycle.set_idle_unload(Some(Duration::from_millis(140)));
     tokio::time::sleep(Duration::from_millis(65)).await;
     assert_eq!(
-        lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status,
+        lifecycle
+            .status(|w| (&w.name, Some(w.max_ctx), false))
+            .status,
         EngineStatus::Ready
     );
 
     tokio::time::timeout(Duration::from_millis(500), async {
-        while lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status != EngineStatus::Unloaded
+        while lifecycle
+            .status(|w| (&w.name, Some(w.max_ctx), false))
+            .status
+            != EngineStatus::Unloaded
             || drops.load(Ordering::SeqCst) < 3
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1288,7 +1318,9 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
     lifecycle.set_idle_unload(None);
     tokio::time::sleep(Duration::from_millis(110)).await;
     assert_eq!(
-        lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status,
+        lifecycle
+            .status(|w| (&w.name, Some(w.max_ctx), false))
+            .status,
         EngineStatus::Ready
     );
     assert!(!lifecycle.was_idle_unloaded());
@@ -1331,7 +1363,7 @@ fn context_window_budgets_trims_preserves_python_tools_and_sizes_allocations() {
         let total: u32 = slice
             .iter()
             .map(|m| match m {
-                InferenceMessage::User { content }
+                InferenceMessage::User { content, .. }
                 | InferenceMessage::Assistant { content, .. }
                 | InferenceMessage::Tool { content, .. } => content.len() as u32,
             })
@@ -1573,52 +1605,73 @@ async fn live_gguf_context_settings_kv_quant_and_sliding_window() {
 
 #[test]
 fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
+    let tok_units = |tokens: &[i32]| -> Vec<CachedPrefixUnit> {
+        tokens
+            .iter()
+            .copied()
+            .map(CachedPrefixUnit::Token)
+            .collect()
+    };
+
     // 1. Cold start geometric sizing, power-of-two growth, Settings shrink, and KV quant stability.
     let mut tracker = PrefixCacheTracker::<u32>::new();
     let w8k = ContextWindow::resolve(8_192, 32_768, Some(512));
     assert_eq!(
-        tracker.reallocation_target(w8k, 100, Some(128), KvCacheQuant::F16),
+        tracker.reallocation_target(w8k, 100, Some(128), KvCacheQuant::F16, 512),
         Some(512)
     );
     assert_eq!(
-        tracker.reallocation_target(w8k, 400, Some(512), KvCacheQuant::F16),
+        tracker.reallocation_target(w8k, 400, Some(512), KvCacheQuant::F16, 512),
         Some(1_024)
     );
     assert_eq!(
-        tracker.reallocation_target(w8k, 700, Some(512), KvCacheQuant::F16),
+        tracker.reallocation_target(w8k, 700, Some(512), KvCacheQuant::F16, 512),
         Some(2_048)
     );
     assert_eq!(
-        tracker.reallocation_target(w8k, 200, None, KvCacheQuant::F16),
+        tracker.reallocation_target(w8k, 200, None, KvCacheQuant::F16, 512),
         Some(8_192)
     );
+
+    // Non-causal multimodal batch sizing expands n_batch/n_ubatch cleanly and clamps to target_n_ctx.
+    assert_eq!(ContextPoolConfig::required_batch(4_096, 0), 512);
+    assert_eq!(ContextPoolConfig::required_batch(4_096, 256), 512);
+    assert_eq!(ContextPoolConfig::required_batch(4_096, 1_024), 1_024);
+    assert_eq!(ContextPoolConfig::required_batch(1_024, 2_048), 1_024);
 
     // Non-256-multiple context_limit padded by llama.cpp (e.g. 1000 -> 1024) must reuse cleanly.
     let w1000 = ContextWindow::resolve(1_000, 32_768, Some(128));
     let target_1000 = tracker
-        .reallocation_target(w1000, 800, Some(128), KvCacheQuant::Q8_0)
+        .reallocation_target(w1000, 800, Some(128), KvCacheQuant::Q8_0, 512)
         .unwrap();
     assert_eq!(target_1000, 1_000);
     tracker.set_context(ContextPoolConfig {
         requested_n_ctx: target_1000,
         actual_n_ctx: 1_024,
+        n_batch: 512,
+        n_ubatch: 512,
         requested_kv_quant: KvCacheQuant::Q8_0,
         supports_scratch_seq: true,
     });
     assert_eq!(
-        tracker.reallocation_target(w1000, 800, Some(128), KvCacheQuant::Q8_0),
+        tracker.reallocation_target(w1000, 800, Some(128), KvCacheQuant::Q8_0, 512),
         None
+    );
+    // Larger non-causal image micro-batch requirement forces reallocation even when n_ctx fits.
+    assert_eq!(
+        tracker.reallocation_target(w1000, 800, Some(128), KvCacheQuant::Q8_0, 768),
+        Some(1_000)
     );
 
     // Same requested_kv_quant (even if backend fell back to F16 internally) does not reallocate,
     // while changing kv_cache_quant or shrinking Settings context_length does.
     assert_eq!(
-        tracker.reallocation_target(w1000, 800, Some(128), KvCacheQuant::F16),
+        tracker.reallocation_target(w1000, 800, Some(128), KvCacheQuant::F16, 512),
         Some(1_000)
     );
     let w768 = ContextWindow::resolve(768, 32_768, Some(128));
     assert_eq!(
-        tracker.reallocation_target(w768, 400, Some(128), KvCacheQuant::Q8_0),
+        tracker.reallocation_target(w768, 400, Some(128), KvCacheQuant::Q8_0, 512),
         Some(768)
     );
 
@@ -1626,13 +1679,15 @@ fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
     tracker.set_context(ContextPoolConfig {
         requested_n_ctx: 2_048,
         actual_n_ctx: 2_048,
+        n_batch: 512,
+        n_ubatch: 512,
         requested_kv_quant: KvCacheQuant::Q8_0,
         supports_scratch_seq: true,
     });
     assert_eq!(tracker.primary_len(), 0);
     assert_eq!(tracker.expected_primary_pos_max(), -1);
     assert_eq!(
-        tracker.reallocation_target(w8k, 1_800, Some(512), KvCacheQuant::Q8_0),
+        tracker.reallocation_target(w8k, 1_800, Some(512), KvCacheQuant::Q8_0, 512),
         Some(4_096)
     );
 
@@ -1640,15 +1695,19 @@ fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
     tracker.set_context(ContextPoolConfig {
         requested_n_ctx: 4_096,
         actual_n_ctx: 4_096,
+        n_batch: 512,
+        n_ubatch: 512,
         requested_kv_quant: KvCacheQuant::F16,
         supports_scratch_seq: true,
     });
 
     // Turn 1: prompt [1..=10], checkpoint at turn boundary 8, then generated [11..=15].
     let turn1_prompt: Vec<i32> = (1..=10).collect();
-    let plan1 = tracker.plan_turn(w8k, &turn1_prompt, Some(512), true);
+    let turn1_units = tok_units(&turn1_prompt);
+    let plan1 = tracker.plan_turn(w8k, &turn1_units, Some(512), true);
     assert_eq!(plan1.seq_id, 0);
     assert_eq!(plan1.max_reusable, 0);
+    assert_eq!(plan1.max_reusable_n_pos, 0);
     assert_eq!(plan1.best_checkpoint_pos, None);
     assert!(!plan1.clear_seq_on_exit);
 
@@ -1662,17 +1721,19 @@ fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
     assert_eq!(tracker.expected_primary_pos_max(), 13);
 
     // Exact-prompt Regenerate keeps at most N - 1 tokens so the last token always produces logits.
-    let regen_exact = tracker.plan_turn(w8k, &turn1_prompt, Some(512), true);
+    let regen_exact = tracker.plan_turn(w8k, &turn1_units, Some(512), true);
     assert_eq!(regen_exact.max_reusable, 9);
+    assert_eq!(regen_exact.max_reusable_n_pos, 9);
     assert_eq!(regen_exact.best_checkpoint_pos, Some(8));
 
     // Exact 1-token prompt always has max_reusable == 0.
-    let single_tok = tracker.plan_turn(w8k, &[1], Some(512), true);
+    let single_tok = tracker.plan_turn(w8k, &tok_units(&[1]), Some(512), true);
     assert_eq!(single_tok.max_reusable, 0);
 
     // Turn 2 after <think> stripping: [1..=10, 11, 12, 20, 21] diverges at index 10 (after [1..=10]).
     let turn2_prompt = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 21];
-    let plan2 = tracker.plan_turn(w8k, &turn2_prompt, Some(512), true);
+    let turn2_units = tok_units(&turn2_prompt);
+    let plan2 = tracker.plan_turn(w8k, &turn2_units, Some(512), true);
     assert_eq!(plan2.max_reusable, 10);
     assert_eq!(plan2.best_checkpoint_pos, Some(8));
 
@@ -1688,7 +1749,7 @@ fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
 
     // Edit/Fork back to Turn 1 diverges at index 9: restores checkpoint 8 and prunes checkpoint 12.
     let edited_turn1 = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 99, 100];
-    let plan_edit = tracker.plan_turn(w8k, &edited_turn1, Some(512), true);
+    let plan_edit = tracker.plan_turn(w8k, &tok_units(&edited_turn1), Some(512), true);
     assert_eq!(plan_edit.max_reusable, 9);
     assert_eq!(plan_edit.best_checkpoint_pos, Some(8));
     tracker.apply_rewind(8);
@@ -1697,12 +1758,12 @@ fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
 
     // Sliding-window trim changes token 0: max_reusable == 0, no checkpoint matches.
     let trimmed_prompt = vec![50, 51, 52, 53];
-    let plan_trim = tracker.plan_turn(w8k, &trimmed_prompt, Some(512), true);
+    let plan_trim = tracker.plan_turn(w8k, &tok_units(&trimmed_prompt), Some(512), true);
     assert_eq!(plan_trim.max_reusable, 0);
     assert_eq!(plan_trim.best_checkpoint_pos, None);
 
     // 3. Scratch-lane (`cache_prompt == false`): coexistence vs pool-full eviction vs single-seq fallback.
-    let router_prompt = vec![70, 71, 72];
+    let router_prompt = tok_units(&[70, 71, 72]);
     let scratch_fit = tracker.plan_turn(w8k, &router_prompt, Some(128), false);
     assert_eq!(scratch_fit.seq_id, 1);
     assert!(!scratch_fit.clear_primary_before_run);
@@ -1713,12 +1774,14 @@ fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
     tracker.set_context(ContextPoolConfig {
         requested_n_ctx: 512,
         actual_n_ctx: 512,
+        n_batch: 512,
+        n_ubatch: 512,
         requested_kv_quant: KvCacheQuant::F16,
         supports_scratch_seq: true,
     });
     let big_primary: Vec<i32> = (0..400).collect();
     tracker.append_decoded_tokens(&big_primary);
-    let scratch_evict = tracker.plan_turn(w8k, &[1, 2, 3, 4, 5], Some(128), false);
+    let scratch_evict = tracker.plan_turn(w8k, &tok_units(&[1, 2, 3, 4, 5]), Some(128), false);
     assert_eq!(scratch_evict.seq_id, 1);
     assert!(scratch_evict.clear_primary_before_run);
     assert!(scratch_evict.clear_seq_on_exit);
@@ -1727,11 +1790,13 @@ fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
     tracker.set_context(ContextPoolConfig {
         requested_n_ctx: 4_096,
         actual_n_ctx: 4_096,
+        n_batch: 512,
+        n_ubatch: 512,
         requested_kv_quant: KvCacheQuant::F16,
         supports_scratch_seq: false,
     });
     tracker.append_decoded_tokens(&[1, 2, 3, 4]);
-    let single_seq_scratch = tracker.plan_turn(w8k, &[9, 10], Some(128), false);
+    let single_seq_scratch = tracker.plan_turn(w8k, &tok_units(&[9, 10]), Some(128), false);
     assert_eq!(single_seq_scratch.seq_id, 0);
     assert!(single_seq_scratch.clear_primary_before_run);
     assert!(single_seq_scratch.clear_seq_on_exit);
@@ -1742,8 +1807,51 @@ fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
     assert!(tracker.context().is_some());
     tracker.append_decoded_tokens(&[10, 20, 30, 40]);
     assert_eq!(tracker.primary_len(), 4);
-    let after_cancel = tracker.plan_turn(w8k, &[10, 20, 30, 40, 50], Some(128), true);
+    let after_cancel = tracker.plan_turn(w8k, &tok_units(&[10, 20, 30, 40, 50]), Some(128), true);
     assert_eq!(after_cancel.max_reusable, 4);
+
+    // 4b. Multimodal image units track distinct KV cell counts (`n_tokens`) and M-RoPE `n_pos`.
+    tracker.clear_primary();
+    let img_a = CachedPrefixUnit::Image {
+        id: "att-img-a".to_string(),
+        n_tokens: 256,
+        n_pos: 16,
+    };
+    let img_b = CachedPrefixUnit::Image {
+        id: "att-img-b".to_string(),
+        n_tokens: 128,
+        n_pos: 8,
+    };
+    let mm_turn1 = vec![
+        CachedPrefixUnit::Token(1),
+        img_a.clone(),
+        CachedPrefixUnit::Token(2),
+        CachedPrefixUnit::Token(3),
+    ];
+    tracker.append_decoded_units(&mm_turn1);
+    tracker.append_decoded_tokens(&[90, 91]);
+    assert_eq!(tracker.primary_len(), 6);
+    assert_eq!(tracker.primary_cells(), 1 + 256 + 4);
+    assert_eq!(tracker.primary_n_pos(), 1 + 16 + 4);
+    assert_eq!(tracker.expected_primary_pos_max(), 20);
+    assert_eq!(tracker.prefix_n_pos(2), 17);
+
+    // Follow-up turn adding a second image reuses Turn 1's image without re-encoding `img_a`.
+    let mm_turn2 = vec![
+        CachedPrefixUnit::Token(1),
+        img_a,
+        CachedPrefixUnit::Token(2),
+        CachedPrefixUnit::Token(3),
+        CachedPrefixUnit::Token(90),
+        CachedPrefixUnit::Token(91),
+        img_b,
+        CachedPrefixUnit::Token(4),
+    ];
+    let mm_plan = tracker.plan_turn(w8k, &mm_turn2, Some(128), true);
+    assert_eq!(mm_plan.max_reusable, 6);
+    assert_eq!(mm_plan.max_reusable_n_pos, 21);
+    assert_eq!(mm_plan.cached_cells, 261);
+    assert_eq!(mm_plan.cached_n_pos, 21);
 
     // 5. PartialCheckpointStore caps: 0-byte / >128 MiB rejected, duplicate replacement, 8-entry & 128 MiB FIFO.
     let mut store = PartialCheckpointStore::<u32>::new();

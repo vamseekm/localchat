@@ -6,7 +6,8 @@ use diesel::prelude::*;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use protocol::{
     ATTACHMENT_MAX_EXTRACTED_BYTES, ATTACHMENT_MAX_FILES_PER_MESSAGE,
-    ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES, AttachmentDetail, AttachmentKind, AttachmentSummary,
+    ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES, ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES,
+    ATTACHMENT_MAX_TOTAL_IMAGE_BYTES, AttachmentDetail, AttachmentKind, AttachmentSummary,
 };
 use uuid::Uuid;
 
@@ -27,12 +28,15 @@ pub struct NewAttachment {
     pub size_bytes: u64,
     pub extracted_chars: u64,
     pub content_text: String,
+    pub content_blob: Option<Vec<u8>>,
     pub page_count: Option<u32>,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
     pub truncated: bool,
 }
 
-/// Active persisted attachment with its full extracted text, used for prompt injection and Python
-/// sandbox mounting.
+/// Active persisted attachment with its full extracted text or binary image payload, used for
+/// prompt injection, vision inference, and Python sandbox mounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredAttachment {
     pub summary: AttachmentSummary,
@@ -40,6 +44,7 @@ pub struct StoredAttachment {
     pub message_id: Option<i64>,
     pub position: i32,
     pub content_text: String,
+    pub content_blob: Option<Vec<u8>>,
 }
 
 impl Storage {
@@ -47,9 +52,10 @@ impl Storage {
     /// `message_id = NULL`) and returns its compact [`AttachmentSummary`].
     ///
     /// # Errors
-    /// Returns [`StorageError::InvalidInput`] if `filename` or `media_type` is blank or if
-    /// `content_text` exceeds [`ATTACHMENT_MAX_EXTRACTED_BYTES`], or [`StorageError::Internal`] on
-    /// SQLite failure.
+    /// Returns [`StorageError::InvalidInput`] if `filename` or `media_type` is blank, if
+    /// `content_text` exceeds [`ATTACHMENT_MAX_EXTRACTED_BYTES`], or if an image attachment lacks
+    /// binary bytes or exceeds [`ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES`]; or [`StorageError::Internal`]
+    /// on SQLite failure.
     pub async fn create_staged_attachment(
         &self,
         input: NewAttachment,
@@ -66,6 +72,23 @@ impl Storage {
                 "attachment extracted text exceeds the 2 MB per-file limit".to_string(),
             ));
         }
+        if input.kind.is_image() {
+            let Some(blob) = input.content_blob.as_ref() else {
+                return Err(StorageError::InvalidInput(
+                    "image attachment must include binary image bytes".to_string(),
+                ));
+            };
+            if blob.is_empty() {
+                return Err(StorageError::InvalidInput(
+                    "image attachment must not be empty".to_string(),
+                ));
+            }
+            if blob.len() > ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES {
+                return Err(StorageError::InvalidInput(
+                    "image attachment exceeds the 10 MB per-file limit".to_string(),
+                ));
+            }
+        }
 
         let id = format!("att-{}", Uuid::new_v4());
         let now = now_millis();
@@ -74,6 +97,12 @@ impl Storage {
         let page_count = input
             .page_count
             .map(|p| i32::try_from(p).unwrap_or(i32::MAX));
+        let image_width = input
+            .image_width
+            .map(|w| i32::try_from(w).unwrap_or(i32::MAX));
+        let image_height = input
+            .image_height
+            .map(|h| i32::try_from(h).unwrap_or(i32::MAX));
 
         let mut conn = self.conn.lock().await;
         let row = NewAttachmentRow {
@@ -87,7 +116,10 @@ impl Storage {
             size_bytes,
             extracted_chars,
             content_text: &input.content_text,
+            content_blob: input.content_blob.as_deref(),
             page_count,
+            image_width,
+            image_height,
             truncated: input.truncated,
             created_at: now,
         };
@@ -105,6 +137,8 @@ impl Storage {
             size_bytes: input.size_bytes,
             extracted_chars: input.extracted_chars,
             page_count: input.page_count,
+            image_width: input.image_width,
+            image_height: input.image_height,
             truncated: input.truncated,
             created_at: now,
         })
@@ -131,6 +165,59 @@ impl Storage {
             summary: stored.summary,
             content_text: stored.content_text,
         })
+    }
+
+    /// Loads the raw binary payload and verified MIME media type for one active image attachment
+    /// by `id`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::NotFound`] if `id` does not exist, is soft-deleted, or has no
+    /// binary content blob, or [`StorageError::Internal`] on SQLite failure.
+    pub async fn get_attachment_content(
+        &self,
+        id: &str,
+    ) -> Result<(String, Vec<u8>), StorageError> {
+        let mut conn = self.conn.lock().await;
+        let row = attachments::table
+            .filter(attachments::id.eq(id))
+            .filter(attachments::deleted_at.is_null())
+            .select((attachments::media_type, attachments::content_blob))
+            .first::<(String, Option<Vec<u8>>)>(&mut *conn)
+            .await
+            .optional()
+            .map_err(StorageError::db_err("failed to load attachment content"))?
+            .ok_or_else(|| StorageError::attachment_not_found(id))?;
+
+        let Some(blob) = row.1.filter(|bytes| !bytes.is_empty()) else {
+            return Err(StorageError::attachment_not_found(id));
+        };
+        Ok((row.0, blob))
+    }
+
+    /// Returns `true` when any active attachment ID in `attachment_ids` has kind
+    /// [`AttachmentKind::Image`].
+    ///
+    /// Uses a lightweight metadata-only query without reading `content_text` or `content_blob`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Internal`] on SQLite query failure.
+    pub async fn attachments_include_image(
+        &self,
+        attachment_ids: &[String],
+    ) -> Result<bool, StorageError> {
+        if attachment_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock().await;
+        diesel::select(diesel::dsl::exists(
+            attachments::table
+                .filter(attachments::id.eq_any(attachment_ids))
+                .filter(attachments::deleted_at.is_null())
+                .filter(attachments::kind.eq(AttachmentKind::Image.as_str())),
+        ))
+        .get_result(&mut *conn)
+        .await
+        .map_err(StorageError::db_err("failed to inspect attachment kinds"))
     }
 
     /// Soft-deletes an active unstaged draft attachment (`message_id IS NULL`) and clears its
@@ -169,6 +256,7 @@ impl Storage {
             .set((
                 attachments::deleted_at.eq(Some(now)),
                 attachments::content_text.eq(""),
+                attachments::content_blob.eq(None::<Vec<u8>>),
             ))
             .execute(tx)
             .await
@@ -199,6 +287,7 @@ impl Storage {
         .set((
             attachments::deleted_at.eq(Some(now)),
             attachments::content_text.eq(""),
+            attachments::content_blob.eq(None::<Vec<u8>>),
         ))
         .execute(&mut *conn)
         .await
@@ -380,7 +469,8 @@ pub(crate) async fn load_validated_staged_rows(
         rows.into_iter().map(|row| (row.id.clone(), row)).collect();
 
     let mut ordered = Vec::with_capacity(attachment_ids.len());
-    let mut total_bytes = 0usize;
+    let mut total_text_bytes = 0usize;
+    let mut total_image_bytes = 0usize;
     for id in attachment_ids {
         let row = by_id.remove(id).ok_or_else(|| {
             StorageError::InvalidInput(format!("attachment `{id}` was not found"))
@@ -390,13 +480,21 @@ pub(crate) async fn load_validated_staged_rows(
                 "attachment `{id}` is already attached to a message"
             )));
         }
-        total_bytes = total_bytes.saturating_add(row.content_text.len());
+        total_text_bytes = total_text_bytes.saturating_add(row.content_text.len());
+        if let Some(blob) = row.content_blob.as_ref() {
+            total_image_bytes = total_image_bytes.saturating_add(blob.len());
+        }
         ordered.push(row);
     }
 
-    if total_bytes > ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES {
+    if total_text_bytes > ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES {
         return Err(StorageError::InvalidInput(
             "Combined attachment text exceeds the 5 MB per-message limit.".to_string(),
+        ));
+    }
+    if total_image_bytes > ATTACHMENT_MAX_TOTAL_IMAGE_BYTES {
+        return Err(StorageError::InvalidInput(
+            "Combined image size exceeds the 20 MB per-message limit.".to_string(),
         ));
     }
 
@@ -428,7 +526,8 @@ pub(crate) async fn resolve_edit_attachment_rows(
         rows.into_iter().map(|row| (row.id.clone(), row)).collect();
 
     let mut ordered = Vec::with_capacity(attachment_ids.len());
-    let mut total_bytes = 0usize;
+    let mut total_text_bytes = 0usize;
+    let mut total_image_bytes = 0usize;
     for id in attachment_ids {
         let row = by_id.remove(id).ok_or_else(|| {
             StorageError::InvalidInput(format!("attachment `{id}` was not found"))
@@ -441,13 +540,21 @@ pub(crate) async fn resolve_edit_attachment_rows(
                 "attachment `{id}` belongs to another message"
             )));
         }
-        total_bytes = total_bytes.saturating_add(row.content_text.len());
+        total_text_bytes = total_text_bytes.saturating_add(row.content_text.len());
+        if let Some(blob) = row.content_blob.as_ref() {
+            total_image_bytes = total_image_bytes.saturating_add(blob.len());
+        }
         ordered.push(row);
     }
 
-    if total_bytes > ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES {
+    if total_text_bytes > ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES {
         return Err(StorageError::InvalidInput(
             "Combined attachment text exceeds the 5 MB per-message limit.".to_string(),
+        ));
+    }
+    if total_image_bytes > ATTACHMENT_MAX_TOTAL_IMAGE_BYTES {
+        return Err(StorageError::InvalidInput(
+            "Combined image size exceeds the 20 MB per-message limit.".to_string(),
         ));
     }
 
@@ -474,7 +581,10 @@ pub(crate) async fn clone_attachment_row(
         size_bytes: source.size_bytes,
         extracted_chars: source.extracted_chars,
         content_text: &source.content_text,
+        content_blob: source.content_blob.as_deref(),
         page_count: source.page_count,
+        image_width: source.image_width,
+        image_height: source.image_height,
         truncated: source.truncated,
         created_at: source.created_at,
     };
@@ -503,6 +613,8 @@ pub(crate) fn attachment_row_to_stored(
             size_bytes: u64::try_from(row.size_bytes).unwrap_or(0),
             extracted_chars: u64::try_from(row.extracted_chars).unwrap_or(0),
             page_count: row.page_count.and_then(|p| u32::try_from(p).ok()),
+            image_width: row.image_width.and_then(|w| u32::try_from(w).ok()),
+            image_height: row.image_height.and_then(|h| u32::try_from(h).ok()),
             truncated: row.truncated,
             created_at: row.created_at,
         },
@@ -510,6 +622,7 @@ pub(crate) fn attachment_row_to_stored(
         message_id: row.message_id,
         position: row.position,
         content_text: row.content_text,
+        content_blob: row.content_blob,
     })
 }
 
@@ -529,6 +642,8 @@ pub(crate) fn attachment_row_to_summary(
         size_bytes: u64::try_from(row.size_bytes).unwrap_or(0),
         extracted_chars: u64::try_from(row.extracted_chars).unwrap_or(0),
         page_count: row.page_count.and_then(|p| u32::try_from(p).ok()),
+        image_width: row.image_width.and_then(|w| u32::try_from(w).ok()),
+        image_height: row.image_height.and_then(|h| u32::try_from(h).ok()),
         truncated: row.truncated,
         created_at: row.created_at,
     })
@@ -548,6 +663,8 @@ fn summary_row_to_dto(row: AttachmentSummaryRow) -> Result<AttachmentSummary, St
         size_bytes: u64::try_from(row.size_bytes).unwrap_or(0),
         extracted_chars: u64::try_from(row.extracted_chars).unwrap_or(0),
         page_count: row.page_count.and_then(|p| u32::try_from(p).ok()),
+        image_width: row.image_width.and_then(|w| u32::try_from(w).ok()),
+        image_height: row.image_height.and_then(|h| u32::try_from(h).ok()),
         truncated: row.truncated,
         created_at: row.created_at,
     })

@@ -1,8 +1,8 @@
 use protocol::WeightsFormat;
 
 use crate::hub::{
-    ascii_slug, clean_display_name, custom_entry_display_name, deterministic_weight_id,
-    non_empty_trimmed,
+    ascii_slug, clean_display_name, custom_entry_display_name, deterministic_vision_id,
+    deterministic_weight_id, non_empty_trimmed,
 };
 
 /// Static metadata for one downloadable GGUF quantization variant of a [`CatalogWeight`].
@@ -35,6 +35,7 @@ pub(crate) struct VariantEntry {
     pub(crate) license: String,
     pub(crate) variant: CatalogVariant,
     pub(crate) active_label: String,
+    pub(crate) is_vision_sidecar: bool,
 }
 
 impl CatalogWeight {
@@ -114,6 +115,7 @@ impl CatalogWeight {
             license: self.license.clone(),
             variant: variant.clone(),
             active_label: self.active_label(variant),
+            is_vision_sidecar: false,
         }
     }
 }
@@ -146,6 +148,37 @@ impl VariantEntry {
                 size_bytes,
             },
             active_label,
+            is_vision_sidecar: false,
+        }
+    }
+
+    /// Constructs a repo-scoped Vision (`mmproj`) sidecar entry backed by the shared Hugging Face
+    /// cache with a deterministic `hf-mmproj--<slug>--<hash8>` ID.
+    pub(crate) fn vision_sidecar(
+        repo: String,
+        display_name: Option<&str>,
+        quantization: String,
+        files: Vec<String>,
+        size_bytes: u64,
+    ) -> Self {
+        let model_name = non_empty_trimmed(display_name)
+            .map(str::to_string)
+            .unwrap_or_else(|| clean_display_name(&repo));
+        let id = deterministic_vision_id(&repo, &files, &quantization);
+        let active_label = format!("{model_name} · Vision · {quantization}");
+        Self {
+            model_name,
+            format: WeightsFormat::Gguf,
+            license: String::new(),
+            variant: CatalogVariant {
+                id,
+                quantization,
+                repo,
+                files,
+                size_bytes,
+            },
+            active_label,
+            is_vision_sidecar: true,
         }
     }
 }

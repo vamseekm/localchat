@@ -8,10 +8,11 @@ use std::sync::{
 use garde::Validate;
 use hf_hub::HFClient;
 use protocol::{
-    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, DEFAULT_CONTEXT_LENGTH, DownloadHubWeightRequest,
-    HostMemory, HubAuxiliaryFile, HubWeightFilesResponse, HubWeightSearchResponse, HubWeightSort,
-    HubWeightVariant, KvCacheQuant, LinkedLocalWeight, WeightDownloadState, WeightRecord,
-    WeightSource, WeightVariant, WeightsFormat, WeightsResponse,
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, DEFAULT_CONTEXT_LENGTH, DownloadHubVisionRequest,
+    DownloadHubWeightRequest, HostMemory, HubAuxiliaryFile, HubAuxiliaryRole,
+    HubWeightFilesResponse, HubWeightSearchResponse, HubWeightSort, HubWeightVariant, KvCacheQuant,
+    LinkedLocalWeight, VisionSidecar, WeightDownloadState, WeightRecord, WeightSource,
+    WeightVariant, WeightsFormat, WeightsResponse,
 };
 use tokio::task::AbortHandle;
 use xet_runtime::core::XetRuntime;
@@ -22,11 +23,12 @@ use crate::{
     downloader::run_download_task,
     error::WeightError,
     hub::{
-        USER_AGENT, classify_auxiliary_gguf, deterministic_weight_id, extract_quantization,
-        fetch_hub_model_card, fetch_merged_repo_gguf_variants, group_gguf_entries,
-        non_empty_trimmed, parse_split_shard, search_hub_models,
+        USER_AGENT, classify_auxiliary_gguf, deterministic_vision_id, deterministic_weight_id,
+        extract_quantization, fetch_hub_model_card, fetch_merged_repo_gguf_variants,
+        non_empty_trimmed, parse_split_shard, partition_gguf_entries, search_hub_models,
+        vision_precision_rank,
     },
-    local::{InspectedLocalWeight, inspect_local_weight, live_local_size},
+    local::{InspectedLocalWeight, inspect_local_weight, live_local_mmproj_size, live_local_size},
     memory::{estimate_fit, probe_host_memory},
     queue::{QueuedDownloadEntry, load_persisted_queue, save_persisted_queue},
     resolved::ResolvedWeights,
@@ -47,6 +49,7 @@ pub struct WeightStore {
     context_config: Mutex<(u32, KvCacheQuant)>,
     catalog: Vec<CatalogWeight>,
     dynamic: Mutex<HashMap<String, VariantEntry>>,
+    vision_sidecars: Mutex<HashMap<String, VariantEntry>>,
     linked: Mutex<HashMap<String, LinkedLocalWeight>>,
     coordinator: Mutex<DownloadCoordinator>,
     queue_persist_lock: Mutex<()>,
@@ -78,6 +81,7 @@ impl WeightStore {
             context_config: Mutex::new((DEFAULT_CONTEXT_LENGTH, KvCacheQuant::default())),
             catalog,
             dynamic: Mutex::new(HashMap::new()),
+            vision_sidecars: Mutex::new(HashMap::new()),
             linked: Mutex::new(HashMap::new()),
             coordinator: Mutex::new(DownloadCoordinator::default()),
             queue_persist_lock: Mutex::new(()),
@@ -129,8 +133,9 @@ impl WeightStore {
         *self.lock_context_config() = (clamped, kv_cache_quant);
     }
 
-    /// Validates and inspects a user-supplied local `.gguf` file or split-shard set stored outside
-    /// this store's Hugging Face cache directory.
+    /// Validates and inspects a user-supplied local `.gguf` file (or split-shard set) and an
+    /// optional local Vision (`mmproj`) `.gguf` file stored outside this store's Hugging Face
+    /// cache directory.
     ///
     /// # Errors
     /// Returns [`WeightError::InvalidInput`], [`WeightError::NotFound`], [`WeightError::Conflict`],
@@ -138,8 +143,9 @@ impl WeightStore {
     pub fn inspect_local_weight(
         &self,
         raw_path: &str,
+        raw_mmproj_path: Option<&str>,
     ) -> Result<InspectedLocalWeight, WeightError> {
-        inspect_local_weight(&self.cache_dir, raw_path)
+        inspect_local_weight(&self.cache_dir, raw_path, raw_mmproj_path)
     }
 
     /// Replaces the in-memory linked local weights registry with `entries` hydrated from storage.
@@ -275,6 +281,7 @@ impl WeightStore {
                         estimate_fit(
                             host,
                             variant.size_bytes,
+                            0,
                             &variant.quantization,
                             card_params,
                             card_ctx,
@@ -292,8 +299,28 @@ impl WeightStore {
                         fit,
                     });
                 }
-                for aux in partition.auxiliary {
+                for mut aux in partition.auxiliary {
                     if seen_aux.insert((repo.clone(), aux.files.clone())) {
+                        if aux.role == HubAuxiliaryRole::Vision {
+                            let quant = aux.quantization.clone().unwrap_or_else(|| {
+                                aux.files
+                                    .first()
+                                    .map_or_else(|| "GGUF".to_string(), |f| extract_quantization(f))
+                            });
+                            let vision_id = aux.weight_id.clone().unwrap_or_else(|| {
+                                deterministic_vision_id(&repo, &aux.files, &quant)
+                            });
+                            let download = self.download_state_for(
+                                &coord,
+                                &vision_id,
+                                &repo,
+                                &aux.files,
+                                aux.size_bytes,
+                            );
+                            aux.weight_id = Some(vision_id);
+                            aux.quantization = Some(quant);
+                            aux.download = Some(download);
+                        }
                         auxiliary_files.push(aux);
                     }
                 }
@@ -310,6 +337,15 @@ impl WeightStore {
         auxiliary_files.sort_by(|a, b| {
             a.role
                 .cmp(&b.role)
+                .then_with(|| {
+                    if a.role == HubAuxiliaryRole::Vision && b.role == HubAuxiliaryRole::Vision {
+                        vision_precision_rank(a.quantization.as_deref().unwrap_or("")).cmp(
+                            &vision_precision_rank(b.quantization.as_deref().unwrap_or("")),
+                        )
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| a.size_bytes.cmp(&b.size_bytes))
                 .then_with(|| a.path.cmp(&b.path))
         });
@@ -323,11 +359,13 @@ impl WeightStore {
     }
 
     /// Registers a validated Hugging Face GGUF variant (or reuses an existing built-in entry) and
-    /// starts its asynchronous Xet/HTTP download, returning its canonical weights ID.
+    /// starts its asynchronous Xet/HTTP download, optionally queuing a repo-scoped Vision
+    /// (`mmproj`) sidecar right behind it, returning the chat weight's canonical ID.
     ///
     /// # Errors
-    /// Returns [`WeightError::InvalidInput`] if `request` fails `garde` validation, or
-    /// [`WeightError::Internal`] if cache directory or client setup fails.
+    /// Returns [`WeightError::InvalidInput`] if `request` fails `garde` validation or if optional
+    /// `vision_files` are not valid Vision (`mmproj`) files, or [`WeightError::Internal`] if cache
+    /// directory or client setup fails.
     ///
     /// # Panics
     /// Panics if called outside a Tokio runtime or if internal store mutexes are poisoned.
@@ -339,12 +377,80 @@ impl WeightStore {
             .validate()
             .map_err(|err| WeightError::InvalidInput(err.to_string()))?;
 
+        // Validate optional Vision sidecar files upfront before mutating download state.
+        if let Some(vision_files) = request.vision_files.as_deref() {
+            validate_vision_files(vision_files)?;
+        }
+
         // Reuse the canonical built-in entry when the selected repo and files match the starter catalog.
-        if let Some(existing) = self.find_catalog_by_repo_files(&request.repo, &request.files) {
+        let id = if let Some(existing) =
+            self.find_catalog_by_repo_files(&request.repo, &request.files)
+        {
             let id = existing.id.clone();
             self.start_download(&id)?;
-            return Ok(id);
+            id
+        } else {
+            let quantization = non_empty_trimmed(request.quantization.as_deref())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    request
+                        .files
+                        .first()
+                        .map_or_else(|| "GGUF".to_string(), |f| extract_quantization(f))
+                });
+            let entry = VariantEntry::custom_gguf(
+                request.repo.clone(),
+                request.display_name.as_deref(),
+                quantization,
+                non_empty_trimmed(request.license.as_deref())
+                    .unwrap_or("")
+                    .to_string(),
+                request.files.clone(),
+                request.size_bytes,
+            );
+            let id = entry.variant.id.clone();
+            self.lock_dynamic().insert(id.clone(), entry);
+
+            if let Err(err) = self.start_download(&id) {
+                // Roll back freshly registered non-cached entry if starting the job failed immediately.
+                self.remove_dynamic_if_uncached(&id);
+                return Err(err);
+            }
+            id
+        };
+
+        // Queue optional repo-scoped Vision sidecar directly behind the chat weight in FIFO order.
+        if let Some(vision_files) = request.vision_files.as_ref() {
+            let vision_req = DownloadHubVisionRequest {
+                repo: request.repo.clone(),
+                display_name: request.display_name.clone(),
+                files: vision_files.clone(),
+                size_bytes: request.vision_size_bytes.unwrap_or(0),
+                quantization: request.vision_quantization.clone(),
+            };
+            let _ = self.start_hub_vision_download(&vision_req)?;
         }
+
+        Ok(id)
+    }
+
+    /// Registers a validated repo-scoped Vision (`mmproj`) sidecar and starts or queues its
+    /// asynchronous Xet/HTTP download, returning its deterministic `hf-mmproj--<slug>--<hash8>` ID.
+    ///
+    /// # Errors
+    /// Returns [`WeightError::InvalidInput`] if `request` fails `garde` validation or references a
+    /// non-Vision file, or [`WeightError::Internal`] if cache directory or client setup fails.
+    ///
+    /// # Panics
+    /// Panics if called outside a Tokio runtime or if internal store mutexes are poisoned.
+    pub fn start_hub_vision_download(
+        self: &Arc<Self>,
+        request: &DownloadHubVisionRequest,
+    ) -> Result<String, WeightError> {
+        request
+            .validate()
+            .map_err(|err| WeightError::InvalidInput(err.to_string()))?;
+        validate_vision_files(&request.files)?;
 
         let quantization = non_empty_trimmed(request.quantization.as_deref())
             .map(str::to_string)
@@ -354,21 +460,17 @@ impl WeightStore {
                     .first()
                     .map_or_else(|| "GGUF".to_string(), |f| extract_quantization(f))
             });
-        let entry = VariantEntry::custom_gguf(
+        let entry = VariantEntry::vision_sidecar(
             request.repo.clone(),
             request.display_name.as_deref(),
             quantization,
-            non_empty_trimmed(request.license.as_deref())
-                .unwrap_or("")
-                .to_string(),
             request.files.clone(),
             request.size_bytes,
         );
         let id = entry.variant.id.clone();
-        self.lock_dynamic().insert(id.clone(), entry);
+        self.lock_vision_sidecars().insert(id.clone(), entry);
 
         if let Err(err) = self.start_download(&id) {
-            // Roll back freshly registered non-cached entry if starting the job failed immediately.
             self.remove_dynamic_if_uncached(&id);
             return Err(err);
         }
@@ -377,17 +479,28 @@ impl WeightStore {
 
     /// Builds a [`WeightsResponse`] grouping built-in and custom variants by model, reflecting
     /// in-flight download jobs, files present in the shared Hugging Face cache without network
-    /// requests, and which variant matches `active_weights_name`.
+    /// requests, paired Vision (`mmproj`) sidecars, and which variant matches `active_weights_name`.
     ///
     /// # Panics
     /// Panics if internal store mutexes are poisoned.
     pub fn snapshot(&self, active_weights_name: &str) -> WeightsResponse {
-        // Discover any newly cached custom GGUFs and clone dynamic and linked entries before locking jobs.
+        // Discover any newly cached custom GGUFs and Vision sidecars before locking coordinator.
         self.sync_cached_dynamic_entries();
         let mut custom: Vec<VariantEntry> = self.lock_dynamic().values().cloned().collect();
         custom.sort_by(|a, b| {
             a.model_name
                 .cmp(&b.model_name)
+                .then_with(|| a.variant.id.cmp(&b.variant.id))
+        });
+        let mut vision_entries: Vec<VariantEntry> =
+            self.lock_vision_sidecars().values().cloned().collect();
+        vision_entries.sort_by(|a, b| {
+            a.model_name
+                .cmp(&b.model_name)
+                .then_with(|| {
+                    vision_precision_rank(&a.variant.quantization)
+                        .cmp(&vision_precision_rank(&b.variant.quantization))
+                })
                 .then_with(|| a.variant.id.cmp(&b.variant.id))
         });
         let mut linked_entries: Vec<LinkedLocalWeight> =
@@ -400,6 +513,58 @@ impl WeightStore {
 
         let (configured_ctx, kv_quant) = *self.lock_context_config();
         let coord = self.lock_coordinator();
+
+        // Build per-repo best cached Vision sidecar lookup (`F16 > BF16 > Q8_0 > F32`) and full
+        // Vision sidecar wire list.
+        let mut best_vision_by_repo: HashMap<String, (String, String, u64)> = HashMap::new();
+        let mut vision_sidecars: Vec<VisionSidecar> = Vec::with_capacity(vision_entries.len());
+        for entry in &vision_entries {
+            let download = self.download_state_for(
+                &coord,
+                &entry.variant.id,
+                &entry.variant.repo,
+                &entry.variant.files,
+                entry.variant.size_bytes,
+            );
+            if let WeightDownloadState::Downloaded { size_bytes } = download {
+                let candidate = (
+                    entry.variant.id.clone(),
+                    entry.variant.quantization.clone(),
+                    size_bytes,
+                );
+                best_vision_by_repo
+                    .entry(entry.variant.repo.clone())
+                    .and_modify(|existing| {
+                        let new_key = (vision_precision_rank(&candidate.1), candidate.2);
+                        let old_key = (vision_precision_rank(&existing.1), existing.2);
+                        if new_key < old_key {
+                            *existing = candidate.clone();
+                        }
+                    })
+                    .or_insert(candidate);
+            }
+            let in_use = !active_weights_name.is_empty()
+                && self.repo_matches_active_label(
+                    &entry.variant.repo,
+                    active_weights_name,
+                    &custom,
+                );
+            let effective_size = match download {
+                WeightDownloadState::Downloaded { size_bytes } => size_bytes,
+                _ => entry.variant.size_bytes,
+            };
+            vision_sidecars.push(VisionSidecar {
+                id: entry.variant.id.clone(),
+                repo: entry.variant.repo.clone(),
+                model_name: entry.model_name.clone(),
+                quantization: entry.variant.quantization.clone(),
+                files: entry.variant.files.clone(),
+                size_bytes: effective_size,
+                download,
+                in_use,
+            });
+        }
+
         let build_variant =
             |variant: &CatalogVariant, active_label: &str, parameters: Option<&str>| {
                 let download = self.download_state_for(
@@ -413,10 +578,13 @@ impl WeightStore {
                     WeightDownloadState::Downloaded { size_bytes } => size_bytes,
                     _ => variant.size_bytes,
                 };
+                let paired_vision = best_vision_by_repo.get(&variant.repo);
+                let vision_bytes = paired_vision.map_or(0, |(_, _, size)| *size);
                 let fit = self.host_memory.as_ref().and_then(|host| {
                     estimate_fit(
                         host,
                         effective_size,
+                        vision_bytes,
                         &variant.quantization,
                         parameters,
                         None,
@@ -435,6 +603,12 @@ impl WeightStore {
                     fit,
                     source: WeightSource::Hub,
                     local_path: None,
+                    supports_vision: paired_vision.is_some(),
+                    vision_size_bytes: paired_vision.map(|(_, _, size)| *size),
+                    vision_quantization: paired_vision.map(|(_, quant, _)| quant.clone()),
+                    vision_id: paired_vision.map(|(id, _, _)| id.clone()),
+                    vision_path: None,
+                    vision_missing: false,
                 }
             };
 
@@ -484,12 +658,19 @@ impl WeightStore {
         // Release coordinator lock before re-statting external linked local files on disk.
         drop(coord);
         for entry in linked_entries {
+            let live_mmproj = live_local_mmproj_size(&entry);
+            let has_linked_mmproj = entry.mmproj_path.is_some();
+            let vision_missing = has_linked_mmproj && live_mmproj.is_none();
+            let supports_vision = live_mmproj.is_some();
+            let vision_bytes = live_mmproj.unwrap_or(0);
+            let vision_quantization = entry.mmproj_path.as_deref().map(extract_quantization);
             let (download, fit) = match live_local_size(&entry) {
                 Some(live_size) => {
                     let fit = self.host_memory.as_ref().and_then(|host| {
                         estimate_fit(
                             host,
                             live_size,
+                            vision_bytes,
                             &entry.quantization,
                             None,
                             None,
@@ -517,6 +698,12 @@ impl WeightStore {
                 fit,
                 source: WeightSource::Local,
                 local_path: Some(entry.entry_path),
+                supports_vision,
+                vision_size_bytes: live_mmproj.or(entry.mmproj_size_bytes),
+                vision_quantization,
+                vision_id: None,
+                vision_path: entry.mmproj_path,
+                vision_missing,
             };
             let key = model_group_key(&entry.name);
             if let Some(&idx) = group_index.get(&key) {
@@ -547,6 +734,7 @@ impl WeightStore {
             weights_dir: self.cache_dir.display().to_string(),
             host_memory: self.host_memory,
             weights,
+            vision_sidecars,
         }
     }
 
@@ -656,17 +844,18 @@ impl WeightStore {
         Ok(())
     }
 
-    /// Resolves the verified local `.gguf` cache file path for `weight_id` before loading into
-    /// inference.
+    /// Resolves the verified local `.gguf` cache file path (and any paired Vision `mmproj` path)
+    /// for `weight_id` before loading into inference.
     ///
     /// # Errors
     /// Returns [`WeightError::NotFound`] if `weight_id` is not in the catalog, or
-    /// [`WeightError::Conflict`] if the weights are downloading, queued, or not fully cached locally.
+    /// [`WeightError::Conflict`] if `weight_id` is a standalone Vision sidecar, or if the weights
+    /// are downloading, queued, missing, or not fully cached locally.
     ///
     /// # Panics
     /// Panics if internal store mutexes are poisoned.
     pub fn resolve_loadable(&self, weight_id: &str) -> Result<ResolvedWeights, WeightError> {
-        // Resolve externally linked local weights directly after verifying all shards are present.
+        // Resolve externally linked local weights directly after verifying all shards and optional mmproj.
         if let Some(linked) = self.linked_local(weight_id) {
             if live_local_size(&linked).is_none() {
                 return Err(WeightError::Conflict(
@@ -674,15 +863,33 @@ impl WeightStore {
                         .to_string(),
                 ));
             }
+            let mmproj_path = if let Some(raw_mmproj) = linked.mmproj_path.as_ref() {
+                if live_local_mmproj_size(&linked).is_none() {
+                    return Err(WeightError::Conflict(
+                        "This linked Vision file is missing from disk. Reconnect its drive or unlink and re-link the weights."
+                            .to_string(),
+                    ));
+                }
+                Some(PathBuf::from(raw_mmproj))
+            } else {
+                None
+            };
             return Ok(ResolvedWeights {
                 name: linked.active_label,
                 format: WeightsFormat::Gguf,
                 path: PathBuf::from(linked.entry_path),
+                mmproj_path,
             });
         }
 
-        // Guard against unknown entries, in-flight or queued downloads, and uncached checkpoints.
+        // Guard against unknown entries, standalone Vision sidecars, in-flight downloads, and uncached checkpoints.
         let entry = self.find_variant(weight_id)?;
+        if entry.is_vision_sidecar {
+            return Err(WeightError::Conflict(
+                "Vision sidecar files pair automatically with chat weights and cannot be loaded alone."
+                    .to_string(),
+            ));
+        }
         {
             let coord = self.lock_coordinator();
             if coord.is_downloading(weight_id) || coord.is_queued(weight_id) {
@@ -699,7 +906,7 @@ impl WeightStore {
                 )
             })?;
 
-        // Resolve the variant's cached `.gguf` checkpoint file inside the snapshot directory.
+        // Resolve the variant's cached `.gguf` checkpoint file and auto-pair any cached repo Vision sidecar.
         let WeightsFormat::Gguf = entry.format;
         let filename = entry.variant.files.first().ok_or_else(|| {
             WeightError::Internal(format!(
@@ -707,20 +914,27 @@ impl WeightStore {
                 entry.variant.id
             ))
         })?;
+        let mmproj_path = self.resolve_paired_hub_mmproj(&entry.variant.repo);
         Ok(ResolvedWeights {
             name: entry.active_label,
             format: entry.format,
             path: rev_dir.join(filename),
+            mmproj_path,
         })
     }
 
     /// Removes the cached snapshot pointer(s) for all files of `weight_id` from the shared Hugging
     /// Face cache and deletes any underlying blob that is no longer referenced by remaining snapshots.
     ///
+    /// Blocks deleting a repo-scoped Vision sidecar while any paired weight from that repository
+    /// matches `active_weights_name`, and automatically removes orphaned Vision sidecars when
+    /// deleting the last remaining chat weight in a repository.
+    ///
     /// # Errors
     /// Returns [`WeightError::NotFound`] if `weight_id` is not in the catalog,
-    /// [`WeightError::Conflict`] if `weight_id` matches `active_weights_name` or is downloading or
-    /// queued, or [`WeightError::Internal`] if deleting any cached pointer or blob fails.
+    /// [`WeightError::Conflict`] if `weight_id` (or its paired chat weight for a Vision sidecar)
+    /// matches `active_weights_name` or is downloading or queued, or [`WeightError::Internal`] if
+    /// deleting any cached pointer or blob fails.
     ///
     /// # Panics
     /// Panics if internal store mutexes are poisoned.
@@ -732,9 +946,25 @@ impl WeightStore {
             ));
         }
 
-        // Block deletion when the weights are currently loaded in chat, downloading, or queued.
+        // Block deletion when the entry (or a paired repo weight for a Vision sidecar) is active,
+        // loading, downloading, or queued.
         let entry = self.find_variant(weight_id)?;
-        if active_weights_name == entry.active_label {
+        if entry.is_vision_sidecar {
+            let dynamic_snapshot: Vec<VariantEntry> =
+                self.lock_dynamic().values().cloned().collect();
+            if !active_weights_name.is_empty()
+                && self.repo_matches_active_label(
+                    &entry.variant.repo,
+                    active_weights_name,
+                    &dynamic_snapshot,
+                )
+            {
+                return Err(WeightError::Conflict(
+                    "Cannot delete Vision sidecar while paired weights are loaded or loading."
+                        .to_string(),
+                ));
+            }
+        } else if active_weights_name == entry.active_label {
             return Err(WeightError::Conflict(
                 "Cannot delete the weights currently loaded in chat.".to_string(),
             ));
@@ -751,12 +981,17 @@ impl WeightStore {
         }
 
         // Remove cached snapshot pointers, unreferenced blobs, and leftover `.incomplete` files
-        // belonging to this variant (plus unmatched bare blobs when no sibling download is active).
+        // belonging to this entry (plus unmatched bare blobs when no sibling download is active).
         for filename in &entry.variant.files {
             delete_cached_file(&self.cache_dir, &entry.variant.repo, filename)?;
         }
         self.cleanup_variant_incomplete(&entry.variant.repo, &entry.variant.files);
-        self.lock_dynamic().remove(weight_id);
+        if entry.is_vision_sidecar {
+            self.lock_vision_sidecars().remove(weight_id);
+        } else {
+            self.lock_dynamic().remove(weight_id);
+            self.cleanup_orphaned_repo_vision_sidecars(&entry.variant.repo)?;
+        }
         Ok(())
     }
 
@@ -770,6 +1005,13 @@ impl WeightStore {
     /// Locks the dynamically registered custom weights map (panics if poisoned).
     fn lock_dynamic(&self) -> MutexGuard<'_, HashMap<String, VariantEntry>> {
         self.dynamic.lock().expect("dynamic weights lock poisoned")
+    }
+
+    /// Locks the repo-scoped Vision (`mmproj`) sidecar map (panics if poisoned).
+    fn lock_vision_sidecars(&self) -> MutexGuard<'_, HashMap<String, VariantEntry>> {
+        self.vision_sidecars
+            .lock()
+            .expect("vision sidecars lock poisoned")
     }
 
     /// Locks the externally linked local weights map (panics if poisoned).
@@ -809,8 +1051,8 @@ impl WeightStore {
             .map_err(|err| WeightError::Internal(format!("Failed to build HF client: {err}")))
     }
 
-    /// Looks up a built-in or dynamic variant entry by `weight_id`, refreshing local cache
-    /// discovery once on miss so externally cached custom GGUFs still resolve.
+    /// Looks up a built-in, dynamic chat weight, or Vision sidecar entry by `weight_id`,
+    /// refreshing local cache discovery once on miss so externally cached files still resolve.
     ///
     /// # Errors
     /// Returns [`WeightError::NotFound`] if `weight_id` is neither built-in nor discovered locally.
@@ -823,11 +1065,132 @@ impl WeightStore {
         if let Some(entry) = self.lock_dynamic().get(weight_id).cloned() {
             return Ok(entry);
         }
+        if let Some(entry) = self.lock_vision_sidecars().get(weight_id).cloned() {
+            return Ok(entry);
+        }
         self.sync_cached_dynamic_entries();
-        self.lock_dynamic()
+        if let Some(entry) = self.lock_dynamic().get(weight_id).cloned() {
+            return Ok(entry);
+        }
+        self.lock_vision_sidecars()
             .get(weight_id)
             .cloned()
             .ok_or_else(|| WeightError::NotFound(format!("Unknown weights `{weight_id}`")))
+    }
+
+    /// Returns `true` when any built-in or dynamic chat weight belonging to `repo` has an
+    /// `active_label` matching `active_weights_name`.
+    fn repo_matches_active_label(
+        &self,
+        repo: &str,
+        active_weights_name: &str,
+        dynamic_entries: &[VariantEntry],
+    ) -> bool {
+        if self.catalog.iter().any(|model| {
+            model
+                .variants
+                .iter()
+                .any(|v| v.repo == repo && model.active_label(v) == active_weights_name)
+        }) {
+            return true;
+        }
+        dynamic_entries
+            .iter()
+            .any(|entry| entry.variant.repo == repo && entry.active_label == active_weights_name)
+    }
+
+    /// Resolves the highest-priority cached Vision (`mmproj`) file path for `repo`
+    /// (`F16 > BF16 > Q8_0 > F32`), refreshing disk discovery first so externally cached sidecars
+    /// pair automatically without a restart.
+    fn resolve_paired_hub_mmproj(&self, repo: &str) -> Option<PathBuf> {
+        self.sync_cached_dynamic_entries();
+        let candidates: Vec<VariantEntry> = self
+            .lock_vision_sidecars()
+            .values()
+            .filter(|entry| entry.variant.repo == repo)
+            .cloned()
+            .collect();
+
+        let mut cached: Vec<(u8, u64, PathBuf)> = Vec::new();
+        for entry in candidates {
+            if let Some(rev_dir) =
+                self.cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
+                && let Some(size) = cached_files_total_size(&rev_dir, &entry.variant.files)
+                && let Some(first) = entry.variant.files.first()
+            {
+                cached.push((
+                    vision_precision_rank(&entry.variant.quantization),
+                    size,
+                    rev_dir.join(first),
+                ));
+            }
+        }
+        cached.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        cached.into_iter().next().map(|(_, _, path)| path)
+    }
+
+    /// Removes orphaned repo-scoped Vision sidecars when no chat weight in `repo` remains cached,
+    /// downloading, queued, or paused.
+    fn cleanup_orphaned_repo_vision_sidecars(&self, repo: &str) -> Result<(), WeightError> {
+        self.sync_cached_dynamic_entries();
+
+        // Collect every chat weight candidate belonging to `repo` across built-in and dynamic maps.
+        let mut repo_chat_weights: Vec<(String, Vec<String>, u64)> =
+            catalog_variants(&self.catalog)
+                .filter(|v| v.repo == repo)
+                .map(|v| (v.id.clone(), v.files.clone(), v.size_bytes))
+                .collect();
+        repo_chat_weights.extend(
+            self.lock_dynamic()
+                .values()
+                .filter(|entry| entry.variant.repo == repo)
+                .map(|entry| {
+                    (
+                        entry.variant.id.clone(),
+                        entry.variant.files.clone(),
+                        entry.variant.size_bytes,
+                    )
+                }),
+        );
+
+        let has_remaining_chat_weight = {
+            let coord = self.lock_coordinator();
+            repo_chat_weights.iter().any(|(id, files, size)| {
+                coord.is_downloading(id)
+                    || coord.is_queued(id)
+                    || self.cached_snapshot_dir(repo, files).is_some()
+                    || self.resumable_progress(repo, files, *size).is_some()
+            })
+        };
+        if has_remaining_chat_weight {
+            return Ok(());
+        }
+
+        let orphans: Vec<VariantEntry> = self
+            .lock_vision_sidecars()
+            .values()
+            .filter(|entry| entry.variant.repo == repo)
+            .cloned()
+            .collect();
+        for orphan in orphans {
+            {
+                let mut coord = self.lock_coordinator();
+                if coord.is_downloading(&orphan.variant.id) || coord.is_queued(&orphan.variant.id) {
+                    continue;
+                }
+                coord.jobs.remove(&orphan.variant.id);
+            }
+            for filename in &orphan.variant.files {
+                delete_cached_file(&self.cache_dir, &orphan.variant.repo, filename)?;
+            }
+            self.cleanup_variant_incomplete(&orphan.variant.repo, &orphan.variant.files);
+            self.lock_vision_sidecars().remove(&orphan.variant.id);
+        }
+        Ok(())
     }
 
     /// Finds a built-in catalog variant matching `(repo, files)`.
@@ -902,7 +1265,7 @@ impl WeightStore {
         Some((downloaded, total))
     }
 
-    /// Collects all built-in and dynamic variant IDs belonging to `repo` without holding `jobs`.
+    /// Collects all built-in, dynamic, and Vision sidecar IDs belonging to `repo` without holding `jobs`.
     fn entry_ids_for_repo(&self, repo: &str) -> Vec<String> {
         let mut ids: Vec<String> = catalog_variants(&self.catalog)
             .filter(|variant| variant.repo == repo)
@@ -914,13 +1277,20 @@ impl WeightStore {
                 .filter(|entry| entry.variant.repo == repo)
                 .map(|entry| entry.variant.id.clone()),
         );
+        ids.extend(
+            self.lock_vision_sidecars()
+                .values()
+                .filter(|entry| entry.variant.repo == repo)
+                .map(|entry| entry.variant.id.clone()),
+        );
         ids
     }
 
-    /// Removes a dynamic entry when its files are neither cached nor paused with resumable blobs.
+    /// Removes a dynamic chat weight or Vision sidecar entry when its files are neither cached nor
+    /// paused with resumable blobs.
     fn remove_dynamic_if_uncached(&self, weight_id: &str) {
-        let entry = self.lock_dynamic().get(weight_id).cloned();
-        if let Some(entry) = entry
+        let dynamic_entry = self.lock_dynamic().get(weight_id).cloned();
+        if let Some(entry) = dynamic_entry
             && self
                 .cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
                 .is_none()
@@ -934,19 +1304,36 @@ impl WeightStore {
         {
             self.lock_dynamic().remove(weight_id);
         }
+
+        let vision_entry = self.lock_vision_sidecars().get(weight_id).cloned();
+        if let Some(entry) = vision_entry
+            && self
+                .cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
+                .is_none()
+            && self
+                .resumable_progress(
+                    &entry.variant.repo,
+                    &entry.variant.files,
+                    entry.variant.size_bytes,
+                )
+                .is_none()
+        {
+            self.lock_vision_sidecars().remove(weight_id);
+        }
     }
 
-    /// Scans `self.cache_dir` for cached custom GGUF checkpoints outside `self.catalog` so
-    /// downloaded Hugging Face weights persist across server restarts and startup auto-restore.
+    /// Scans `self.cache_dir` for cached custom GGUF checkpoints and Vision (`mmproj`) sidecars
+    /// outside `self.catalog` so downloaded Hugging Face files persist across restarts.
     fn sync_cached_dynamic_entries(&self) {
-        let discovered = discover_cached_dynamic_entries(&self.cache_dir, &self.catalog);
+        let (discovered_weights, discovered_vision) =
+            discover_cached_entries(&self.cache_dir, &self.catalog);
         let tracked_ids = self.lock_coordinator().tracked_ids();
 
         let mut dynamic = self.lock_dynamic();
         // Prune stale custom entries deleted externally that have no tracked/queued download or paused blob.
         dynamic.retain(|id, entry| {
             tracked_ids.contains(id)
-                || discovered.contains_key(id)
+                || discovered_weights.contains_key(id)
                 || self
                     .cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
                     .is_some()
@@ -959,13 +1346,33 @@ impl WeightStore {
                     .is_some()
         });
         // Add newly discovered cached custom GGUFs without overwriting richer in-session metadata.
-        for (id, entry) in discovered {
+        for (id, entry) in discovered_weights {
             dynamic.entry(id).or_insert(entry);
+        }
+        drop(dynamic);
+
+        let mut vision = self.lock_vision_sidecars();
+        vision.retain(|id, entry| {
+            tracked_ids.contains(id)
+                || discovered_vision.contains_key(id)
+                || self
+                    .cached_snapshot_dir(&entry.variant.repo, &entry.variant.files)
+                    .is_some()
+                || self
+                    .resumable_progress(
+                        &entry.variant.repo,
+                        &entry.variant.files,
+                        entry.variant.size_bytes,
+                    )
+                    .is_some()
+        });
+        for (id, entry) in discovered_vision {
+            vision.entry(id).or_insert(entry);
         }
     }
 
     /// Reloads persisted active/queued downloads from `<cache_dir>/.localchat-download-queue.json`
-    /// into `dynamic` and `coordinator.queue` in FIFO order, skipping already-completed items.
+    /// into `dynamic`/`vision_sidecars` and `coordinator.queue` in FIFO order, skipping already-completed items.
     fn restore_persisted_queue(&self) {
         let persisted = load_persisted_queue(&self.cache_dir);
         if persisted.is_empty() {
@@ -975,11 +1382,40 @@ impl WeightStore {
         let mut queued_ids = Vec::new();
         for item in persisted {
             if item.files.is_empty()
-                || item.files.iter().any(|file| {
-                    !file.to_ascii_lowercase().ends_with(".gguf")
-                        || classify_auxiliary_gguf(file).is_some()
-                })
+                || item
+                    .files
+                    .iter()
+                    .any(|file| !file.to_ascii_lowercase().ends_with(".gguf"))
                 || self.cached_snapshot_dir(&item.repo, &item.files).is_some()
+            {
+                continue;
+            }
+            let all_vision = item
+                .files
+                .iter()
+                .all(|file| classify_auxiliary_gguf(file) == Some(HubAuxiliaryRole::Vision));
+            if item.is_vision || all_vision {
+                if !all_vision {
+                    continue;
+                }
+                let entry = VariantEntry::vision_sidecar(
+                    item.repo,
+                    item.display_name.as_deref(),
+                    item.quantization,
+                    item.files,
+                    item.size_bytes,
+                );
+                let id = entry.variant.id.clone();
+                self.lock_vision_sidecars()
+                    .entry(id.clone())
+                    .or_insert(entry);
+                queued_ids.push(id);
+                continue;
+            }
+            if item
+                .files
+                .iter()
+                .any(|file| classify_auxiliary_gguf(file).is_some())
             {
                 continue;
             }
@@ -1024,14 +1460,17 @@ impl WeightStore {
         save_persisted_queue(&self.cache_dir, &entries);
     }
 
-    /// Looks up a built-in or already-registered dynamic variant without triggering disk rescan.
+    /// Looks up a built-in, dynamic chat weight, or Vision sidecar without triggering disk rescan.
     fn lookup_registered_variant(&self, weight_id: &str) -> Option<VariantEntry> {
         for model in &self.catalog {
             if let Some(variant) = model.variants.iter().find(|v| v.id == weight_id) {
                 return Some(model.variant_entry(variant));
             }
         }
-        self.lock_dynamic().get(weight_id).cloned()
+        if let Some(entry) = self.lock_dynamic().get(weight_id).cloned() {
+            return Some(entry);
+        }
+        self.lock_vision_sidecars().get(weight_id).cloned()
     }
 
     /// Resolves a local Hugging Face snapshot revision directory containing every file in `files`
@@ -1464,21 +1903,37 @@ fn catalog_variants(catalog: &[CatalogWeight]) -> impl Iterator<Item = &CatalogV
     catalog.iter().flat_map(|model| model.variants.iter())
 }
 
+/// Validates that every file in `files` is classified as [`HubAuxiliaryRole::Vision`].
+fn validate_vision_files(files: &[String]) -> Result<(), WeightError> {
+    if files.is_empty()
+        || files
+            .iter()
+            .any(|file| classify_auxiliary_gguf(file) != Some(HubAuxiliaryRole::Vision))
+    {
+        return Err(WeightError::InvalidInput(
+            "Vision files must be valid mmproj GGUF files.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Scans `cache_dir/models--<owner>--<name>` directories for both completed GGUF snapshots and
-/// valid resumable `.incomplete.resume` partial downloads outside `catalog` so custom Hugging
-/// Face weights survive server restarts without external metadata files.
-fn discover_cached_dynamic_entries(
+/// valid resumable `.incomplete.resume` partial downloads, returning `(custom_weights,
+/// vision_sidecars)` so downloaded Hugging Face files survive restarts without external metadata.
+fn discover_cached_entries(
     cache_dir: &Path,
     catalog: &[CatalogWeight],
-) -> HashMap<String, VariantEntry> {
-    let mut found = HashMap::new();
+) -> (HashMap<String, VariantEntry>, HashMap<String, VariantEntry>) {
+    let mut found_weights = HashMap::new();
+    let mut found_vision = HashMap::new();
     for (repo, repo_path) in cached_repo_dirs(cache_dir) {
-        // Discover completed GGUF checkpoints from cached snapshot revisions first.
+        // Discover completed GGUF checkpoints and Vision sidecars from cached snapshot revisions.
         let mut seen = HashMap::new();
         for rev_dir in snapshot_revision_dirs(&repo_path) {
             collect_ggufs_in_snapshot(&rev_dir, &rev_dir, &mut seen);
         }
-        for grouped in group_gguf_entries(seen.into_iter().collect(), Some(&repo)) {
+        let partition = partition_gguf_entries(seen.into_iter().collect(), Some(&repo));
+        for grouped in partition.weights {
             if catalog_variants(catalog)
                 .any(|variant| variant.repo == repo && variant.files == grouped.files)
             {
@@ -1492,28 +1947,53 @@ fn discover_cached_dynamic_entries(
                 grouped.files,
                 grouped.size_bytes,
             );
-            found.insert(entry.variant.id.clone(), entry);
+            found_weights.insert(entry.variant.id.clone(), entry);
+        }
+        for aux in partition.auxiliary {
+            if aux.role != HubAuxiliaryRole::Vision {
+                continue;
+            }
+            let quant = aux.quantization.unwrap_or_else(|| {
+                aux.files
+                    .first()
+                    .map_or_else(|| "GGUF".to_string(), |f| extract_quantization(f))
+            });
+            let entry =
+                VariantEntry::vision_sidecar(repo.clone(), None, quant, aux.files, aux.size_bytes);
+            found_vision.insert(entry.variant.id.clone(), entry);
         }
 
-        // Discover interrupted or paused custom GGUF downloads from valid `.incomplete.resume`
-        // sidecars so they reappear in the top downloaded section after an app restart.
+        // Discover interrupted or paused downloads from valid `.incomplete.resume` sidecars.
         for map in list_resumable_maps(&repo_path.join("blobs")) {
             let Some(entry) = variant_from_resume_map(&repo, &map, catalog) else {
                 continue;
             };
-            let already_present = found.values().any(|existing| {
-                existing.variant.repo == repo && existing.variant.files == entry.variant.files
-            });
-            if !already_present {
-                found.entry(entry.variant.id.clone()).or_insert(entry);
+            if entry.is_vision_sidecar {
+                let already_present = found_vision.values().any(|existing: &VariantEntry| {
+                    existing.variant.repo == repo && existing.variant.files == entry.variant.files
+                });
+                if !already_present {
+                    found_vision
+                        .entry(entry.variant.id.clone())
+                        .or_insert(entry);
+                }
+            } else {
+                let already_present = found_weights.values().any(|existing: &VariantEntry| {
+                    existing.variant.repo == repo && existing.variant.files == entry.variant.files
+                });
+                if !already_present {
+                    found_weights
+                        .entry(entry.variant.id.clone())
+                        .or_insert(entry);
+                }
             }
         }
     }
-    found
+    (found_weights, found_vision)
 }
 
-/// Reconstructs a custom [`VariantEntry`] from a valid `.incomplete.resume` sidecar when it
-/// represents a loadable GGUF download outside `catalog`.
+/// Reconstructs a custom chat weight or Vision sidecar [`VariantEntry`] from a valid
+/// `.incomplete.resume` sidecar.
 fn variant_from_resume_map(
     repo: &str,
     map: &ResumeMap,
@@ -1534,13 +2014,21 @@ fn variant_from_resume_map(
     };
 
     if files.is_empty()
-        || files.iter().any(|file| {
-            !file.to_ascii_lowercase().ends_with(".gguf") || classify_auxiliary_gguf(file).is_some()
-        })
+        || files
+            .iter()
+            .any(|file| !file.to_ascii_lowercase().ends_with(".gguf"))
     {
         return None;
     }
-    if catalog_variants(catalog).any(|variant| variant.repo == repo && variant.files == files) {
+
+    let is_vision = files
+        .iter()
+        .all(|file| classify_auxiliary_gguf(file) == Some(HubAuxiliaryRole::Vision));
+    if !is_vision
+        && files
+            .iter()
+            .any(|file| classify_auxiliary_gguf(file).is_some())
+    {
         return None;
     }
 
@@ -1551,6 +2039,21 @@ fn variant_from_resume_map(
         .total_size_bytes
         .filter(|&size| size > 0)
         .unwrap_or_else(|| map.file_size());
+
+    if is_vision {
+        return Some(VariantEntry::vision_sidecar(
+            repo.to_string(),
+            meta.display_name.as_deref(),
+            quantization,
+            files,
+            size_bytes,
+        ));
+    }
+
+    if catalog_variants(catalog).any(|variant| variant.repo == repo && variant.files == files) {
+        return None;
+    }
+
     let license = non_empty_trimmed(meta.license.as_deref())
         .unwrap_or("")
         .to_string();

@@ -16,6 +16,9 @@ diesel::table! {
         truncated -> Bool,
         created_at -> BigInt,
         deleted_at -> Nullable<BigInt>,
+        content_blob -> Nullable<Binary>,
+        image_width -> Nullable<Integer>,
+        image_height -> Nullable<Integer>,
     }
 }
 
@@ -44,6 +47,8 @@ diesel::table! {
         created_at -> BigInt,
         updated_at -> BigInt,
         deleted_at -> Nullable<BigInt>,
+        mmproj_path -> Nullable<Text>,
+        mmproj_size_bytes -> Nullable<BigInt>,
     }
 }
 

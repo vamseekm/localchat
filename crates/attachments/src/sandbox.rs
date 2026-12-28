@@ -80,7 +80,10 @@ fn sanitize_sandbox_leaf(filename: &str, kind: AttachmentKind) -> String {
             AttachmentKind::Csv => "csv",
             AttachmentKind::Json => "json",
             AttachmentKind::Markdown => "md",
-            AttachmentKind::Code | AttachmentKind::Text | AttachmentKind::Pdf => "txt",
+            AttachmentKind::Code
+            | AttachmentKind::Text
+            | AttachmentKind::Pdf
+            | AttachmentKind::Image => "txt",
         };
         return format!("file.{ext}");
     }

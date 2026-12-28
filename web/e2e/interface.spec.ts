@@ -492,20 +492,29 @@ test('Weights renders compact local strip, live repository table with publish ag
   await expect(rows.nth(0)).toContainText('4d ago');
   await expect(rows.nth(2)).toContainText('Mar 2025');
 
-  // Clicking a repository expands its 2-column quantization grid in place with Model card and Other files.
+  // Clicking a repository expands its Include Vision bar and 2-column quantization grid in place.
   await rows.nth(0).click();
   await expect(rows.nth(0)).toHaveAttribute('aria-expanded', 'true');
+  const includeVisionBox = page.getByRole('checkbox', { name: 'Include Vision' });
+  await expect(includeVisionBox).toBeChecked();
   await expect(page.locator('.qgrid .variant')).toHaveCount(2);
   await expect(page.locator('.qgrid .variant').nth(0)).toContainText('NVFP4');
   await expect(page.locator('.qgrid .variant').nth(0)).toContainText('15.2 GB');
   await expect(page.locator('.qgrid .variant').nth(0)).toContainText('Fits');
   await expect(page.locator('.qgrid .variant').nth(0).locator('.fit')).toHaveAttribute(
     'title',
+    /15\.2 GB weights \+ 858 MB Vision \+ .* KV & runtime = 19\.1 GB of 27\.0 GB usable/
+  );
+  // Unchecking Include Vision returns quantization fit back to weights-only.
+  await includeVisionBox.uncheck();
+  await expect(page.locator('.qgrid .variant').nth(0).locator('.fit')).toHaveAttribute(
+    'title',
     '15.2 GB weights + 3.0 GB KV & runtime = 18.2 GB of 27.0 GB usable'
   );
+  await includeVisionBox.check();
   await expect(page.locator('.qgrid .variant').nth(1)).toContainText('Q8_0');
   await expect(page.locator('.qgrid .variant').nth(1)).toContainText('27.6 GB');
-  await expect(page.locator('.qgrid .variant').nth(1)).toContainText('Too large (~31.1 GB)');
+  await expect(page.locator('.qgrid .variant').nth(1)).toContainText('Too large (~32.0 GB)');
   await expect(page.locator('.qgrid .variant').nth(1).getByRole('button', { name: 'Download', exact: true })).toBeEnabled();
 
   // Model card and Other files stay collapsed until toggled open.
@@ -1612,8 +1621,8 @@ test('Local file attachments support picker, drop, paste, previews, edit, sandbo
   // 1. Unsupported extension reports inline alert without staging a chip.
   const fileInput = page.locator('input[type="file"]');
   await fileInput.setInputFiles({
-    name: 'photo.png',
-    mimeType: 'image/png',
+    name: 'archive.exe',
+    mimeType: 'application/octet-stream',
     buffer: Buffer.from('not-allowed')
   });
   await expect(page.getByRole('alert')).toContainText('Unsupported file type');
@@ -1858,4 +1867,491 @@ test('Settings Local API card follows Variation A across desktop and narrow view
   await expect(localApiCard.getByText('lc-19b0••••••••a42e')).toBeVisible();
   const overflowX = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflowX).toBe(false);
+});
+
+test('Weights Option 1 supports Include Vision pairing, precision switching, local Vision rows, and optional local projector linking', async ({ page }) => {
+  const GB = 1024 ** 3;
+  const hostMemory = {
+    kind: 'unified',
+    total_ram_bytes: 36 * GB,
+    gpu_memory_bytes: 27 * GB,
+    usable_bytes: 27 * GB
+  };
+  const hubDownloads: Record<string, unknown>[] = [];
+  const visionDownloads: Record<string, unknown>[] = [];
+  const localLinks: Record<string, unknown>[] = [];
+  let visionTransfer = {
+    state: 'downloading' as const,
+    downloaded_bytes: Math.round(0.45 * GB),
+    total_bytes: Math.round(1.1 * GB),
+    bytes_per_sec: 42_000_000
+  };
+
+  const makePayload = () => ({
+    host_memory: hostMemory,
+    weights: [
+      {
+        id: 'qwen25-vl-7b',
+        name: 'Qwen2.5-VL 7B',
+        parameters: '7.6B',
+        license: 'Apache-2.0',
+        variants: [
+          {
+            id: 'qwen25-vl:q4',
+            quantization: 'Q4_K_M',
+            size_bytes: Math.round(4.4 * GB),
+            repo: 'unsloth/Qwen2.5-VL-7B-Instruct-GGUF',
+            files: ['Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf'],
+            active: true,
+            supports_vision: true,
+            vision_size_bytes: Math.round(1.1 * GB),
+            vision_quantization: 'F16',
+            vision_id: 'hf-mmproj--qwen25-f16--1111aaaa',
+            download: { state: 'downloaded', size_bytes: Math.round(4.4 * GB) },
+            fit: {
+              level: 'fits',
+              weights_bytes: Math.round(4.4 * GB),
+              vision_bytes: Math.round(1.1 * GB),
+              kv_overhead_bytes: Math.round(1.6 * GB),
+              estimated_bytes: Math.round(7.1 * GB),
+              budget_bytes: hostMemory.usable_bytes
+            }
+          }
+        ]
+      }
+    ],
+    vision_sidecars: [
+      {
+        id: 'hf-mmproj--qwen25-f16--1111aaaa',
+        repo: 'unsloth/Qwen2.5-VL-7B-Instruct-GGUF',
+        model_name: 'Qwen2.5-VL 7B',
+        quantization: 'F16',
+        files: ['mmproj-F16.gguf'],
+        size_bytes: Math.round(1.1 * GB),
+        download: { state: 'downloaded', size_bytes: Math.round(1.1 * GB) },
+        in_use: true
+      },
+      {
+        id: 'hf-mmproj--gemma3-f16--2222bbbb',
+        repo: 'unsloth/gemma-3-12b-it-GGUF',
+        model_name: 'gemma-3-12b-it',
+        quantization: 'F16',
+        files: ['mmproj-F16.gguf'],
+        size_bytes: Math.round(1.1 * GB),
+        download: visionTransfer,
+        in_use: false
+      }
+    ]
+  });
+
+  await page.route('**/api/**', route => {
+    const req = route.request();
+    const p = new URL(req.url()).pathname;
+    if (p === '/api/health') return route.fulfill({ json: { status: 'ok' } });
+    if (p === '/api/weights') return route.fulfill({ json: makePayload() });
+    if (p === '/api/weights/download' && req.method() === 'POST') {
+      hubDownloads.push(req.postDataJSON());
+      return route.fulfill({ json: makePayload() });
+    }
+    if (p === '/api/weights/vision/download' && req.method() === 'POST') {
+      visionDownloads.push(req.postDataJSON());
+      return route.fulfill({ json: makePayload() });
+    }
+    if (p === '/api/weights/local' && req.method() === 'POST') {
+      localLinks.push(req.postDataJSON());
+      return route.fulfill({ status: 201, json: makePayload() });
+    }
+    if (p === '/api/weights/search') {
+      return route.fulfill({
+        json: {
+          query: '',
+          results: [
+            {
+              repo: 'unsloth/Pixtral-12B-GGUF',
+              author: 'unsloth',
+              name: 'Pixtral-12B',
+              base_repo: null,
+              downloads: 420_000,
+              likes: 180,
+              gated: false,
+              private: false,
+              license: 'Apache-2.0',
+              created_at: new Date().toISOString(),
+              last_modified: new Date().toISOString(),
+              parameters: '12.4B',
+              context_length: 131_072,
+              architecture: 'mistral'
+            }
+          ]
+        }
+      });
+    }
+    if (p === '/api/weights/search/files') {
+      return route.fulfill({
+        json: {
+          repo: 'unsloth/Pixtral-12B-GGUF',
+          card: null,
+          variants: [
+            {
+              weight_id: 'pixtral-q4',
+              repo: 'unsloth/Pixtral-12B-GGUF',
+              files: ['Pixtral-12B-Q4_K_M.gguf'],
+              quantization: 'Q4_K_M',
+              size_bytes: Math.round(7.5 * GB),
+              download: { state: 'not_downloaded' },
+              fit: {
+                level: 'fits',
+                weights_bytes: Math.round(7.5 * GB),
+                vision_bytes: 0,
+                kv_overhead_bytes: Math.round(2.0 * GB),
+                estimated_bytes: Math.round(9.5 * GB),
+                budget_bytes: hostMemory.usable_bytes
+              }
+            }
+          ],
+          auxiliary_files: [
+            {
+              path: 'mmproj-F16.gguf',
+              role: 'vision',
+              size_bytes: Math.round(1.1 * GB),
+              files: ['mmproj-F16.gguf'],
+              weight_id: 'hf-mmproj--pixtral-f16--3333cccc',
+              quantization: 'F16',
+              download: { state: 'not_downloaded' }
+            },
+            {
+              path: 'mmproj-Q8_0.gguf',
+              role: 'vision',
+              size_bytes: Math.round(0.6 * GB),
+              files: ['mmproj-Q8_0.gguf'],
+              weight_id: 'hf-mmproj--pixtral-q8--4444dddd',
+              quantization: 'Q8_0',
+              download: { state: 'not_downloaded' }
+            }
+          ]
+        }
+      });
+    }
+    return route.fulfill({ status: 404, body: `Unhandled ${p}` });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto('/weights');
+
+  // 1. Local box shows paired Vision row with combined disk size and active Vision transfer row,
+  //    while hiding the already-paired downloaded Vision sidecar as a duplicate row.
+  const pairedRow = page.locator('.local-box .variant').filter({ hasText: 'Qwen2.5-VL 7B' });
+  await expect(pairedRow).toContainText('Q4_K_M · unsloth · Vision');
+  await expect(pairedRow.locator('.size')).toHaveText('5.5 GB');
+  await expect(pairedRow.locator('.size')).toHaveAttribute('title', '4.4 GB weights + 1.1 GB Vision');
+  await expect(pairedRow.locator('.fit')).toHaveAttribute(
+    'title',
+    '4.4 GB weights + 1.1 GB Vision + 1.6 GB KV & runtime = 7.1 GB of 27.0 GB usable'
+  );
+  const activeVisionRow = page.locator('.local-box .vision-local');
+  await expect(activeVisionRow).toHaveCount(1);
+  await expect(activeVisionRow).toContainText('gemma-3-12b-it');
+  await expect(activeVisionRow).toContainText('Vision · F16 · unsloth');
+  await expect(activeVisionRow.getByRole('progressbar', { name: 'Vision download progress' })).toHaveAttribute(
+    'aria-valuenow',
+    '41'
+  );
+
+  // 2. Link local file form includes optional Vision projector path input.
+  await page.getByRole('button', { name: '+ Link local file' }).click();
+  await page.getByRole('textbox', { name: 'Local GGUF file path' }).fill('/models/qwen-vl.gguf');
+  await page.getByRole('textbox', { name: 'Local Vision projector path' }).fill('/models/mmproj-f16.gguf');
+  await page.getByRole('button', { name: 'Link', exact: true }).click();
+  expect(localLinks).toEqual([
+    { path: '/models/qwen-vl.gguf', mmproj_path: '/models/mmproj-f16.gguf' }
+  ]);
+
+  // 3. Expanding a Vision-capable repo shows Include Vision checked by default + precision selector,
+  //    updates additive fit live, and queues selected Vision behind quantization Download.
+  await page.locator('.repo-head', { hasText: 'Pixtral-12B' }).click();
+  const visionSelect = page.getByRole('combobox', { name: 'Vision precision' });
+  await expect(visionSelect).toHaveValue('hf-mmproj--pixtral-f16--3333cccc');
+  const pixtralFit = page.locator('.qgrid .variant .fit');
+  await expect(pixtralFit).toHaveAttribute(
+    'title',
+    /7\.5 GB weights \+ 1\.1 GB Vision \+ 2\.0 GB KV & runtime = 10\.6 GB of 27\.0 GB usable/
+  );
+
+  // Switching Vision precision to Q8_0 updates additive fit immediately.
+  await visionSelect.selectOption('hf-mmproj--pixtral-q8--4444dddd');
+  await expect(pixtralFit).toHaveAttribute(
+    'title',
+    /7\.5 GB weights \+ 614 MB Vision \+ .* KV & runtime = 10\.1 GB of 27\.0 GB usable/
+  );
+
+  // Downloading quantization includes selected Vision sidecar fields.
+  await page.locator('.qgrid .variant').getByRole('button', { name: 'Download', exact: true }).click();
+  expect(hubDownloads).toEqual([
+    {
+      repo: 'unsloth/Pixtral-12B-GGUF',
+      display_name: 'Pixtral-12B',
+      files: ['Pixtral-12B-Q4_K_M.gguf'],
+      size_bytes: Math.round(7.5 * GB),
+      quantization: 'Q4_K_M',
+      license: 'Apache-2.0',
+      vision_files: ['mmproj-Q8_0.gguf'],
+      vision_size_bytes: Math.round(0.6 * GB),
+      vision_quantization: 'Q8_0'
+    }
+  ]);
+
+  // Standalone Vision Download button calls POST /api/weights/vision/download.
+  await page.locator('.vision-bar').getByRole('button', { name: 'Download', exact: true }).click();
+  expect(visionDownloads).toEqual([
+    {
+      repo: 'unsloth/Pixtral-12B-GGUF',
+      display_name: 'Pixtral-12B',
+      files: ['mmproj-Q8_0.gguf'],
+      size_bytes: Math.round(0.6 * GB),
+      quantization: 'Q8_0'
+    }
+  ]);
+
+  // 4. Narrow 390x844 renders Vision bar, paired local row, and local Vision transfer without overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+});
+
+test('Chat Option 1 stages 56x56 image tiles, opens lightbox with focus restore, shows Vision switcher, and preserves draft on 400 text-only guard', async ({ page }) => {
+  // Valid 1x1 PNG pixel for crisp real browser image rendering.
+  const TINY_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  let supportsVision = true;
+  let nextAttId = 0;
+  let nextMsgId = 20;
+  const uploaded: Record<string, { summary: Record<string, unknown>; bytes: Buffer }> = {};
+  const conv = {
+    id: 'c-vision',
+    title: 'Vision chat',
+    updated_at: Date.now(),
+    messages: [] as Record<string, unknown>[]
+  };
+
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const p = new URL(req.url()).pathname;
+    if (p === '/api/health') return route.fulfill({ json: { status: 'ok' } });
+    if (p === '/api/settings') {
+      return route.fulfill({
+        json: {
+          active_conversation_id: conv.id,
+          enable_thinking: true,
+          enable_web_search: true,
+          enable_python: true
+        }
+      });
+    }
+    if (p === '/api/settings/selection-tickets') return route.fulfill({ json: 1 });
+    if (p === '/api/prompt-presets') return route.fulfill({ json: [] });
+    if (p === '/api/weights/status') {
+      return route.fulfill({
+        json: {
+          status: 'ready',
+          weights_name: supportsVision ? 'Qwen2.5-VL 7B · Q4_K_M' : 'Qwen3 8B · Q4_K_M',
+          supports_vision: supportsVision,
+          max_context_length: 32768
+        }
+      });
+    }
+    if (p === '/api/weights') {
+      return route.fulfill({
+        json: {
+          weights: [
+            {
+              id: 'qwen25-vl',
+              name: 'Qwen2.5-VL 7B',
+              parameters: '7.6B',
+              license: 'Apache-2.0',
+              variants: [
+                {
+                  id: 'qwen25-vl:q4',
+                  quantization: 'Q4_K_M',
+                  size_bytes: 4_724_464_025,
+                  repo: 'unsloth/Qwen2.5-VL-7B-GGUF',
+                  files: ['qwen25-vl.gguf'],
+                  active: supportsVision,
+                  supports_vision: true,
+                  vision_size_bytes: 1_181_116_006,
+                  download: { state: 'downloaded', size_bytes: 4_724_464_025 }
+                }
+              ]
+            },
+            {
+              id: 'qwen3-8b',
+              name: 'Qwen3 8B',
+              parameters: '8.2B',
+              license: 'Apache-2.0',
+              variants: [
+                {
+                  id: 'qwen3-8b:q4',
+                  quantization: 'Q4_K_M',
+                  size_bytes: 5_368_709_120,
+                  repo: 'unsloth/Qwen3-8B-GGUF',
+                  files: ['qwen3-8b.gguf'],
+                  active: !supportsVision,
+                  supports_vision: false,
+                  download: { state: 'downloaded', size_bytes: 5_368_709_120 }
+                }
+              ]
+            }
+          ]
+        }
+      });
+    }
+    if (p === '/api/conversations') {
+      return route.fulfill({ json: [{ id: conv.id, title: conv.title, updated_at: conv.updated_at }] });
+    }
+    if (p === `/api/conversations/${conv.id}`) {
+      return route.fulfill({ json: conv });
+    }
+    if (p === '/api/attachments' && req.method() === 'POST') {
+      const id = `img-${++nextAttId}`;
+      const raw = req.postDataBuffer()?.toString('latin1') ?? '';
+      const nameMatch = raw.match(/filename="([^"]+)"/);
+      const filename = nameMatch ? nameMatch[1] : `image-${nextAttId}.png`;
+      const isDoc = filename.endsWith('.csv');
+      const summary = isDoc
+        ? {
+            id,
+            filename,
+            kind: 'csv',
+            media_type: 'text/csv',
+            size_bytes: 24,
+            extracted_chars: 24,
+            page_count: null,
+            truncated: false,
+            created_at: Date.now()
+          }
+        : {
+            id,
+            filename,
+            kind: 'image',
+            media_type: 'image/png',
+            size_bytes: TINY_PNG.length,
+            extracted_chars: 0,
+            image_width: 640,
+            image_height: 480,
+            truncated: false,
+            created_at: Date.now()
+          };
+      uploaded[id] = { summary, bytes: TINY_PNG };
+      return route.fulfill({ status: 201, json: summary });
+    }
+    const contentMatch = p.match(/^\/api\/attachments\/([^/]+)\/content$/);
+    if (contentMatch && req.method() === 'GET') {
+      const item = uploaded[contentMatch[1]];
+      if (!item) return route.fulfill({ status: 404, body: 'Not found' });
+      return route.fulfill({
+        status: 200,
+        contentType: 'image/png',
+        headers: {
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox"
+        },
+        body: item.bytes
+      });
+    }
+    if (p.startsWith('/api/attachments/') && req.method() === 'DELETE') {
+      return route.fulfill({ status: 204, body: '' });
+    }
+    if (p === `/api/conversations/${conv.id}/messages` && req.method() === 'POST') {
+      const body = req.postDataJSON();
+      const atts = (body.attachment_ids ?? []).map((id: string) => uploaded[id]?.summary).filter(Boolean);
+      const hasImages = atts.some((a: Record<string, unknown>) => a.kind === 'image');
+      if (hasImages && !supportsVision) {
+        return route.fulfill({
+          status: 400,
+          body: 'Active weights do not support images. Load weights with Vision support on the Weights page.'
+        });
+      }
+      conv.messages.push(
+        { id: ++nextMsgId, role: 'user', content: body.content, attachments: atts },
+        { id: ++nextMsgId, role: 'assistant', content: 'I see a clean red pixel chart.' }
+      );
+      const sse = [
+        `data: ${JSON.stringify({ type: 'token', data: 'I see a clean red pixel chart.' })}`,
+        'data: {"type":"done"}'
+      ].join('\n\n') + '\n\n';
+      return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+    }
+    return route.fulfill({ status: 404, body: `Unhandled ${p}` });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`/chat/${conv.id}`);
+
+  // 1. Weights switcher shows · Vision on trigger and inside popover with combined size.
+  const switcher = page.locator('.weights-trigger');
+  await expect(switcher).toContainText('Qwen2.5-VL 7B · Q4_K_M · Vision');
+  await switcher.click();
+  const visionMenuItem = page.locator('.weights-popover .pop-item', { hasText: 'Qwen2.5-VL 7B' });
+  await expect(visionMenuItem).toContainText('Qwen2.5-VL 7B · Q4_K_M · Vision');
+  await expect(visionMenuItem).toContainText('5.5 GB');
+  await page.keyboard.press('Escape');
+
+  // 2. Stage an image + document chip side by side; verify 56x56 image preview tile geometry.
+  const fileInput = page.locator('input[type="file"]');
+  await fileInput.setInputFiles([
+    { name: 'chart.png', mimeType: 'image/png', buffer: TINY_PNG },
+    { name: 'notes.csv', mimeType: 'text/csv', buffer: Buffer.from('a,b\n1,2\n') }
+  ]);
+  const tile = page.locator('.attachment-tray .att-image-tile');
+  await expect(tile).toHaveCount(1);
+  await expect(page.locator('.attachment-tray .att-chip')).toHaveCount(1);
+  const tileBox = await tile.boundingBox();
+  expect(tileBox?.width).toBeCloseTo(56, 0);
+  expect(tileBox?.height).toBeCloseTo(56, 0);
+
+  // Clipboard paste of an extensionless screenshot PNG also stages a 56x56 tile.
+  await page.evaluate(bytes => {
+    const textarea = document.querySelector('textarea[aria-label="Message"]')!;
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array(bytes)], '', { type: 'image/png' }));
+    textarea.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+  }, Array.from(TINY_PNG));
+  await expect(tile).toHaveCount(2);
+
+  // Remove the pasted image tile cleanly.
+  await page.getByRole('button', { name: 'Remove pasted-image.png' }).click();
+  await expect(tile).toHaveCount(1);
+
+  // 3. Send message -> renders inline thumbnail in .user card and opens quiet dark lightbox with Escape focus restore.
+  const promptBox = page.getByRole('textbox', { name: 'Message' });
+  await promptBox.fill('Explain this chart');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('I see a clean red pixel chart.')).toBeVisible();
+
+  const sentThumb = page.locator('.user .user-image-btn');
+  await expect(sentThumb).toHaveCount(1);
+  await sentThumb.click();
+  const dialog = page.getByRole('dialog', { name: 'chart.png' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('640 × 480');
+  await expect(page.getByRole('button', { name: 'Close image preview' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(sentThumb).toBeFocused();
+
+  // 4. Pre-persistence 400 rejection on text-only weights keeps draft and staged image tile intact with zero ghost turn.
+  supportsVision = false;
+  await fileInput.setInputFiles({ name: 'diagram.png', mimeType: 'image/png', buffer: TINY_PNG });
+  await expect(page.locator('.attachment-tray .att-image-tile')).toHaveCount(1);
+  await promptBox.fill('Check this diagram too');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+
+  await expect(page.getByRole('alert')).toContainText('Active weights do not support images');
+  await expect(promptBox).toHaveValue('Check this diagram too');
+  await expect(page.locator('.attachment-tray .att-image-tile')).toHaveCount(1);
+  await expect(page.locator('.user')).toHaveCount(1);
+
+  // 5. Narrow 390x844 layout stays clean with zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
 });

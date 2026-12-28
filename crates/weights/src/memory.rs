@@ -27,11 +27,14 @@ pub(crate) fn probe_host_memory() -> Option<HostMemory> {
     Some(probe_platform_host_memory(total_ram_bytes))
 }
 
-/// Estimates additive GGUF memory usage (`weights_bytes + kv_overhead_bytes`) and fit tier for one
-/// variant against `host`, returning `None` when `size_bytes` is zero (unknown file size).
+/// Estimates additive GGUF memory usage (`weights_bytes + vision_bytes + kv_overhead_bytes`) and
+/// fit tier for one variant against `host`, returning `None` when `size_bytes` is zero (unknown
+/// file size).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn estimate_fit(
     host: &HostMemory,
     size_bytes: u64,
+    vision_bytes: u64,
     quantization: &str,
     parameters: Option<&str>,
     context_length: Option<u64>,
@@ -42,8 +45,9 @@ pub(crate) fn estimate_fit(
         return None;
     }
 
-    // 1. Compute llama.cpp runtime buffer and graph overhead from file size.
-    let extra_runtime = (size_bytes / 25).min(MAX_EXTRA_RUNTIME_OVERHEAD_BYTES);
+    // 1. Compute llama.cpp runtime buffer and graph overhead from combined file size.
+    let combined_weights = size_bytes.saturating_add(vision_bytes);
+    let extra_runtime = (combined_weights / 25).min(MAX_EXTRA_RUNTIME_OVERHEAD_BYTES);
     let runtime_overhead_bytes = BASE_RUNTIME_OVERHEAD_BYTES.saturating_add(extra_runtime);
 
     // 2. Estimate KV cache footprint scaled by configured context length (clamped to weights'
@@ -61,7 +65,9 @@ pub(crate) fn estimate_fit(
         (KV_CACHE_BYTES_AT_1B_8K * params_b.sqrt() * ctx_scale * kv_factor).round() as u64;
 
     let kv_overhead_bytes = runtime_overhead_bytes.saturating_add(kv_cache_bytes);
-    let estimated_bytes = size_bytes.saturating_add(kv_overhead_bytes);
+    let estimated_bytes = size_bytes
+        .saturating_add(vision_bytes)
+        .saturating_add(kv_overhead_bytes);
 
     // 3. Classify estimated footprint against the host's hardware memory layout and headroom caps.
     let (level, budget_bytes) = classify_fit(host, estimated_bytes);
@@ -70,6 +76,7 @@ pub(crate) fn estimate_fit(
         level,
         estimated_bytes,
         weights_bytes: size_bytes,
+        vision_bytes,
         kv_overhead_bytes,
         budget_bytes,
     })

@@ -5,26 +5,27 @@ use protocol::{
     CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, ChatMessage, ChatRequest, ContextUsage, Conversation,
     ConversationSummary, CreateConversationRequest, CreatePromptPresetRequest,
     DEFAULT_CONTEXT_LENGTH, DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING,
-    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DownloadHubWeightRequest,
-    EditConversationMessageRequest, EngineStatus, ForkConversationRequest, GenerationParams,
-    HealthResponse, HostMemory, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
-    HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
-    HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, InferenceEvent,
-    InferenceMessage, KvCacheQuant, LinkLocalWeightRequest, LinkedLocalWeight,
-    MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, MemoryFit, MemoryFitLevel, MemoryKind,
-    OPENAI_MAX_STOP_SEQUENCES, OpenAiAssistantMessage, OpenAiChatChoice, OpenAiChatChunkChoice,
-    OpenAiChatCompletionChunk, OpenAiChatCompletionRequest, OpenAiChatCompletionResponse,
-    OpenAiChatDelta, OpenAiChatMessage, OpenAiChatRole, OpenAiContentPart, OpenAiErrorResponse,
-    OpenAiFunctionCall, OpenAiFunctionCallDelta, OpenAiMessageContent, OpenAiModelListResponse,
-    OpenAiModelObject, OpenAiStop, OpenAiStreamOptions, OpenAiTool, OpenAiToolCall,
-    OpenAiToolCallDelta, OpenAiToolChoice, OpenAiToolFunction, OpenAiUsage,
-    PROMPT_PRESET_NAME_MAX_CHARS, PYTHON_TOOL_NAME, ParsedMessage, PromptPreset,
-    RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
-    Settings, SettingsPatch, StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN,
-    THINK_CLOSE_TAG, THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
-    ToolCall, ToolDefinition, UpdateConversationRequest, UpdatePromptPresetRequest,
-    WEB_SEARCH_TOOL_NAME, WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord,
-    WeightSource, WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DownloadHubVisionRequest,
+    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus,
+    ForkConversationRequest, GenerationParams, HealthResponse, HostMemory, HubAuxiliaryFile,
+    HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
+    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
+    IDLE_UNLOAD_MINUTES_MIN, InferenceEvent, InferenceImage, InferenceMessage, KvCacheQuant,
+    LinkLocalWeightRequest, LinkedLocalWeight, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN,
+    MemoryFit, MemoryFitLevel, MemoryKind, OPENAI_MAX_STOP_SEQUENCES, OpenAiAssistantMessage,
+    OpenAiChatChoice, OpenAiChatChunkChoice, OpenAiChatCompletionChunk,
+    OpenAiChatCompletionRequest, OpenAiChatCompletionResponse, OpenAiChatDelta, OpenAiChatMessage,
+    OpenAiChatRole, OpenAiContentPart, OpenAiErrorResponse, OpenAiFunctionCall,
+    OpenAiFunctionCallDelta, OpenAiMessageContent, OpenAiModelListResponse, OpenAiModelObject,
+    OpenAiStop, OpenAiStreamOptions, OpenAiTool, OpenAiToolCall, OpenAiToolCallDelta,
+    OpenAiToolChoice, OpenAiToolFunction, OpenAiUsage, PROMPT_PRESET_NAME_MAX_CHARS,
+    PYTHON_TOOL_NAME, ParsedMessage, PromptPreset, RegenerateReplyRequest, ResearchPhase,
+    ResearchStatus, Role, SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage,
+    StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG,
+    TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOP_P_MAX, TOP_P_MIN, ToolCall, ToolDefinition,
+    UpdateConversationRequest, UpdatePromptPresetRequest, VisionSidecar, WEB_SEARCH_TOOL_NAME,
+    WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord, WeightSource,
+    WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -40,9 +41,11 @@ fn health_and_weight_health_responses_round_trip_json() {
         weights_name: "local-weights.gguf".to_string(),
         error: None,
         max_context_length: Some(32_768),
+        supports_vision: true,
     };
     let encoded = serde_json::to_string(&ready).unwrap();
     assert!(encoded.contains(r#""max_context_length":32768"#));
+    assert!(encoded.contains(r#""supports_vision":true"#));
     let decoded: WeightHealthResponse = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded, ready);
 
@@ -51,6 +54,7 @@ fn health_and_weight_health_responses_round_trip_json() {
         weights_name: "No weights loaded".to_string(),
         error: None,
         max_context_length: None,
+        supports_vision: false,
     };
     let encoded_unloaded = serde_json::to_string(&unloaded).unwrap();
     assert!(!encoded_unloaded.contains("max_context_length"));
@@ -146,11 +150,18 @@ fn weights_response_and_download_states_round_trip_json() {
                         level: MemoryFitLevel::Fits,
                         estimated_bytes: 1_430_000_000,
                         weights_bytes: 532_517_120,
+                        vision_bytes: 0,
                         kv_overhead_bytes: 897_482_880,
                         budget_bytes: 28_991_029_248,
                     }),
                     source: WeightSource::Hub,
                     local_path: None,
+                    supports_vision: true,
+                    vision_size_bytes: Some(420_000_000),
+                    vision_quantization: Some("F16".to_string()),
+                    vision_id: Some("hf-mmproj--qwen35--12345678".to_string()),
+                    vision_path: None,
+                    vision_missing: false,
                 },
                 WeightVariant {
                     id: "qwen3.5-0.8b-gguf-q8_0".to_string(),
@@ -165,6 +176,12 @@ fn weights_response_and_download_states_round_trip_json() {
                     fit: None,
                     source: WeightSource::Hub,
                     local_path: None,
+                    supports_vision: false,
+                    vision_size_bytes: None,
+                    vision_quantization: None,
+                    vision_id: None,
+                    vision_path: None,
+                    vision_missing: false,
                 },
                 WeightVariant {
                     id: "qwen4-35b-a3b-gguf-q4_k".to_string(),
@@ -185,11 +202,18 @@ fn weights_response_and_download_states_round_trip_json() {
                         level: MemoryFitLevel::TooLarge,
                         estimated_bytes: 37_000_000_000,
                         weights_bytes: 32_897_838_496,
+                        vision_bytes: 0,
                         kv_overhead_bytes: 4_102_161_504,
                         budget_bytes: 28_991_029_248,
                     }),
                     source: WeightSource::Hub,
                     local_path: None,
+                    supports_vision: false,
+                    vision_size_bytes: None,
+                    vision_quantization: None,
+                    vision_id: None,
+                    vision_path: None,
+                    vision_missing: false,
                 },
                 WeightVariant {
                     id: "qwen4-35b-a3b-gguf-q8_0".to_string(),
@@ -210,8 +234,26 @@ fn weights_response_and_download_states_round_trip_json() {
                     fit: None,
                     source: WeightSource::Hub,
                     local_path: None,
+                    supports_vision: false,
+                    vision_size_bytes: None,
+                    vision_quantization: None,
+                    vision_id: None,
+                    vision_path: None,
+                    vision_missing: false,
                 },
             ],
+        }],
+        vision_sidecars: vec![VisionSidecar {
+            id: "hf-mmproj--qwen35--12345678".to_string(),
+            repo: "unsloth/Qwen3.5-0.8B-GGUF".to_string(),
+            model_name: "Qwen3.5 0.8B".to_string(),
+            quantization: "F16".to_string(),
+            files: vec!["mmproj-F16.gguf".to_string()],
+            size_bytes: 420_000_000,
+            download: WeightDownloadState::Downloaded {
+                size_bytes: 420_000_000,
+            },
+            in_use: true,
         }],
     };
     let encoded = serde_json::to_string(&resp).unwrap();
@@ -1021,12 +1063,14 @@ fn structured_tool_contracts_and_inference_messages_round_trip() {
         InferenceMessage::from(&user_chat),
         InferenceMessage::User {
             content: "Compute 6*7".to_string(),
+            images: Vec::new(),
         }
     );
     assert_eq!(
         InferenceMessage::from(user_chat),
         InferenceMessage::User {
             content: "Compute 6*7".to_string(),
+            images: Vec::new(),
         }
     );
     assert_eq!(
@@ -1047,6 +1091,10 @@ fn structured_tool_contracts_and_inference_messages_round_trip() {
     for msg in [
         InferenceMessage::User {
             content: "Hi".to_string(),
+            images: vec![InferenceImage {
+                id: "att-img-1".to_string(),
+                bytes: vec![0x89, 0x50, 0x4E, 0x47],
+            }],
         },
         InferenceMessage::Assistant {
             content: "Calling tool".to_string(),
@@ -1064,6 +1112,15 @@ fn structured_tool_contracts_and_inference_messages_round_trip() {
             msg
         );
     }
+    let legacy_user: InferenceMessage =
+        serde_json::from_str(r#"{"role":"user","content":"Text only"}"#).unwrap();
+    assert_eq!(
+        legacy_user,
+        InferenceMessage::User {
+            content: "Text only".to_string(),
+            images: Vec::new(),
+        }
+    );
 
     for event in [
         InferenceEvent::Token("hi".to_string()),
@@ -1158,6 +1215,7 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
                 level: MemoryFitLevel::Tight,
                 estimated_bytes: 3_750_000_000,
                 weights_bytes: 2_490_000_000,
+                vision_bytes: 0,
                 kv_overhead_bytes: 1_260_000_000,
                 budget_bytes: 4_000_000_000,
             }),
@@ -1168,12 +1226,18 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
                 role: HubAuxiliaryRole::Draft,
                 size_bytes: 512_000_000,
                 files: vec!["dflash/dflash-gemma-3-4b-it-Q8_0.gguf".to_string()],
+                weight_id: None,
+                quantization: None,
+                download: None,
             },
             HubAuxiliaryFile {
                 path: "mmproj-F16.gguf".to_string(),
                 role: HubAuxiliaryRole::Vision,
                 size_bytes: 850_000_000,
                 files: vec!["mmproj-F16.gguf".to_string()],
+                weight_id: Some("hf-mmproj--gemma-3-4b-it-f16--a1b2c3d4".to_string()),
+                quantization: Some("F16".to_string()),
+                download: Some(WeightDownloadState::NotDownloaded),
             },
         ],
         card: Some(HubWeightCard {
@@ -1204,8 +1268,35 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
         size_bytes: 69_376_638_176,
         quantization: Some("BF16".to_string()),
         license: Some("Apache 2.0".to_string()),
+        vision_files: Some(vec!["mmproj-F16.gguf".to_string()]),
+        vision_size_bytes: Some(850_000_000),
+        vision_quantization: Some("F16".to_string()),
     };
     assert!(valid_req.validate().is_ok());
+
+    let mut bad_vision_files = valid_req.clone();
+    bad_vision_files.vision_files = Some(vec!["../escape-mmproj.gguf".to_string()]);
+    assert!(bad_vision_files.validate().is_err());
+
+    let mut empty_vision_files = valid_req.clone();
+    empty_vision_files.vision_files = Some(vec![]);
+    assert!(empty_vision_files.validate().is_err());
+
+    let valid_vision_req = DownloadHubVisionRequest {
+        repo: "unsloth/Qwen3.6-35B-A3B-GGUF".to_string(),
+        display_name: Some("Qwen3.6 35B A3B".to_string()),
+        files: vec!["mmproj-F16.gguf".to_string()],
+        size_bytes: 850_000_000,
+        quantization: Some("F16".to_string()),
+    };
+    assert!(valid_vision_req.validate().is_ok());
+
+    let mut bad_vision_req = valid_vision_req.clone();
+    bad_vision_req.repo = "bad".to_string();
+    assert!(bad_vision_req.validate().is_err());
+    let mut bad_vision_file = valid_vision_req;
+    bad_vision_file.files = vec!["README.md".to_string()];
+    assert!(bad_vision_file.validate().is_err());
 
     for bad_repo in [
         "",
@@ -1437,6 +1528,8 @@ fn local_weight_protocol_types_and_path_validation() {
         size_bytes: 5_368_709_120,
         active_label: "Qwen3 8B · Q4_K_M · Local".to_string(),
         created_at: 1_798_420_000_000,
+        mmproj_path: Some("/Volumes/SSD/models/mmproj-F16.gguf".to_string()),
+        mmproj_size_bytes: Some(850_000_000),
     };
     let encoded_linked = serde_json::to_string(&linked).unwrap();
     assert_eq!(
@@ -1457,12 +1550,31 @@ fn local_weight_protocol_types_and_path_validation() {
     ] {
         let req = LinkLocalWeightRequest {
             path: valid_path.to_string(),
+            mmproj_path: Some("'/models/mmproj-F16.gguf'".to_string()),
         };
         assert!(
             req.validate().is_ok(),
             "expected valid local path `{valid_path}` to pass"
         );
+        assert_eq!(req.unquoted_mmproj_path(), Some("/models/mmproj-F16.gguf"));
     }
+
+    assert!(
+        LinkLocalWeightRequest {
+            path: "/models/a.gguf".to_string(),
+            mmproj_path: Some("relative/mmproj.gguf".to_string()),
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        LinkLocalWeightRequest {
+            path: "/models/a.gguf".to_string(),
+            mmproj_path: Some("/models/not-gguf.bin".to_string()),
+        }
+        .validate()
+        .is_err()
+    );
 
     let too_long = format!("/{}.gguf", "a".repeat(4100));
     for bad_path in [
@@ -1491,6 +1603,7 @@ fn local_weight_protocol_types_and_path_validation() {
     ] {
         let req = LinkLocalWeightRequest {
             path: bad_path.to_string(),
+            mmproj_path: None,
         };
         assert!(
             req.validate().is_err(),
@@ -1503,31 +1616,38 @@ fn local_weight_protocol_types_and_path_validation() {
 fn attachment_protocol_roundtrips_and_validates_kinds() {
     use protocol::{
         ATTACHMENT_MAX_EXTRACTED_BYTES, ATTACHMENT_MAX_FILENAME_CHARS,
-        ATTACHMENT_MAX_FILES_PER_MESSAGE, ATTACHMENT_MAX_PDF_PAGES,
+        ATTACHMENT_MAX_FILES_PER_MESSAGE, ATTACHMENT_MAX_IMAGE_PIXELS,
+        ATTACHMENT_MAX_IMAGE_SIDE_PX, ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES, ATTACHMENT_MAX_PDF_PAGES,
         ATTACHMENT_MAX_PDF_UPLOAD_BYTES, ATTACHMENT_MAX_TEXT_UPLOAD_BYTES,
-        ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES, ATTACHMENT_SANDBOX_DIR, AttachmentDetail,
-        AttachmentKind, AttachmentSummary,
+        ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES, ATTACHMENT_MAX_TOTAL_IMAGE_BYTES,
+        ATTACHMENT_SANDBOX_DIR, AttachmentDetail, AttachmentKind, AttachmentSummary,
     };
 
     assert_eq!(ATTACHMENT_MAX_FILES_PER_MESSAGE, 5);
     assert_eq!(ATTACHMENT_MAX_TEXT_UPLOAD_BYTES, 2 * 1024 * 1024);
     assert_eq!(ATTACHMENT_MAX_PDF_UPLOAD_BYTES, 10 * 1024 * 1024);
+    assert_eq!(ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES, 10 * 1024 * 1024);
+    assert_eq!(ATTACHMENT_MAX_IMAGE_SIDE_PX, 8192);
+    assert_eq!(ATTACHMENT_MAX_IMAGE_PIXELS, 25_000_000);
+    assert_eq!(ATTACHMENT_MAX_TOTAL_IMAGE_BYTES, 20 * 1024 * 1024);
     assert_eq!(ATTACHMENT_MAX_EXTRACTED_BYTES, 2 * 1024 * 1024);
     assert_eq!(ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES, 5 * 1024 * 1024);
     assert_eq!(ATTACHMENT_MAX_PDF_PAGES, 200);
     assert_eq!(ATTACHMENT_MAX_FILENAME_CHARS, 180);
     assert_eq!(ATTACHMENT_SANDBOX_DIR, "/attachments");
 
-    for (kind, expected, is_data) in [
-        (AttachmentKind::Code, "code", true),
-        (AttachmentKind::Text, "text", true),
-        (AttachmentKind::Markdown, "markdown", true),
-        (AttachmentKind::Json, "json", true),
-        (AttachmentKind::Csv, "csv", true),
-        (AttachmentKind::Pdf, "pdf", false),
+    for (kind, expected, is_data, is_image) in [
+        (AttachmentKind::Code, "code", true, false),
+        (AttachmentKind::Text, "text", true, false),
+        (AttachmentKind::Markdown, "markdown", true, false),
+        (AttachmentKind::Json, "json", true, false),
+        (AttachmentKind::Csv, "csv", true, false),
+        (AttachmentKind::Pdf, "pdf", false, false),
+        (AttachmentKind::Image, "image", false, true),
     ] {
         assert_eq!(kind.as_str(), expected);
         assert_eq!(kind.is_sandbox_data_file(), is_data);
+        assert_eq!(kind.is_image(), is_image);
         assert_eq!(expected.parse::<AttachmentKind>().unwrap(), kind);
         assert_eq!(
             expected
@@ -1537,7 +1657,7 @@ fn attachment_protocol_roundtrips_and_validates_kinds() {
             kind
         );
     }
-    assert!("image".parse::<AttachmentKind>().is_err());
+    assert!("video".parse::<AttachmentKind>().is_err());
 
     let detail = AttachmentDetail {
         summary: AttachmentSummary {
@@ -1548,6 +1668,8 @@ fn attachment_protocol_roundtrips_and_validates_kinds() {
             size_bytes: 128,
             extracted_chars: 128,
             page_count: None,
+            image_width: None,
+            image_height: None,
             truncated: false,
             created_at: 1_700_000_000_000,
         },
@@ -1555,9 +1677,33 @@ fn attachment_protocol_roundtrips_and_validates_kinds() {
     };
     let encoded = serde_json::to_string(&detail).unwrap();
     assert!(!encoded.contains("page_count"));
+    assert!(!encoded.contains("image_width"));
+    assert!(!encoded.contains("image_height"));
     assert_eq!(
         serde_json::from_str::<AttachmentDetail>(&encoded).unwrap(),
         detail
+    );
+
+    let img_summary = AttachmentSummary {
+        id: "att-img".to_string(),
+        filename: "chart.png".to_string(),
+        kind: AttachmentKind::Image,
+        media_type: "image/png".to_string(),
+        size_bytes: 4096,
+        extracted_chars: 0,
+        page_count: None,
+        image_width: Some(800),
+        image_height: Some(600),
+        truncated: false,
+        created_at: 1_700_000_000_000,
+    };
+    let encoded_img = serde_json::to_string(&img_summary).unwrap();
+    assert!(encoded_img.contains(r#""kind":"image""#));
+    assert!(encoded_img.contains(r#""image_width":800"#));
+    assert!(encoded_img.contains(r#""image_height":600"#));
+    assert_eq!(
+        serde_json::from_str::<AttachmentSummary>(&encoded_img).unwrap(),
+        img_summary
     );
 
     // Legacy StoredMessage JSON without `attachments` deserializes cleanly.

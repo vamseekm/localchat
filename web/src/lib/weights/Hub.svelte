@@ -2,17 +2,26 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { requestJson } from '$lib/shared/api.js';
-  import { catalog } from './monitor';
+  import { actVision, catalog, downloadVision, hostMemory, pending, visionSidecars } from './monitor';
   import {
+    adjustFitForVision,
     auxiliaryRoleLabel,
     bytes,
     compactCount,
     contextLength,
     formatAge,
-    repoScale
+    repoScale,
+    transferProgress
   } from './format.js';
   import VariantRow from './VariantRow.svelte';
-  import type { Details, HubRepo, Variant } from './types';
+  import type {
+    AuxiliaryFile,
+    Details,
+    HubRepo,
+    Transfer,
+    Variant,
+    VisionDownloadOption
+  } from './types';
 
   type Result<T> = { state: 'idle' | 'loading' } | { state: 'error'; message: string } | { state: 'ready'; data: T };
 
@@ -33,16 +42,69 @@
   let cardOpen = $state(false);
   let auxOpen = $state(false);
   let expandedSummary = $state(false);
+  let includeVision = $state(true);
+  let selectedVisionKey = $state('');
   let searchRead: AbortController | undefined;
   let detailRead: AbortController | undefined;
   const repoCache = new Map<string, Details>();
 
   let live = $derived(new Map(($catalog ?? []).flatMap(m => m.variants.map(v => [v.id, v] as const))));
+  let liveVision = $derived(new Map($visionSidecars.map(s => [s.id, s] as const)));
 
   onMount(() => {
     void loadList();
     return () => { searchRead?.abort(); detailRead?.abort(); };
   });
+
+  /** Extract a fallback Vision precision label from a filename when omitted in payload metadata. */
+  function inferVisionQuant(aux: AuxiliaryFile): string {
+    if (aux.quantization?.trim()) return aux.quantization.trim();
+    const match = aux.path.match(/(?:^|[-_./])(BF16|F16|FP16|F32|FP32|Q8_0|Q8_K|Q4_K_M|Q4_0)(?:[-_.]|\.gguf$)/i);
+    return match ? match[1].toUpperCase() : 'GGUF';
+  }
+
+  /** Build a stable UI key for one Vision auxiliary entry. */
+  function visionKey(aux: AuxiliaryFile): string {
+    return aux.weight_id?.trim() || aux.path;
+  }
+
+  /** Overlay live local transfer and in-use status onto one Vision auxiliary entry. */
+  function resolveVisionEntry(aux: AuxiliaryFile) {
+    const id = aux.weight_id?.trim() || '';
+    const tracked = id ? liveVision.get(id) : undefined;
+    const activeTransfer: Transfer =
+      tracked?.download ??
+      (id && $catalog ? { state: 'not_downloaded' } : (aux.download ?? { state: 'not_downloaded' }));
+    const sizeBytes = activeTransfer.state === 'downloaded' ? activeTransfer.size_bytes : aux.size_bytes;
+    return {
+      key: visionKey(aux),
+      id,
+      aux,
+      quantization: tracked?.quantization || inferVisionQuant(aux),
+      sizeBytes,
+      download: activeTransfer,
+      inUse: Boolean(tracked?.in_use),
+      tracked: Boolean(tracked)
+    };
+  }
+
+  /** Pick the default Vision precision when opening a repository, preferring cached/active sidecars. */
+  function initVisionSelection(data: Details) {
+    includeVision = true;
+    const visionAux = (data.auxiliary_files ?? []).filter(file => file.role === 'vision');
+    if (!visionAux.length) {
+      selectedVisionKey = '';
+      return;
+    }
+    const resolved = visionAux.map(resolveVisionEntry);
+    const active = resolved.find(item =>
+      item.download.state === 'downloaded' ||
+      item.download.state === 'downloading' ||
+      item.download.state === 'queued' ||
+      item.download.state === 'paused'
+    );
+    selectedVisionKey = (active ?? resolved[0]).key;
+  }
 
   /** Load live Hugging Face GGUF repositories for the current query and sort order. */
   async function loadList() {
@@ -50,6 +112,8 @@
     detailRead?.abort();
     openRepo = '';
     cardOpen = auxOpen = expandedSummary = false;
+    includeVision = true;
+    selectedVisionKey = '';
     detail = { state: 'idle' };
     submitted = query.trim();
     const controller = searchRead = new AbortController();
@@ -85,6 +149,8 @@
       detailRead?.abort();
       openRepo = '';
       cardOpen = auxOpen = expandedSummary = false;
+      includeVision = true;
+      selectedVisionKey = '';
       detail = { state: 'idle' };
       return;
     }
@@ -99,6 +165,7 @@
     const cacheKey = `${item.repo}::${item.base_repo ?? ''}`;
     const cached = repoCache.get(cacheKey);
     if (cached) {
+      initVisionSelection(cached);
       detail = { state: 'ready', data: cached };
       return;
     }
@@ -110,6 +177,7 @@
       const data = await requestJson<Details>(`/api/weights/search/files?${params}`, { signal: controller.signal });
       if (!controller.signal.aborted && data) {
         repoCache.set(cacheKey, data);
+        initVisionSelection(data);
         detail = { state: 'ready', data };
       }
     } catch (err) {
@@ -117,16 +185,18 @@
     }
   }
 
-  /** Overlay live local transfer and active status onto a remote precision entry. */
-  function precision(v: Details['variants'][number], repo: string): Variant {
+  /** Overlay live local transfer, active status, and additive Vision memory fit onto a remote precision entry. */
+  function precision(v: Details['variants'][number], repo: string, targetVisionBytes: number): Variant {
     const local = live.get(v.weight_id);
+    const baseFit = local?.fit ?? v.fit ?? null;
+    const adjustedFit = adjustFitForVision(baseFit, targetVisionBytes, $hostMemory);
     return {
       ...v,
       repo: v.repo || repo,
       id: v.weight_id,
       active: local?.active ?? false,
       download: local?.download ?? ($catalog ? { state: 'not_downloaded' } : v.download),
-      fit: local?.fit ?? v.fit ?? null
+      fit: adjustedFit
     };
   }
 
@@ -225,8 +295,33 @@
                 {:else if detail.state === 'error'}
                   <p role="alert">{detail.message} <button type="button" onclick={() => loadFiles(item)}>Retry</button></p>
                 {:else if detail.state === 'ready'}
+                  {@const detailRepo = detail.data.repo}
                   {@const card = detail.data.card}
                   {@const auxFiles = detail.data.auxiliary_files ?? []}
+                  {@const visionEntries = auxFiles.filter(file => file.role === 'vision').map(resolveVisionEntry)}
+                  {@const selectedVision = visionEntries.find(v => v.key === selectedVisionKey) ?? visionEntries[0] ?? null}
+                  {@const cachedVisionBytes = visionEntries.find(v => v.download.state === 'downloaded')?.sizeBytes ?? 0}
+                  {@const visionState = selectedVision?.download.state ?? 'not_downloaded'}
+                  {@const visionLocked = visionState === 'downloaded' || visionState === 'downloading' || visionState === 'queued'}
+                  {@const targetVisionBytes = selectedVision ? (visionLocked || includeVision ? selectedVision.sizeBytes : cachedVisionBytes) : 0}
+                  {@const visionOption: VisionDownloadOption | null =
+                    selectedVision && includeVision && !visionLocked
+                      ? {
+                          files: selectedVision.aux.files,
+                          size_bytes: selectedVision.aux.size_bytes,
+                          quantization: selectedVision.quantization
+                        }
+                      : null}
+                  {@const visionProgress =
+                    selectedVision &&
+                    (selectedVision.download.state === 'downloading' ||
+                      selectedVision.download.state === 'paused' ||
+                      (selectedVision.download.state === 'queued' && selectedVision.download.downloaded_bytes > 0))
+                      ? transferProgress(selectedVision.download, selectedVision.aux.size_bytes)
+                      : null}
+                  {@const visionPercent = visionProgress ? Math.round(visionProgress.ratio * 100) : 0}
+                  {@const visionPendingKey = selectedVision ? (selectedVision.id || selectedVision.key) : ''}
+                  {@const visionPending = visionPendingKey ? $pending[visionPendingKey] : undefined}
                   {@const exactDate = formatAge(item.created_at ?? card?.created_at ?? item.last_modified)?.fullDate}
                   {@const license = card?.license ?? item.license}
                   {@const factText = [exactDate && `Published ${exactDate}`, license].filter(Boolean).join(' · ')}
@@ -273,10 +368,182 @@
                     </div>
                   {/if}
 
+                  {#if selectedVision}
+                    <div class="vision-bar" aria-label="Vision sidecar">
+                      <div class="vision-row">
+                        <div class="vision-left">
+                          {#if visionLocked}
+                            <span class="vision-title">
+                              {#if visionState === 'downloaded'}<i class="live"></i>{/if}
+                              <strong>Vision</strong>
+                            </span>
+                          {:else}
+                            <label class="vision-toggle">
+                              <input type="checkbox" bind:checked={includeVision} />
+                              <span>Include Vision</span>
+                            </label>
+                          {/if}
+                          {#if visionEntries.length > 1}
+                            <select
+                              class="vision-select"
+                              aria-label="Vision precision"
+                              value={selectedVision.key}
+                              onchange={e => { selectedVisionKey = e.currentTarget.value; }}
+                            >
+                              {#each visionEntries as opt (opt.key)}
+                                <option value={opt.key}>{opt.quantization}</option>
+                              {/each}
+                            </select>
+                          {:else}
+                            <span class="vision-meta">{selectedVision.quantization}</span>
+                          {/if}
+                          <span class="vision-size">{bytes(selectedVision.sizeBytes)}</span>
+                        </div>
+
+                        <div class="vision-actions">
+                          {#if selectedVision.download.state === 'downloaded'}
+                            <span class="vision-ready"><i class="live"></i>Ready</span>
+                            {#if selectedVision.id}
+                              <button
+                                type="button"
+                                class="quiet"
+                                disabled={Boolean(visionPending) || selectedVision.inUse}
+                                title={selectedVision.inUse ? 'Unload active weights to delete Vision' : undefined}
+                                onclick={() => actVision('delete', { id: selectedVision.id })}
+                              >
+                                {visionPending === 'delete' ? 'Deleting...' : 'Delete'}
+                              </button>
+                            {/if}
+                          {:else if selectedVision.download.state === 'downloading' && selectedVision.id}
+                            <button
+                              type="button"
+                              class="quiet"
+                              disabled={Boolean(visionPending)}
+                              onclick={() => actVision('pause', { id: selectedVision.id })}
+                            >
+                              {visionPending === 'pause' ? 'Pausing...' : 'Pause'}
+                            </button>
+                            <button
+                              type="button"
+                              class="quiet"
+                              disabled={Boolean(visionPending)}
+                              onclick={() => actVision('cancel', { id: selectedVision.id })}
+                            >
+                              {visionPending === 'cancel' ? 'Cancelling...' : 'Cancel'}
+                            </button>
+                          {:else if selectedVision.download.state === 'queued' && selectedVision.id}
+                            {#if selectedVision.download.downloaded_bytes > 0}
+                              <button
+                                type="button"
+                                class="quiet"
+                                disabled={Boolean(visionPending)}
+                                onclick={() => actVision('pause', { id: selectedVision.id })}
+                              >
+                                {visionPending === 'pause' ? 'Pausing...' : 'Pause'}
+                              </button>
+                            {:else}
+                              <span class="vision-queued">Queued #{selectedVision.download.position}</span>
+                            {/if}
+                            <button
+                              type="button"
+                              class="quiet"
+                              disabled={Boolean(visionPending)}
+                              onclick={() => actVision('cancel', { id: selectedVision.id })}
+                            >
+                              {visionPending === 'cancel' ? 'Cancelling...' : 'Cancel'}
+                            </button>
+                          {:else if selectedVision.download.state === 'paused' && selectedVision.id}
+                            <button
+                              type="button"
+                              class="quiet"
+                              disabled={Boolean(visionPending)}
+                              onclick={() =>
+                                selectedVision.tracked
+                                  ? actVision('download', { id: selectedVision.id })
+                                  : downloadVision(
+                                      detailRepo,
+                                      item.name,
+                                      {
+                                        files: selectedVision.aux.files,
+                                        size_bytes: selectedVision.aux.size_bytes,
+                                        quantization: selectedVision.quantization
+                                      },
+                                      visionPendingKey
+                                    )
+                              }
+                            >
+                              {visionPending === 'download' ? 'Starting...' : 'Resume'}
+                            </button>
+                            <button
+                              type="button"
+                              class="quiet"
+                              disabled={Boolean(visionPending)}
+                              onclick={() => actVision('cancel', { id: selectedVision.id })}
+                            >
+                              {visionPending === 'cancel' ? 'Cancelling...' : 'Cancel'}
+                            </button>
+                          {:else}
+                            <button
+                              type="button"
+                              class="quiet"
+                              disabled={Boolean(visionPending)}
+                              onclick={() =>
+                                downloadVision(
+                                  detailRepo,
+                                  item.name,
+                                  {
+                                    files: selectedVision.aux.files,
+                                    size_bytes: selectedVision.aux.size_bytes,
+                                    quantization: selectedVision.quantization
+                                  },
+                                  visionPendingKey
+                                )
+                              }
+                            >
+                              {visionPending === 'download'
+                                ? 'Starting...'
+                                : selectedVision.download.state === 'failed'
+                                  ? 'Retry'
+                                  : 'Download'}
+                            </button>
+                          {/if}
+                        </div>
+                      </div>
+
+                      {#if visionProgress}
+                        <div
+                          class="vision-track"
+                          role="progressbar"
+                          aria-label="Vision download progress"
+                          aria-valuemin="0"
+                          aria-valuemax="100"
+                          aria-valuenow={visionPercent}
+                        >
+                          <div
+                            class="vision-fill"
+                            class:paused={selectedVision.download.state === 'paused' || selectedVision.download.state === 'queued'}
+                            style:width={`${visionPercent}%`}
+                          ></div>
+                        </div>
+                        <div class="vision-stats">
+                          <span>{visionProgress.amount}</span>
+                          <span>{visionProgress.status}</span>
+                        </div>
+                      {:else if selectedVision.download.state === 'failed'}
+                        <p role="alert">{selectedVision.download.message}</p>
+                      {/if}
+                    </div>
+                  {/if}
+
                   {#if detail.data.variants.length}
                     <div class="qgrid">
                       {#each detail.data.variants as variant (variant.weight_id)}
-                        <VariantRow mode="hub" row={precision(variant, detail.data.repo)} hubRepo={item} />
+                        <VariantRow
+                          mode="hub"
+                          row={precision(variant, detail.data.repo, targetVisionBytes)}
+                          hubRepo={item}
+                          {visionOption}
+                        />
                       {/each}
                     </div>
                   {:else}
@@ -325,7 +592,7 @@
     box-shadow: var(--shadow-inset-md);
   }
   .field:focus-within { box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus); }
-  input {
+  input:not([type=checkbox]) {
     background: transparent;
     border: 0;
     color: var(--text);
@@ -336,7 +603,7 @@
     font-size: var(--text-body);
   }
   input::placeholder { color: var(--muted); }
-  input:focus-visible { outline: none; }
+  input:not([type=checkbox]):focus-visible { outline: none; }
   .clear {
     height: 26px;
     padding: 0 9px;
@@ -479,6 +746,136 @@
   }
   .subbar a:hover, .link-btn:hover:enabled { color: var(--text); background: transparent; box-shadow: none; }
 
+  .vision-bar {
+    background: var(--surface-inset);
+    border-radius: var(--control-radius);
+    box-shadow: var(--shadow-inset-sm);
+    padding: 8px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .vision-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    min-height: 30px;
+  }
+  .vision-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    min-width: 0;
+  }
+  .vision-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: var(--text-meta);
+    font-weight: 600;
+    color: var(--text);
+    user-select: none;
+  }
+  .vision-toggle input[type=checkbox] {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--text);
+    cursor: pointer;
+  }
+  .vision-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: var(--text-meta);
+    color: var(--text);
+  }
+  .vision-title strong { font-weight: 600; }
+  .vision-select {
+    height: 28px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 7px;
+    background: var(--surface-deep);
+    color: var(--text);
+    box-shadow: var(--shadow-inset-sm);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .vision-meta, .vision-size, .vision-queued {
+    font-size: var(--text-meta);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .vision-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .vision-actions button {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 7px;
+  }
+  .vision-actions button.quiet {
+    background: var(--elevated);
+    color: var(--text);
+  }
+  .vision-actions button.quiet:hover:enabled {
+    background: var(--text);
+    color: var(--on-primary);
+    box-shadow: var(--shadow-primary);
+  }
+  .vision-actions button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .vision-ready {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 4px;
+    font-size: var(--text-meta);
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .vision-bar i.live {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--round-radius);
+    background: var(--live);
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .vision-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 3px;
+    background: var(--surface-deep);
+    box-shadow: var(--shadow-inset-sm);
+    overflow: hidden;
+  }
+  .vision-fill { height: 100%; background: var(--text); border-radius: 3px; }
+  .vision-fill.paused { background: var(--muted); }
+  .vision-stats {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: var(--text-meta);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
   .qgrid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -524,6 +921,28 @@
     text-align: right;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+  }
+
+  @media (pointer: coarse) {
+    .sort button,
+    .vision-actions button,
+    .vision-select {
+      min-height: 40px;
+    }
+    .vision-toggle {
+      min-height: 40px;
+      padding: 4px 0;
+    }
+    .vision-toggle input[type=checkbox] {
+      width: 20px;
+      height: 20px;
+    }
+    .subbar a, .link-btn {
+      min-height: 36px;
+      padding: 6px 8px;
+      display: inline-flex;
+      align-items: center;
+    }
   }
 
   @media (width < 760px) {

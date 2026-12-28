@@ -13,6 +13,18 @@ pub const ATTACHMENT_MAX_TEXT_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum raw upload size in bytes for PDF uploads (`10 MiB`).
 pub const ATTACHMENT_MAX_PDF_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 
+/// Maximum raw upload size in bytes for a single image upload (`10 MiB`).
+pub const ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+
+/// Maximum width or height in pixels accepted for an uploaded image (`8192 px`).
+pub const ATTACHMENT_MAX_IMAGE_SIDE_PX: u32 = 8192;
+
+/// Maximum total pixel count (`width * height`) accepted for an uploaded image (`25 MP`).
+pub const ATTACHMENT_MAX_IMAGE_PIXELS: u64 = 25_000_000;
+
+/// Maximum combined stored image byte size across all images attached to one message (`20 MiB`).
+pub const ATTACHMENT_MAX_TOTAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
 /// Maximum stored extracted UTF-8 text length in bytes per attachment (`2 MiB`).
 pub const ATTACHMENT_MAX_EXTRACTED_BYTES: usize = 2 * 1024 * 1024;
 
@@ -39,6 +51,7 @@ pub enum AttachmentKind {
     Json,
     Csv,
     Pdf,
+    Image,
 }
 
 impl AttachmentKind {
@@ -51,13 +64,19 @@ impl AttachmentKind {
             Self::Json => "json",
             Self::Csv => "csv",
             Self::Pdf => "pdf",
+            Self::Image => "image",
         }
     }
 
     /// Returns `true` when this attachment kind should be exposed read-only under
-    /// [`ATTACHMENT_SANDBOX_DIR`] inside the embedded Python sandbox (`false` for PDFs).
+    /// [`ATTACHMENT_SANDBOX_DIR`] inside the embedded Python sandbox (`false` for PDFs and images).
     pub fn is_sandbox_data_file(self) -> bool {
-        !matches!(self, Self::Pdf)
+        !matches!(self, Self::Pdf | Self::Image)
+    }
+
+    /// Returns `true` when this attachment stores a binary image payload.
+    pub fn is_image(self) -> bool {
+        matches!(self, Self::Image)
     }
 }
 
@@ -65,7 +84,7 @@ impl FromStr for AttachmentKind {
     type Err = String;
 
     /// Parses a canonical attachment kind string (`"code"`, `"text"`, `"markdown"`, `"json"`,
-    /// `"csv"`, or `"pdf"`, case-insensitive).
+    /// `"csv"`, `"pdf"`, or `"image"`, case-insensitive).
     ///
     /// # Errors
     /// Returns an error message when `value` does not match a supported [`AttachmentKind`].
@@ -77,13 +96,14 @@ impl FromStr for AttachmentKind {
             "json" => Ok(Self::Json),
             "csv" => Ok(Self::Csv),
             "pdf" => Ok(Self::Pdf),
+            "image" => Ok(Self::Image),
             other => Err(format!("unknown attachment kind `{other}`")),
         }
     }
 }
 
 /// Compact metadata describing one staged or message-bound attachment without its full extracted
-/// body text.
+/// body text or binary image payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentSummary {
     pub id: String,
@@ -94,6 +114,10 @@ pub struct AttachmentSummary {
     pub extracted_chars: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_height: Option<u32>,
     #[serde(default)]
     pub truncated: bool,
     pub created_at: i64,

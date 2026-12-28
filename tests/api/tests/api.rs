@@ -22,16 +22,17 @@ use futures::channel::mpsc::{self, UnboundedReceiver};
 use inference::{ActivityGuard, BoxFuture, InferenceEngine, UnloadError, WeightsTarget};
 use protocol::{
     ChatMessage, ChatRequest, ContextUsage, Conversation, ConversationSummary,
-    CreateConversationRequest, CreatePromptPresetRequest, DownloadHubWeightRequest,
-    EditConversationMessageRequest, EngineStatus, ForkConversationRequest, GenerationParams,
-    HealthResponse, HostMemory, HubWeightFilesResponse, HubWeightSearchResponse, InferenceEvent,
-    InferenceMessage, KvCacheQuant, LinkLocalWeightRequest, MemoryFitLevel, MemoryKind,
-    OpenAiChatCompletionChunk, OpenAiChatCompletionResponse, OpenAiErrorResponse,
-    OpenAiModelListResponse, OpenAiModelObject, PYTHON_TOOL_NAME, PromptPreset,
-    RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
-    Settings, SettingsPatch, StreamEvent, ToolCall, ToolDefinition, UpdateConversationRequest,
-    UpdatePromptPresetRequest, WEB_SEARCH_TOOL_NAME, WebSource, WeightDownloadState,
-    WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    CreateConversationRequest, CreatePromptPresetRequest, DownloadHubVisionRequest,
+    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus,
+    ForkConversationRequest, GenerationParams, HealthResponse, HostMemory, HubWeightFilesResponse,
+    HubWeightSearchResponse, InferenceEvent, InferenceMessage, KvCacheQuant,
+    LinkLocalWeightRequest, MemoryFitLevel, MemoryKind, OpenAiChatCompletionChunk,
+    OpenAiChatCompletionResponse, OpenAiErrorResponse, OpenAiModelListResponse, OpenAiModelObject,
+    PYTHON_TOOL_NAME, PromptPreset, RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent, ToolCall, ToolDefinition,
+    UpdateConversationRequest, UpdatePromptPresetRequest, WEB_SEARCH_TOOL_NAME, WebSource,
+    WeightDownloadState, WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse,
+    sse::decode_sse_data_line,
 };
 use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
 use sandbox::MontySandbox;
@@ -356,6 +357,7 @@ impl MockEngine {
             weights_name: name.to_string(),
             error: None,
             max_context_length: Some(32_768),
+            supports_vision: false,
         })
     }
 
@@ -365,6 +367,7 @@ impl MockEngine {
             weights_name: "No weights loaded".to_string(),
             error: Some("Download weights on the Weights page to run locally.".to_string()),
             max_context_length: None,
+            supports_vision: false,
         })
     }
 
@@ -386,6 +389,7 @@ impl MockEngine {
             weights_name: "No weights loaded".to_string(),
             error: Some("Download weights on the Weights page to run locally.".to_string()),
             max_context_length: None,
+            supports_vision: false,
         };
         self.idle_unloaded.store(true, Ordering::SeqCst);
     }
@@ -408,11 +412,13 @@ impl InferenceEngine for MockEngine {
         Box::pin(async move {
             self.load_calls.fetch_add(1, Ordering::SeqCst);
             let name = target.name;
+            let supports_vision = target.mmproj_path.is_some();
             *self.status.lock().unwrap() = WeightHealthResponse {
                 status: EngineStatus::Ready,
                 weights_name: name.clone(),
                 error: None,
                 max_context_length: Some(32_768),
+                supports_vision,
             };
             self.idle_unloaded.store(false, Ordering::SeqCst);
             Ok(name)
@@ -433,6 +439,7 @@ impl InferenceEngine for MockEngine {
                 weights_name: "No weights loaded".to_string(),
                 error: Some("Download weights on the Weights page to run locally.".to_string()),
                 max_context_length: None,
+                supports_vision: false,
             };
             self.idle_unloaded.store(false, Ordering::SeqCst);
             Ok(())
@@ -515,6 +522,7 @@ async fn health_endpoint_reports_server_ok_and_weights_status_reflects_engine() 
             weights_name: "local-weights.gguf".to_string(),
             error: None,
             max_context_length: Some(32_768),
+            supports_vision: false,
         }
     );
 
@@ -523,6 +531,7 @@ async fn health_endpoint_reports_server_ok_and_weights_status_reflects_engine() 
         weights_name: "local-weights.gguf".to_string(),
         error: Some("Loading weights...".to_string()),
         max_context_length: None,
+        supports_vision: false,
     }));
     let loading_api = TestApi::spawn(ApiConfig::new().with_engine(loading_engine)).await;
     let loading_res: WeightHealthResponse = get_json!(loading_api, "/api/weights/status");
@@ -1112,6 +1121,7 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
         weights_name: "Broken Test (GGUF) · Q4_K_M".to_string(),
         error: Some("Loading weights...".to_string()),
         max_context_length: None,
+        supports_vision: false,
     }));
     let loading_api = TestApi::spawn(
         ApiConfig::new()
@@ -1136,6 +1146,7 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
         weights_name: "Broken Test (GGUF) · Q4_K_M".to_string(),
         error: Some("failed to load GGUF weights".to_string()),
         max_context_length: None,
+        supports_vision: false,
     }));
     let failed_api = TestApi::spawn(
         ApiConfig::new()
@@ -1343,6 +1354,9 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
             size_bytes: 10,
             quantization: Some("Q4_K_M".to_string()),
             license: None,
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         }
     );
     assert_eq!(bad_download.status(), StatusCode::BAD_REQUEST);
@@ -1358,6 +1372,9 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
             size_bytes: target.size_bytes,
             quantization: Some(target.quantization.clone()),
             license: Some("apache-2.0".to_string()),
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         }
     );
     assert!(
@@ -1462,6 +1479,7 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
                 weights_name: "Test Weights".to_string(),
                 error: None,
                 max_context_length: Some(32_768),
+                supports_vision: false,
             }
         }
         fn load_weights(&self, _target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
@@ -1612,6 +1630,7 @@ impl InferenceEngine for ScriptedToolEngine {
             weights_name: "Scripted Tool Engine".to_string(),
             error: None,
             max_context_length: Some(32_768),
+            supports_vision: false,
         }
     }
 
@@ -2003,6 +2022,9 @@ async fn startup_restore_auto_resumes_persisted_download_queue_end_to_end() {
             size_bytes: 51_200,
             quantization: Some("Q4_K_M".to_string()),
             license: None,
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         }
     );
     let after_b: WeightsResponse = post_json!(
@@ -2015,6 +2037,9 @@ async fn startup_restore_auto_resumes_persisted_download_queue_end_to_end() {
             size_bytes: payload_b.len() as u64,
             quantization: Some("Q8_0".to_string()),
             license: None,
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
         }
     );
     let id_a = after_b
@@ -2201,6 +2226,7 @@ async fn weights_unload_returns_conflict_while_streaming_or_loading() {
         weights_name: "Loading Test".to_string(),
         error: Some("Loading weights...".to_string()),
         max_context_length: None,
+        supports_vision: false,
     }));
     let loading_api = TestApi::spawn(ApiConfig::new().with_engine(loading_engine)).await;
     let conflict = loading_api.post("/api/weights/unload").await;
@@ -2423,6 +2449,7 @@ impl InferenceEngine for CapturingEngine {
             weights_name: self.weights_name.lock().unwrap().clone(),
             error: None,
             max_context_length: Some(32_768),
+            supports_vision: false,
         }
     }
 
@@ -2471,6 +2498,7 @@ impl InferenceEngine for PreTokenStatusEngine {
             weights_name: "Research Weights".to_string(),
             error: None,
             max_context_length: Some(32_768),
+            supports_vision: false,
         }
     }
 
@@ -2545,6 +2573,7 @@ impl InferenceEngine for GatedEngine {
             weights_name: "Gated Weights".to_string(),
             error: None,
             max_context_length: Some(32_768),
+            supports_vision: false,
         }
     }
 
@@ -2720,6 +2749,7 @@ async fn regenerate_endpoint_replaces_reply_validates_inputs_and_applies_updated
             seen_msgs[1],
             vec![InferenceMessage::User {
                 content: "Explain SQLite WAL".to_string(),
+                images: Vec::new(),
             }]
         );
         let seen_params = engine.seen_params.lock().unwrap();
@@ -3191,21 +3221,24 @@ async fn edit_user_message_endpoint_truncates_downstream_validates_inputs_and_sy
             seen_msgs[3],
             vec![
                 InferenceMessage::User {
-                    content: "Prompt 1".to_string()
+                    content: "Prompt 1".to_string(),
+                    images: Vec::new(),
                 },
                 InferenceMessage::Assistant {
                     content: "Reply 1".to_string(),
                     tool_calls: Vec::new(),
                 },
                 InferenceMessage::User {
-                    content: "Prompt 2".to_string()
+                    content: "Prompt 2".to_string(),
+                    images: Vec::new(),
                 },
                 InferenceMessage::Assistant {
                     content: "Reply 2".to_string(),
                     tool_calls: Vec::new(),
                 },
                 InferenceMessage::User {
-                    content: "Prompt 3 edited".to_string()
+                    content: "Prompt 3 edited".to_string(),
+                    images: Vec::new(),
                 },
             ]
         );
@@ -3254,14 +3287,16 @@ async fn edit_user_message_endpoint_truncates_downstream_validates_inputs_and_sy
         engine.seen_messages.lock().unwrap()[4],
         vec![
             InferenceMessage::User {
-                content: "Prompt 1".to_string()
+                content: "Prompt 1".to_string(),
+                images: Vec::new(),
             },
             InferenceMessage::Assistant {
                 content: "Reply 1".to_string(),
                 tool_calls: Vec::new(),
             },
             InferenceMessage::User {
-                content: "Prompt 2 edited".to_string()
+                content: "Prompt 2 edited".to_string(),
+                images: Vec::new(),
             },
         ]
     );
@@ -3290,6 +3325,7 @@ async fn edit_user_message_endpoint_truncates_downstream_validates_inputs_and_sy
         engine.seen_messages.lock().unwrap()[5],
         vec![InferenceMessage::User {
             content: "Fresh opening topic".to_string(),
+            images: Vec::new(),
         }]
     );
     let after_first: Conversation = get_json!(api, &conv_path);
@@ -4291,6 +4327,7 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
                 "/api/weights/local",
                 &LinkLocalWeightRequest {
                     path: "relative/model.gguf".to_string(),
+                    mmproj_path: None,
                 }
             )
             .status(),
@@ -4302,6 +4339,7 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
                 "/api/weights/local",
                 &LinkLocalWeightRequest {
                     path: external.join("missing.gguf").to_str().unwrap().to_string(),
+                    mmproj_path: None,
                 }
             )
             .status(),
@@ -4313,6 +4351,7 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
                 "/api/weights/local",
                 &LinkLocalWeightRequest {
                     path: bad_magic.to_str().unwrap().to_string(),
+                    mmproj_path: None,
                 }
             )
             .status(),
@@ -4324,6 +4363,7 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
                 "/api/weights/local",
                 &LinkLocalWeightRequest {
                     path: inside_cache.to_str().unwrap().to_string(),
+                    mmproj_path: None,
                 }
             )
             .status(),
@@ -4336,6 +4376,7 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
             "/api/weights/local",
             &LinkLocalWeightRequest {
                 path: single.to_str().unwrap().to_string(),
+                mmproj_path: None,
             }
         );
         assert_eq!(link_resp.status(), StatusCode::CREATED);
@@ -4364,6 +4405,7 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
                 "/api/weights/local",
                 &LinkLocalWeightRequest {
                     path: single.to_str().unwrap().to_string(),
+                    mmproj_path: None,
                 }
             )
             .status(),
@@ -4376,6 +4418,7 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
             "/api/weights/local",
             &LinkLocalWeightRequest {
                 path: split2.to_str().unwrap().to_string(),
+                mmproj_path: None,
             }
         );
         assert_eq!(split_resp.status(), StatusCode::CREATED);
@@ -4399,6 +4442,7 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
                 "/api/weights/local",
                 &LinkLocalWeightRequest {
                     path: split1.to_str().unwrap().to_string(),
+                    mmproj_path: None,
                 }
             )
             .status(),
@@ -4525,6 +4569,7 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
         .post(format!("{base}/api/weights/local"))
         .json(&LinkLocalWeightRequest {
             path: split1.to_str().unwrap().to_string(),
+            mmproj_path: None,
         })
         .send()
         .await
@@ -4615,6 +4660,7 @@ async fn context_settings_sync_weights_fit_forward_params_and_persist_streams_wi
                 weights_name: "Context Test Weights".to_string(),
                 error: None,
                 max_context_length: Some(16_384),
+                supports_vision: false,
             }
         }
 
@@ -4861,6 +4907,7 @@ async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow()
                 weights_name: "Test Weights".to_string(),
                 error: None,
                 max_context_length: Some(32_768),
+                supports_vision: false,
             }
         }
 
@@ -4993,7 +5040,7 @@ async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow()
     assert_eq!(saved.messages[0].attachments[0].id, csv_summary.id);
 
     let first_prompt = match &seen_messages.lock().unwrap()[0][0] {
-        InferenceMessage::User { content } => content.clone(),
+        InferenceMessage::User { content, .. } => content.clone(),
         other => panic!("expected first prompt to be User, got {other:?}"),
     };
     assert!(first_prompt.starts_with("User attached file: sales.csv\n\n<attached_file "));
@@ -5497,6 +5544,7 @@ async fn openai_models_and_idle_reload_lifecycle_states() {
         weights_name: "loading.gguf".to_string(),
         error: Some("Loading weights...".to_string()),
         max_context_length: None,
+        supports_vision: false,
     }));
     let loading_api = TestApi::spawn(ApiConfig::new().with_engine(loading_engine)).await;
     let _: Settings = patch_json!(
@@ -5525,6 +5573,7 @@ async fn openai_models_and_idle_reload_lifecycle_states() {
         weights_name: "broken.gguf".to_string(),
         error: Some("corrupt gguf header".to_string()),
         max_context_length: None,
+        supports_vision: false,
     }));
     let failed_api = TestApi::spawn(ApiConfig::new().with_engine(failed_engine)).await;
     let _: Settings = patch_json!(
@@ -5581,6 +5630,7 @@ async fn openai_chat_completions_translation_tools_thinking_streaming_errors_and
                 weights_name: "Qwen3.5 0.8B · Q4_K_M".to_string(),
                 error: None,
                 max_context_length: Some(32_768),
+                supports_vision: false,
             }
         }
 
@@ -5796,7 +5846,8 @@ async fn openai_chat_completions_translation_tools_thinking_streaming_errors_and
         assert_eq!(
             msgs[0],
             InferenceMessage::User {
-                content: "Check Lisbon".to_string()
+                content: "Check Lisbon".to_string(),
+                images: Vec::new(),
             }
         );
         assert_eq!(
@@ -5974,4 +6025,401 @@ async fn openai_chat_completions_translation_tools_thinking_streaming_errors_and
     )
     .await;
     assert_eq!(api.post_status("/api/weights/unload").await, StatusCode::OK);
+}
+
+/// Minimal valid 1x1 transparent PNG (67 bytes) for API image attachment tests.
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+/// Writes a minimal GGUF v3 file carrying `general.architecture = <arch>` for API tests.
+fn write_gguf_arch(path: &std::path::Path, arch: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let key = "general.architecture";
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GGUF");
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    bytes.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(arch.as_bytes());
+    if bytes.len() < 128 {
+        bytes.resize(128, 0);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn vision_sidecars_local_mmproj_image_content_and_pre_persistence_guards() {
+    use protocol::{AttachmentKind, AttachmentSummary};
+
+    struct VisionAwareEngine {
+        weights_name: Mutex<String>,
+        supports_vision: AtomicBool,
+        seen_messages: Arc<Mutex<Vec<Vec<InferenceMessage>>>>,
+        last_mmproj: Arc<Mutex<Option<std::path::PathBuf>>>,
+    }
+
+    impl InferenceEngine for VisionAwareEngine {
+        fn status(&self) -> WeightHealthResponse {
+            WeightHealthResponse {
+                status: EngineStatus::Ready,
+                weights_name: self.weights_name.lock().unwrap().clone(),
+                error: None,
+                max_context_length: Some(32_768),
+                supports_vision: self.supports_vision.load(Ordering::SeqCst),
+            }
+        }
+
+        fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async move {
+                *self.weights_name.lock().unwrap() = target.name.clone();
+                self.supports_vision
+                    .store(target.mmproj_path.is_some(), Ordering::SeqCst);
+                *self.last_mmproj.lock().unwrap() = target.mmproj_path;
+                Ok(target.name)
+            })
+        }
+
+        fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn acquire_activity_guard(&self) -> ActivityGuard {
+            ActivityGuard::default()
+        }
+
+        fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+        fn was_idle_unloaded(&self) -> bool {
+            false
+        }
+
+        fn stream_chat(
+            &self,
+            messages: Vec<InferenceMessage>,
+            _params: GenerationParams,
+        ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
+            self.seen_messages.lock().unwrap().push(messages);
+            let (tx, rx) = mpsc::unbounded();
+            let _ = tx.unbounded_send(InferenceEvent::Token("Observed reply.".to_string()));
+            let _ = tx.unbounded_send(InferenceEvent::Done);
+            Ok(rx)
+        }
+    }
+
+    let chat_bytes = b"vl-chat-payload".to_vec();
+    let mmproj_bytes = b"vl-mmproj-payload".to_vec();
+    let mock_hf = spawn_router(
+        Router::new()
+            .route(
+                "/custom/VL-Test-GGUF/resolve/main/VL-Test-Q4_K_M.gguf",
+                head({
+                    let len = chat_bytes.len();
+                    move || async move { hf_headers(len, "vl-chat-etag") }
+                })
+                .get({
+                    let body = chat_bytes.clone();
+                    move || {
+                        let body = body.clone();
+                        async move { (hf_headers(body.len(), "vl-chat-etag"), body) }
+                    }
+                }),
+            )
+            .route(
+                "/custom/VL-Test-GGUF/resolve/main/mmproj-F16.gguf",
+                head({
+                    let len = mmproj_bytes.len();
+                    move || async move { hf_headers(len, "vl-mmproj-etag") }
+                })
+                .get({
+                    let body = mmproj_bytes.clone();
+                    move || {
+                        let body = body.clone();
+                        async move { (hf_headers(body.len(), "vl-mmproj-etag"), body) }
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let weights_dir = tmp.path().join("hf-cache");
+    let external = tmp.path().join("external");
+    std::fs::create_dir_all(&weights_dir).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+
+    let store = Arc::new(WeightStore::new(weights_dir, vec![]).with_endpoint(Some(mock_hf)));
+    let seen_messages = Arc::new(Mutex::new(Vec::new()));
+    let last_mmproj = Arc::new(Mutex::new(None));
+    let engine = Arc::new(VisionAwareEngine {
+        weights_name: Mutex::new("VL Test · Q4_K_M".to_string()),
+        supports_vision: AtomicBool::new(false),
+        seen_messages: Arc::clone(&seen_messages),
+        last_mmproj: Arc::clone(&last_mmproj),
+    });
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_weights(store)
+            .with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>)
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+
+    // 1. Standalone POST /api/weights/vision/download + chat download auto-pairs mmproj on load.
+    let vis_snap: WeightsResponse = post_json!(
+        api,
+        "/api/weights/vision/download",
+        &DownloadHubVisionRequest {
+            repo: "custom/VL-Test-GGUF".to_string(),
+            display_name: Some("VL Test".to_string()),
+            files: vec!["mmproj-F16.gguf".to_string()],
+            size_bytes: mmproj_bytes.len() as u64,
+            quantization: Some("F16".to_string()),
+        }
+    );
+    let vision_id = vis_snap.vision_sidecars[0].id.clone();
+
+    let chat_snap: WeightsResponse = post_json!(
+        api,
+        "/api/weights/download",
+        &DownloadHubWeightRequest {
+            repo: "custom/VL-Test-GGUF".to_string(),
+            display_name: Some("VL Test".to_string()),
+            files: vec!["VL-Test-Q4_K_M.gguf".to_string()],
+            size_bytes: chat_bytes.len() as u64,
+            quantization: Some("Q4_K_M".to_string()),
+            license: None,
+            vision_files: None,
+            vision_size_bytes: None,
+            vision_quantization: None,
+        }
+    );
+    let chat_id = chat_snap.weights[0].variants[0].id.clone();
+
+    wait_until(
+        4,
+        "chat weight and vision sidecar should finish",
+        || async {
+            let snap: WeightsResponse = get_json!(api, "/api/weights");
+            snap.weights
+                .iter()
+                .flat_map(|m| m.variants.iter())
+                .any(|v| v.id == chat_id && v.supports_vision)
+        },
+    )
+    .await;
+
+    let _: WeightsResponse = post_ok_json!(api, &format!("/api/weights/{chat_id}/load"));
+    assert!(last_mmproj.lock().unwrap().is_some());
+    let status: WeightHealthResponse = get_json!(api, "/api/weights/status");
+    assert!(status.supports_vision);
+
+    // Deleting Vision sidecar while paired weight is active returns 409 Conflict.
+    assert_eq!(
+        api.delete_status(&format!("/api/weights/{vision_id}"))
+            .await,
+        StatusCode::CONFLICT
+    );
+
+    // 2. Local link with valid clip mmproj succeeds; invalid non-clip mmproj returns 400.
+    let local_model = external.join("Local-VL-Q4_K_M.gguf");
+    let local_clip = external.join("mmproj-F16.gguf");
+    let local_bad = external.join("plain-llama.gguf");
+    write_gguf_arch(&local_model, "qwen2vl");
+    write_gguf_arch(&local_clip, "clip");
+    write_gguf_arch(&local_bad, "llama");
+
+    assert_eq!(
+        post_json_resp!(
+            api,
+            "/api/weights/local",
+            &LinkLocalWeightRequest {
+                path: local_model.to_str().unwrap().to_string(),
+                mmproj_path: Some(local_bad.to_str().unwrap().to_string()),
+            }
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let linked_resp = post_json_resp!(
+        api,
+        "/api/weights/local",
+        &LinkLocalWeightRequest {
+            path: local_model.to_str().unwrap().to_string(),
+            mmproj_path: Some(local_clip.to_str().unwrap().to_string()),
+        }
+    );
+    assert_eq!(linked_resp.status(), StatusCode::CREATED);
+    let linked_snap: WeightsResponse = linked_resp.json().await.unwrap();
+    assert!(
+        linked_snap
+            .weights
+            .iter()
+            .flat_map(|m| m.variants.iter())
+            .any(|v| v.source == WeightSource::Local && v.supports_vision)
+    );
+
+    // 3. Image upload + GET /api/attachments/{id}/content headers + 404 on text attachments.
+    let img_resp = upload_attachment(&api, "pixel.png", TINY_PNG).await;
+    assert_eq!(img_resp.status(), StatusCode::CREATED);
+    let img: AttachmentSummary = img_resp.json().await.unwrap();
+    assert_eq!(img.kind, AttachmentKind::Image);
+    assert_eq!(img.image_width, Some(1));
+    assert_eq!(img.image_height, Some(1));
+
+    let content_resp = api
+        .get(&format!("/api/attachments/{}/content", img.id))
+        .await;
+    assert_eq!(content_resp.status(), StatusCode::OK);
+    assert_eq!(
+        content_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        content_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        content_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(
+        content_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=31536000, immutable")
+    );
+    assert_eq!(content_resp.bytes().await.unwrap().as_ref(), TINY_PNG);
+
+    let txt: AttachmentSummary = upload_attachment(&api, "note.txt", b"plain text")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        api.get_status(&format!("/api/attachments/{}/content", txt.id))
+            .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // 4. Text-only weights reject new image turn with 400 BEFORE persisting and keep staged image.
+    engine.supports_vision.store(false, Ordering::SeqCst);
+    let conv: Conversation = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest::default()
+    )
+    .json()
+    .await
+    .unwrap();
+    let rejected = post_json_resp!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: "Describe this".to_string(),
+            attachment_ids: vec![img.id.clone()],
+        }
+    );
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let unchanged: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    assert!(unchanged.messages.is_empty());
+    // Staged image is still intact so user can load Vision weights and retry immediately.
+    assert_eq!(
+        api.get_status(&format!("/api/attachments/{}/content", img.id))
+            .await,
+        StatusCode::OK
+    );
+
+    // 5. Re-enable Vision: send image turn -> InferenceMessage::User carries image bytes.
+    engine.supports_vision.store(true, Ordering::SeqCst);
+    let events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: "Describe this".to_string(),
+            attachment_ids: vec![img.id.clone()],
+        }
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done)));
+    {
+        let passes = seen_messages.lock().unwrap();
+        assert!(matches!(
+            &passes[0][0],
+            InferenceMessage::User { content, images }
+                if content == "Describe this" && images.len() == 1 && images[0].bytes == TINY_PNG
+        ));
+    }
+
+    // 6. Switch back to text-only weights:
+    //    - Regenerate on image turn -> 400 Bad Request
+    //    - Edit image turn keeping image -> 400 Bad Request
+    //    - Text-only follow-up turn -> succeeds, omitting historical bitmap with plain placeholder note!
+    engine.supports_vision.store(false, Ordering::SeqCst);
+    let after_img: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    let u1_id = after_img.messages[0].id;
+    let a1_id = after_img.messages[1].id;
+
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &format!("/api/conversations/{}/regenerate", conv.id),
+            &RegenerateReplyRequest {
+                expected_message_id: Some(a1_id),
+            }
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_json_resp!(
+            api,
+            &format!("/api/conversations/{}/messages/{}/edit", conv.id, u1_id),
+            &EditConversationMessageRequest {
+                content: "Edited with image".to_string(),
+                expected_last_message_id: Some(a1_id),
+                attachment_ids: None,
+            }
+        )
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let followup_events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: "Text-only follow up".to_string(),
+            attachment_ids: Vec::new(),
+        }
+    );
+    assert!(matches!(followup_events.last(), Some(StreamEvent::Done)));
+    {
+        let passes = seen_messages.lock().unwrap();
+        let last_pass = passes.last().unwrap();
+        assert!(matches!(
+            &last_pass[0],
+            InferenceMessage::User { content, images }
+                if images.is_empty()
+                    && content.contains("[Attached image omitted: pixel.png (current weights do not support vision)]")
+        ));
+    }
 }

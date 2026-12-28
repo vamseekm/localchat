@@ -6,16 +6,19 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use futures::Stream;
 use inference::{ActivityGuard, InferenceEngine, WeightsTarget};
 use protocol::{
-    ChatMessage, EngineStatus, GenerationParams, PYTHON_TOOL_NAME, Settings, StreamEvent,
+    EngineStatus, GenerationParams, InferenceMessage, PYTHON_TOOL_NAME, Settings, StreamEvent,
     WEB_SEARCH_TOOL_NAME, WeightsResponse,
 };
 use sandbox::{SandboxFile, SandboxRunner};
 use storage::Storage;
 use tools::ToolRegistry;
 use weights::{WeightError, WeightStore};
+
+use crate::http_error::ApiError;
 
 /// Boxed [`StreamEvent`] stream returned by [`AppState::start_chat_stream`].
 pub(crate) type ChatEventStream = Pin<Box<dyn Stream<Item = StreamEvent> + Send>>;
@@ -81,7 +84,32 @@ impl AppState {
             name: resolved.name,
             format: resolved.format,
             path: resolved.path,
+            mmproj_path: resolved.mmproj_path,
         })
+    }
+
+    /// Rejects a user turn carrying attached images with `400 Bad Request` when the active weights
+    /// are not vision-capable so the browser keeps the draft text and staged images intact.
+    ///
+    /// # Errors
+    /// Returns [`ApiError`] (`400 Bad Request`) when weights are not ready with Vision enabled.
+    pub(crate) fn ensure_vision_supported(&self) -> Result<(), ApiError> {
+        let health = self.engine.status();
+        match health.status {
+            EngineStatus::Ready if health.supports_vision => Ok(()),
+            EngineStatus::Ready => Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Current weights do not support images. Load weights with Vision or remove the attached images.",
+            )),
+            EngineStatus::Loading => Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Weights are still loading. Try again in a moment.",
+            )),
+            EngineStatus::Unloaded | EngineStatus::Failed => Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Load weights with Vision before sending images.",
+            )),
+        }
     }
 
     /// Builds a point-in-time [`WeightsResponse`] combining catalog entries, disk state, active
@@ -132,7 +160,7 @@ impl AppState {
     /// Returns the inference engine's readiness error when weights are not ready.
     pub(crate) fn start_chat_stream(
         &self,
-        messages: Vec<ChatMessage>,
+        messages: Vec<InferenceMessage>,
         params: GenerationParams,
         enable_web_search: bool,
         enable_python: bool,

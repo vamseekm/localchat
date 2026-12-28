@@ -59,38 +59,55 @@ pub(crate) async fn handle(
         ));
     }
     let prompt_rows = &conversation.messages[..conversation.messages.len() - 1];
-    if !matches!(prompt_rows.last(), Some(prev) if prev.role == Role::User) {
+    let Some(prev_user) = prompt_rows.last().filter(|prev| prev.role == Role::User) else {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "cannot regenerate without a preceding user message",
         ));
+    };
+
+    // Load active attachments and verify Vision support if the regenerated user turn carries images.
+    let conv_attachments = state.storage.load_conversation_attachments(&id).await?;
+    let turn_guard = state.engine.acquire_activity_guard();
+    let regenerated_turn_has_images = conv_attachments
+        .iter()
+        .any(|att| att.message_id == Some(prev_user.id) && att.summary.kind.is_image());
+    if regenerated_turn_has_images {
+        if let Err(message) = state
+            .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
+            .await
+        {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
+        }
+        state.ensure_vision_supported()?;
+    } else if let Err(message) = state
+        .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
+        .await
+    {
+        return Ok(single_error_sse(message));
     }
 
-    // Load active attachments and resolve the effective per-conversation system prompt atomically.
-    let conv_attachments = state.storage.load_conversation_attachments(&id).await?;
+    // Resolve the effective per-conversation system prompt atomically.
     let mut params = settings.generation_params();
     params.system_prompt = state
         .storage
         .resolve_conversation_system_prompt(&id)
         .await?;
 
-    let (prompt_messages, mounted) =
-        assemble_turn_context(prompt_rows, &conv_attachments, None, params.context_length);
+    let supports_vision = state.engine.status().supports_vision;
+    let (prompt_messages, mounted) = assemble_turn_context(
+        prompt_rows,
+        &conv_attachments,
+        None,
+        params.context_length,
+        supports_vision,
+    );
     append_sandbox_system_note(
         &mut params.system_prompt,
         state.python_tool_enabled(settings.enable_python),
         &mounted,
     );
     let sandbox_files = to_sandbox_files(&mounted);
-
-    // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
-    let turn_guard = state.engine.acquire_activity_guard();
-    if let Err(message) = state
-        .ensure_weights_ready_for_chat(settings.active_weight_id.as_deref())
-        .await
-    {
-        return Ok(single_error_sse(message));
-    }
 
     // Start streaming replacement reply excluding the superseded assistant turn.
     let expected_message_id = last.id;

@@ -7,6 +7,7 @@ description = "Local chat file validation, text/PDF extraction, prompt formattin
 repository.workspace = true
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 pdf-extract = "0.12"
 protocol = { path = "../protocol" }
 serde_json.workspace = true

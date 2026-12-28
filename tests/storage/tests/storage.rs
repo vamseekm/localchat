@@ -1800,6 +1800,8 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
                     entry_path: "/models/a.gguf".to_string(),
                     files: vec!["a.gguf".to_string()],
                     size_bytes: 1024,
+                    mmproj_path: None,
+                    mmproj_size_bytes: None,
                 })
                 .await,
             Err(StorageError::InvalidInput(_))
@@ -1812,6 +1814,8 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
                     entry_path: "/models/a.gguf".to_string(),
                     files: vec![],
                     size_bytes: 1024,
+                    mmproj_path: None,
+                    mmproj_size_bytes: None,
                 })
                 .await,
             Err(StorageError::InvalidInput(_))
@@ -1825,6 +1829,8 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
                 entry_path: "/Volumes/DriveA/models/Qwen3-8B-Q4_K_M.gguf".to_string(),
                 files: vec!["Qwen3-8B-Q4_K_M.gguf".to_string()],
                 size_bytes: 5_368_709_120,
+                mmproj_path: None,
+                mmproj_size_bytes: None,
             })
             .await
             .unwrap();
@@ -1832,6 +1838,8 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
         assert_eq!(first.active_label, "Qwen3 8B · Q4_K_M · Local");
         assert_eq!(first.files, vec!["Qwen3-8B-Q4_K_M.gguf"]);
         assert_eq!(first.size_bytes, 5_368_709_120);
+        assert_eq!(first.mmproj_path, None);
+        assert_eq!(first.mmproj_size_bytes, None);
 
         // Duplicate active entry_path maps cleanly to StorageError::Conflict.
         assert!(matches!(
@@ -1842,6 +1850,8 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
                     entry_path: "/Volumes/DriveA/models/Qwen3-8B-Q4_K_M.gguf".to_string(),
                     files: vec!["Qwen3-8B-Q4_K_M.gguf".to_string()],
                     size_bytes: 5_368_709_120,
+                    mmproj_path: None,
+                    mmproj_size_bytes: None,
                 })
                 .await,
             Err(StorageError::Conflict(_))
@@ -1855,12 +1865,14 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
                 entry_path: "/Volumes/DriveB/backup/Qwen3-8B-Q4_K_M.gguf".to_string(),
                 files: vec!["Qwen3-8B-Q4_K_M.gguf".to_string()],
                 size_bytes: 5_368_709_120,
+                mmproj_path: None,
+                mmproj_size_bytes: None,
             })
             .await
             .unwrap();
         assert_eq!(second.active_label, "Qwen3 8B · Q4_K_M · Local (backup)");
 
-        // Same name + quant + same parent folder name adds a numeric suffix.
+        // Same name + quant + same parent folder name adds a numeric suffix and stores optional mmproj.
         let third = store
             .create_local_weight(NewLocalWeight {
                 name: "Qwen3 8B".to_string(),
@@ -1871,11 +1883,18 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
                     "Qwen3-8B-Q4_K_M-00002-of-00002.gguf".to_string(),
                 ],
                 size_bytes: 9_000_000_000,
+                mmproj_path: Some("/Volumes/DriveC/backup/mmproj-F16.gguf".to_string()),
+                mmproj_size_bytes: Some(850_000_000),
             })
             .await
             .unwrap();
         assert_eq!(third.active_label, "Qwen3 8B · Q4_K_M · Local (backup 2)");
         assert_eq!(third.files.len(), 2);
+        assert_eq!(
+            third.mmproj_path.as_deref(),
+            Some("/Volumes/DriveC/backup/mmproj-F16.gguf")
+        );
+        assert_eq!(third.mmproj_size_bytes, Some(850_000_000));
 
         // Soft-deleting an active local weight clears matching settings.active_weight_id atomically.
         store
@@ -1927,6 +1946,8 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
                 entry_path: "/Volumes/DriveA/models/Qwen3-8B-Q4_K_M.gguf".to_string(),
                 files: vec!["Qwen3-8B-Q4_K_M.gguf".to_string()],
                 size_bytes: 5_368_709_120,
+                mmproj_path: None,
+                mmproj_size_bytes: None,
             })
             .await
             .unwrap();
@@ -1936,16 +1957,17 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
         (relinked.id, second.id, third.id)
     };
 
-    // Reopening from disk preserves active local weights and excludes soft-deleted rows.
+    // Reopening from disk preserves active local weights (including mmproj fields) and excludes soft-deleted rows.
     let reopened = Storage::open(&db_path).await.unwrap();
     let listed = reopened.list_local_weights().await.unwrap();
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().any(|w| w.id == first_id));
-    assert!(
-        listed
-            .iter()
-            .any(|w| w.id == third_id && w.files.len() == 2)
-    );
+    assert!(listed.iter().any(|w| {
+        w.id == third_id
+            && w.files.len() == 2
+            && w.mmproj_path.as_deref() == Some("/Volumes/DriveC/backup/mmproj-F16.gguf")
+            && w.mmproj_size_bytes == Some(850_000_000)
+    }));
     assert!(!listed.iter().any(|w| w.id == second_id));
 }
 
@@ -1965,7 +1987,10 @@ async fn attachments_lifecycle_binding_edit_fork_cleanup_and_soft_delete_cascade
             size_bytes: 20,
             extracted_chars: 20,
             content_text: "region,val\nwest,10\n".to_string(),
+            content_blob: None,
             page_count: None,
+            image_width: None,
+            image_height: None,
             truncated: false,
         })
         .await
@@ -1982,7 +2007,10 @@ async fn attachments_lifecycle_binding_edit_fork_cleanup_and_soft_delete_cascade
             size_bytes: 5,
             extracted_chars: 5,
             content_text: "hello".to_string(),
+            content_blob: None,
             page_count: None,
+            image_width: None,
+            image_height: None,
             truncated: false,
         })
         .await
@@ -2001,7 +2029,10 @@ async fn attachments_lifecycle_binding_edit_fork_cleanup_and_soft_delete_cascade
             size_bytes: 4,
             extracted_chars: 4,
             content_text: "# hi".to_string(),
+            content_blob: None,
             page_count: None,
+            image_width: None,
+            image_height: None,
             truncated: false,
         })
         .await
@@ -2021,7 +2052,10 @@ async fn attachments_lifecycle_binding_edit_fork_cleanup_and_soft_delete_cascade
             size_bytes: 1200,
             extracted_chars: 18,
             content_text: "Quarterly summary.".to_string(),
+            content_blob: None,
             page_count: Some(3),
+            image_width: None,
+            image_height: None,
             truncated: false,
         })
         .await
@@ -2034,7 +2068,10 @@ async fn attachments_lifecycle_binding_edit_fork_cleanup_and_soft_delete_cascade
             size_bytes: 25,
             extracted_chars: 25,
             content_text: "k,v\nrev,100\n".to_string(),
+            content_blob: None,
             page_count: None,
+            image_width: None,
+            image_height: None,
             truncated: false,
         })
         .await
@@ -2147,6 +2184,198 @@ async fn attachments_lifecycle_binding_edit_fork_cleanup_and_soft_delete_cascade
             .get_attachment(&forked.messages[0].attachments[0].id)
             .await
             .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn image_attachments_store_blobs_enforce_combined_cap_and_clone_across_edit_and_fork() {
+    use protocol::{ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES, AttachmentKind};
+    use storage::NewAttachment;
+
+    let store = Storage::in_memory().await.unwrap();
+
+    // Missing or empty image blob is rejected.
+    assert!(matches!(
+        store
+            .create_staged_attachment(NewAttachment {
+                filename: "empty.png".to_string(),
+                kind: AttachmentKind::Image,
+                media_type: "image/png".to_string(),
+                size_bytes: 10,
+                extracted_chars: 0,
+                content_text: String::new(),
+                content_blob: None,
+                page_count: None,
+                image_width: Some(10),
+                image_height: Some(10),
+                truncated: false,
+            })
+            .await,
+        Err(StorageError::InvalidInput(_))
+    ));
+
+    let img_bytes = vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4];
+    let img_1 = store
+        .create_staged_attachment(NewAttachment {
+            filename: "chart.png".to_string(),
+            kind: AttachmentKind::Image,
+            media_type: "image/png".to_string(),
+            size_bytes: img_bytes.len() as u64,
+            extracted_chars: 0,
+            content_text: String::new(),
+            content_blob: Some(img_bytes.clone()),
+            page_count: None,
+            image_width: Some(640),
+            image_height: Some(480),
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(img_1.kind, AttachmentKind::Image);
+    assert_eq!(img_1.image_width, Some(640));
+    assert_eq!(img_1.image_height, Some(480));
+
+    let txt = store
+        .create_staged_attachment(NewAttachment {
+            filename: "note.txt".to_string(),
+            kind: AttachmentKind::Text,
+            media_type: "text/plain".to_string(),
+            size_bytes: 5,
+            extracted_chars: 5,
+            content_text: "hello".to_string(),
+            content_blob: None,
+            page_count: None,
+            image_width: None,
+            image_height: None,
+            truncated: false,
+        })
+        .await
+        .unwrap();
+
+    // get_attachment_content serves image bytes and returns NotFound for text attachments.
+    assert_eq!(
+        store.get_attachment_content(&img_1.id).await.unwrap(),
+        ("image/png".to_string(), img_bytes.clone())
+    );
+    assert!(matches!(
+        store.get_attachment_content(&txt.id).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(
+        store
+            .attachments_include_image(std::slice::from_ref(&img_1.id))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .attachments_include_image(std::slice::from_ref(&txt.id))
+            .await
+            .unwrap()
+    );
+
+    // 20 MiB combined image cap rejects three 8 MiB images on one message.
+    let big_blob = vec![0xAA; 8 * 1024 * 1024];
+    assert!(big_blob.len() <= ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES);
+    let mut big_ids = Vec::new();
+    for idx in 0..3 {
+        let created = store
+            .create_staged_attachment(NewAttachment {
+                filename: format!("big-{idx}.jpg"),
+                kind: AttachmentKind::Image,
+                media_type: "image/jpeg".to_string(),
+                size_bytes: big_blob.len() as u64,
+                extracted_chars: 0,
+                content_text: String::new(),
+                content_blob: Some(big_blob.clone()),
+                page_count: None,
+                image_width: Some(1024),
+                image_height: Some(1024),
+                truncated: false,
+            })
+            .await
+            .unwrap();
+        big_ids.push(created.id);
+    }
+    let conv = store.create_conversation(None, None).await.unwrap();
+    assert!(matches!(
+        store
+            .append_message_with_attachments(
+                &conv.id,
+                Role::User,
+                "Too big",
+                None,
+                None,
+                &[],
+                &big_ids
+            )
+            .await,
+        Err(StorageError::InvalidInput(_))
+    ));
+    // Deleting one staged image clears its content so get_attachment_content returns NotFound.
+    store.delete_staged_attachment(&big_ids[0]).await.unwrap();
+    assert!(matches!(
+        store.get_attachment_content(&big_ids[0]).await,
+        Err(StorageError::NotFound(_))
+    ));
+
+    // Bind image + text, then fork and edit, confirming blobs and dimensions survive intact.
+    let u1 = store
+        .append_message_with_attachments(
+            &conv.id,
+            Role::User,
+            "Look at this",
+            None,
+            None,
+            &[],
+            &[img_1.id.clone(), txt.id.clone()],
+        )
+        .await
+        .unwrap();
+    let a1 = store
+        .append_message(&conv.id, Role::Assistant, "Nice chart.", None, None)
+        .await
+        .unwrap();
+
+    let loaded_conv = store.get_conversation(&conv.id).await.unwrap();
+    assert_eq!(
+        loaded_conv.messages[0].attachments[0].image_width,
+        Some(640)
+    );
+    assert_eq!(
+        loaded_conv.messages[0].attachments[0].image_height,
+        Some(480)
+    );
+
+    let forked = store
+        .fork_conversation(&conv.id, a1.id, None, None, None)
+        .await
+        .unwrap();
+    let forked_img_id = &forked.messages[0].attachments[0].id;
+    assert_ne!(forked_img_id, &img_1.id);
+    assert_eq!(
+        store.get_attachment_content(forked_img_id).await.unwrap(),
+        ("image/png".to_string(), img_bytes.clone())
+    );
+
+    let edited = store
+        .replace_from_user_message(&UserMessageEdit {
+            conversation_id: conv.id.clone(),
+            target_message_id: u1.id,
+            expected_last_message_id: a1.id,
+            user_content: "Edited with image".to_string(),
+            assistant_content: "Updated answer.".to_string(),
+            weights_name: None,
+            weight_id: None,
+            sources: Vec::new(),
+            attachment_ids: Some(vec![img_1.id.clone()]),
+        })
+        .await
+        .unwrap();
+    let edited_img_id = &edited.messages[0].attachments[0].id;
+    assert_eq!(
+        store.get_attachment_content(edited_img_id).await.unwrap(),
+        ("image/png".to_string(), img_bytes)
     );
 }
 

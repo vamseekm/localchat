@@ -29,6 +29,8 @@ pub struct NewLocalWeight {
     pub entry_path: String,
     pub files: Vec<String>,
     pub size_bytes: u64,
+    pub mmproj_path: Option<String>,
+    pub mmproj_size_bytes: Option<u64>,
 }
 
 impl Storage {
@@ -77,6 +79,20 @@ impl Storage {
         let size_bytes_i64 = i64::try_from(input.size_bytes).map_err(|_| {
             StorageError::InvalidInput("local weight size exceeds SQLite integer limit".to_string())
         })?;
+        let mmproj_path = input
+            .mmproj_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mmproj_size_bytes_i64 = match (mmproj_path.is_some(), input.mmproj_size_bytes) {
+            (true, Some(size)) => Some(i64::try_from(size).map_err(|_| {
+                StorageError::InvalidInput(
+                    "local Vision file size exceeds SQLite integer limit".to_string(),
+                )
+            })?),
+            _ => None,
+        };
         let files_json = serde_json::to_string(&input.files)
             .map_err(StorageError::db_err("failed to encode local weight files"))?;
 
@@ -108,6 +124,8 @@ impl Storage {
                 active_label: &active_label,
                 created_at: now,
                 updated_at: now,
+                mmproj_path: mmproj_path.as_deref(),
+                mmproj_size_bytes: mmproj_size_bytes_i64,
             };
             diesel::insert_into(local_weights::table)
                 .values(&new_row)
@@ -124,6 +142,8 @@ impl Storage {
                 size_bytes: input.size_bytes,
                 active_label,
                 created_at: now,
+                mmproj_path,
+                mmproj_size_bytes: mmproj_size_bytes_i64.and_then(|size| u64::try_from(size).ok()),
             })
         })
         .await
@@ -189,6 +209,15 @@ fn row_to_linked_local_weight(row: LocalWeightRow) -> Result<LinkedLocalWeight, 
     let size_bytes = u64::try_from(row.size_bytes).map_err(|_| {
         StorageError::Internal(format!("local weight `{}` has negative size_bytes", row.id))
     })?;
+    let mmproj_size_bytes = match row.mmproj_size_bytes {
+        Some(raw) => Some(u64::try_from(raw).map_err(|_| {
+            StorageError::Internal(format!(
+                "local weight `{}` has negative mmproj_size_bytes",
+                row.id
+            ))
+        })?),
+        None => None,
+    };
     Ok(LinkedLocalWeight {
         id: row.id,
         name: row.name,
@@ -198,6 +227,8 @@ fn row_to_linked_local_weight(row: LocalWeightRow) -> Result<LinkedLocalWeight, 
         size_bytes,
         active_label: row.active_label,
         created_at: row.created_at,
+        mmproj_path: row.mmproj_path,
+        mmproj_size_bytes,
     })
 }
 

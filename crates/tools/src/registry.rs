@@ -10,8 +10,8 @@ use futures::{
     channel::mpsc::{self, UnboundedReceiver, UnboundedSender},
 };
 use protocol::{
-    ChatMessage, GenerationParams, InferenceEvent, InferenceMessage, ParsedMessage, StreamEvent,
-    ToolCall, ToolDefinition, WEB_SEARCH_TOOL_NAME,
+    GenerationParams, InferenceEvent, InferenceMessage, ParsedMessage, StreamEvent, ToolCall,
+    ToolDefinition, WEB_SEARCH_TOOL_NAME,
 };
 use research::ResearchClient;
 use sandbox::{SandboxFile, SandboxRunner};
@@ -147,7 +147,7 @@ impl ToolRegistry {
     /// Returns the pass-1 error string from `stream_chat` when weights are not ready.
     pub fn run_chat<F>(
         self: &Arc<Self>,
-        history: Vec<ChatMessage>,
+        messages: Vec<InferenceMessage>,
         mut params: GenerationParams,
         enabled_tools: &[&str],
         sandbox_files: Vec<SandboxFile>,
@@ -169,8 +169,6 @@ impl ToolRegistry {
             .collect();
         params.tools = active_defs;
 
-        let messages: Vec<InferenceMessage> =
-            history.into_iter().map(InferenceMessage::from).collect();
         let first_rx = stream_chat(messages.clone(), params.clone())?;
 
         let (tx, rx) = mpsc::unbounded();

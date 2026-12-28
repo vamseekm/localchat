@@ -1184,28 +1184,6 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=mkl_rt");
     }
 
-    // MTMD depends on the hashing functionality.
-    if cfg!(feature = "mtmd") && !build_shared_libs {
-        let dir = build_dir
-            .join("build")
-            .join("vendor")
-            .join("hash")
-            .join("**");
-        let vendor_hash_libs = extract_lib_names(&dir, &target_os, false);
-        assert_eq!(
-            vendor_hash_libs.len(),
-            1,
-            "unknown vendor-hash archive found in {dir:?}: {vendor_hash_libs:?}",
-        );
-
-        let lib = &vendor_hash_libs[0];
-        println!(
-            "cargo:rustc-link-search=native={}",
-            lib.parent().unwrap().display()
-        );
-        println!("cargo:rustc-link-lib=static={}", lib_name(lib));
-    }
-
     // Link libraries
     let llama_libs_kind = if build_shared_libs
         || (cfg!(feature = "system-ggml") && !cfg!(feature = "system-ggml-static"))
@@ -1274,6 +1252,31 @@ fn main() {
         );
         debug_log!("LINK {link}",);
         println!("{link}",);
+    }
+
+    // MTMD depends on llama.cpp's vendored hash and wuffs static archives. Emit them after
+    // `libmtmd` so single-pass static linkers (GNU ld / lld) resolve all symbols cleanly.
+    if cfg!(feature = "mtmd") && !build_shared_libs {
+        for vendor_subdir in ["hash", "wuffs"] {
+            let dir = build_dir
+                .join("build")
+                .join("vendor")
+                .join(vendor_subdir)
+                .join("**");
+            let vendor_libs = extract_lib_names(&dir, &target_os, false);
+            assert_eq!(
+                vendor_libs.len(),
+                1,
+                "expected 1 vendor-{vendor_subdir} archive in {dir:?}, found: {vendor_libs:?}",
+            );
+
+            let lib = &vendor_libs[0];
+            println!(
+                "cargo:rustc-link-search=native={}",
+                lib.parent().unwrap().display()
+            );
+            println!("cargo:rustc-link-lib=static={}", lib_name(lib));
+        }
     }
 
     // OpenMP

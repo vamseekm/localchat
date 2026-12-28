@@ -4,7 +4,8 @@ use garde::Validate;
 use serde::{Deserialize, Serialize};
 
 use crate::validate::{
-    optional_non_blank, unquote_local_path, valid_gguf_files, valid_hf_repo, valid_local_gguf_path,
+    optional_gguf_files, optional_local_gguf_path, optional_non_blank, unquote_local_path,
+    valid_gguf_files, valid_hf_repo, valid_local_gguf_path,
 };
 
 /// Checkpoint packaging format supported by the local inference engine.
@@ -105,6 +106,8 @@ pub struct MemoryFit {
     pub level: MemoryFitLevel,
     pub estimated_bytes: u64,
     pub weights_bytes: u64,
+    #[serde(default)]
+    pub vision_bytes: u64,
     pub kv_overhead_bytes: u64,
     pub budget_bytes: u64,
 }
@@ -125,6 +128,32 @@ pub struct WeightVariant {
     pub source: WeightSource,
     #[serde(default)]
     pub local_path: Option<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_quantization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_path: Option<String>,
+    #[serde(default)]
+    pub vision_missing: bool,
+}
+
+/// One repo-scoped Vision (`mmproj`) sidecar tracked in the local Hugging Face cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisionSidecar {
+    pub id: String,
+    pub repo: String,
+    pub model_name: String,
+    pub quantization: String,
+    pub files: Vec<String>,
+    pub size_bytes: u64,
+    pub download: WeightDownloadState,
+    #[serde(default)]
+    pub in_use: bool,
 }
 
 /// One grouped weights model entry returned by `GET /api/weights`, containing one or more
@@ -146,6 +175,8 @@ pub struct WeightsResponse {
     #[serde(default)]
     pub host_memory: Option<HostMemory>,
     pub weights: Vec<WeightRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vision_sidecars: Vec<VisionSidecar>,
 }
 
 /// Ordering applied to Hugging Face GGUF repository browse and search results.
@@ -269,6 +300,12 @@ pub struct HubAuxiliaryFile {
     pub role: HubAuxiliaryRole,
     pub size_bytes: u64,
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<WeightDownloadState>,
 }
 
 /// One downloadable GGUF precision variant (single file or grouped split shards) from a Hugging
@@ -298,7 +335,7 @@ pub struct HubWeightFilesResponse {
 }
 
 /// Validated request payload for `POST /api/weights/download` to start a custom Hugging Face GGUF
-/// download.
+/// download, optionally queuing a repo-scoped Vision (`mmproj`) sidecar right behind it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
 pub struct DownloadHubWeightRequest {
     #[garde(custom(valid_hf_repo))]
@@ -313,6 +350,33 @@ pub struct DownloadHubWeightRequest {
     pub quantization: Option<String>,
     #[garde(custom(optional_non_blank))]
     pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(optional_gguf_files))]
+    pub vision_files: Option<Vec<String>>,
+    #[serde(default)]
+    #[garde(skip)]
+    pub vision_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(optional_non_blank))]
+    pub vision_quantization: Option<String>,
+}
+
+/// Validated request payload for `POST /api/weights/vision/download` to download one repo-scoped
+/// Vision (`mmproj`) sidecar file independently.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct DownloadHubVisionRequest {
+    #[garde(custom(valid_hf_repo))]
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(optional_non_blank))]
+    pub display_name: Option<String>,
+    #[garde(custom(valid_gguf_files))]
+    pub files: Vec<String>,
+    #[garde(skip)]
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(optional_non_blank))]
+    pub quantization: Option<String>,
 }
 
 /// Persisted local `.gguf` file (or complete split-shard set) linked from outside the Hugging Face
@@ -327,14 +391,22 @@ pub struct LinkedLocalWeight {
     pub size_bytes: u64,
     pub active_label: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj_size_bytes: Option<u64>,
 }
 
 /// Validated request payload for `POST /api/weights/local` to link an existing local `.gguf` file
-/// or split-shard set stored outside the Hugging Face cache.
+/// or split-shard set stored outside the Hugging Face cache, with an optional local Vision
+/// (`mmproj`) file path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
 pub struct LinkLocalWeightRequest {
     #[garde(custom(valid_local_gguf_path))]
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(optional_local_gguf_path))]
+    pub mmproj_path: Option<String>,
 }
 
 impl LinkLocalWeightRequest {
@@ -342,5 +414,11 @@ impl LinkLocalWeightRequest {
     /// removed, or `None` if quotes are mismatched or the resulting path is empty.
     pub fn unquoted_path(&self) -> Option<&str> {
         unquote_local_path(&self.path)
+    }
+
+    /// Returns the optional Vision (`mmproj`) path with at most one matching pair of outer single
+    /// or double quotes removed, or `None` when omitted, empty, or mismatched.
+    pub fn unquoted_mmproj_path(&self) -> Option<&str> {
+        self.mmproj_path.as_deref().and_then(unquote_local_path)
     }
 }

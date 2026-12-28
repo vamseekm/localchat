@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use attachments::{
     AttachmentPrompt, PromptAttachment, PromptMessage, SandboxAttachment, SandboxProjection,
 };
-use protocol::{ChatMessage, Role, StoredMessage};
+use protocol::{InferenceMessage, Role, StoredMessage};
 use sandbox::SandboxFile;
 use storage::StoredAttachment;
 
@@ -20,6 +20,7 @@ pub(crate) fn to_prompt_attachment(stored: &StoredAttachment) -> PromptAttachmen
         page_count: stored.summary.page_count,
         truncated: stored.summary.truncated,
         content_text: stored.content_text.clone(),
+        content_blob: stored.content_blob.clone(),
     }
 }
 
@@ -58,9 +59,10 @@ pub(crate) fn append_sandbox_system_note(
     }
 }
 
-/// Builds prompt [`ChatMessage`] turns (with `<attached_file>` blocks injected after user text)
-/// and matching read-only [`SandboxAttachment`] entries for `stored_messages` plus an optional
-/// uncommitted trailing edited user turn.
+/// Builds prompt [`InferenceMessage`] turns (with `<attached_file>` blocks injected after user
+/// text and image bytes attached when `include_images` is `true`, or plain placeholder notes when
+/// `false`) and matching read-only [`SandboxAttachment`] entries for `stored_messages` plus an
+/// optional uncommitted trailing edited user turn.
 ///
 /// Only attachments belonging to `stored_messages` (plus `extra_user_turn`) are included so
 /// regenerate and edit flows never leak attachments from superseded or later turns.
@@ -69,7 +71,8 @@ pub(crate) fn assemble_turn_context(
     conversation_attachments: &[StoredAttachment],
     extra_user_turn: Option<(&str, &[StoredAttachment])>,
     context_length: u32,
-) -> (Vec<ChatMessage>, Vec<SandboxAttachment>) {
+    include_images: bool,
+) -> (Vec<InferenceMessage>, Vec<SandboxAttachment>) {
     // Group conversation attachments by message_id in their existing chronological order.
     let mut by_msg_id: HashMap<i64, Vec<PromptAttachment>> = HashMap::new();
     for att in conversation_attachments {
@@ -108,10 +111,11 @@ pub(crate) fn assemble_turn_context(
 
     // Project read-only sandbox paths in forward chronological order and render prompt messages.
     let sandbox_attachments = SandboxProjection::build(&ordered_attachments);
-    let chat_messages = AttachmentPrompt::inject_into_messages(
+    let inference_messages = AttachmentPrompt::inject_into_messages(
         &prompt_messages,
         &sandbox_attachments,
         context_length,
+        include_images,
     );
-    (chat_messages, sandbox_attachments)
+    (inference_messages, sandbox_attachments)
 }

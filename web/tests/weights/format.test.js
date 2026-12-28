@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  adjustFitForVision,
   auxiliaryRoleLabel,
   bytes,
   compactCount,
@@ -13,7 +14,8 @@ import {
   repoAuthor,
   repoScale,
   transferProgress,
-  variantRank
+  variantRank,
+  visionRowMeta
 } from '../../src/lib/weights/format.js';
 
 test('catalog sizes use binary units and native precision', () => {
@@ -83,6 +85,34 @@ test('download progress preserves the rate, time and total fallbacks', () => {
       })
     ),
     'Q4_K_M · unsloth'
+  );
+  assert.equal(
+    localRowMeta(
+      /** @type {any} */ ({
+        source: 'hub',
+        quantization: 'Q4_K_M',
+        repo: 'unsloth/Qwen2.5-VL-7B-GGUF',
+        files: ['a.gguf'],
+        supports_vision: true
+      })
+    ),
+    'Q4_K_M · unsloth · Vision'
+  );
+  assert.equal(
+    localRowMeta(
+      /** @type {any} */ ({
+        source: 'local',
+        quantization: 'Q4_K_M',
+        repo: '',
+        files: ['a.gguf'],
+        vision_missing: true
+      })
+    ),
+    'Q4_K_M · Local · Vision missing'
+  );
+  assert.equal(
+    visionRowMeta({ quantization: 'F16', repo: 'unsloth/Qwen2.5-VL-7B-GGUF' }),
+    'Vision · F16 · unsloth'
   );
 });
 
@@ -221,4 +251,38 @@ test('host memory header and additive memory-fit summaries format cleanly across
     ),
     '5.0 GB weights + 2.0 GB KV & runtime = 7.0 GB of 12.0 GB VRAM'
   );
+
+  // Vision bytes appear explicitly and keep totals visibly additive.
+  assert.equal(
+    fitSummary(
+      {
+        level: 'fits',
+        weights_bytes: Math.round(15.2 * GB),
+        vision_bytes: Math.round(1.1 * GB),
+        kv_overhead_bytes: Math.round(3.04 * GB),
+        estimated_bytes: Math.round(19.34 * GB),
+        budget_bytes: 27 * GB
+      },
+      unifiedHost
+    ),
+    '15.2 GB weights + 1.1 GB Vision + 3.0 GB KV & runtime = 19.3 GB of 27.0 GB usable'
+  );
+
+  const baseFit = {
+    level: /** @type {const} */ ('fits'),
+    weights_bytes: Math.round(21.5 * GB),
+    vision_bytes: 0,
+    kv_overhead_bytes: Math.round(1.0 * GB),
+    estimated_bytes: Math.round(22.5 * GB),
+    budget_bytes: 27 * GB
+  };
+  const withVision = adjustFitForVision(baseFit, Math.round(1.5 * GB), unifiedHost);
+  assert.ok(withVision);
+  assert.equal(withVision.level, 'tight');
+  assert.equal(withVision.vision_bytes, Math.round(1.5 * GB));
+  // Calling adjustFitForVision with the same vision bytes is idempotent.
+  assert.deepEqual(adjustFitForVision(withVision, Math.round(1.5 * GB), unifiedHost), withVision);
+  // Toggling Vision back off restores the original weights-only fit.
+  const withoutVision = adjustFitForVision(withVision, 0, unifiedHost);
+  assert.deepEqual(withoutVision, baseFit);
 });

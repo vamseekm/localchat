@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use futures::{StreamExt, channel::mpsc};
 use protocol::{
-    ChatMessage, ContextUsage, GenerationParams, InferenceEvent, InferenceMessage, KvCacheQuant,
-    PYTHON_TOOL_NAME, ResearchPhase, Role, StreamEvent, ToolCall, ToolDefinition,
-    WEB_SEARCH_TOOL_NAME,
+    ContextUsage, GenerationParams, InferenceEvent, InferenceImage, InferenceMessage, KvCacheQuant,
+    PYTHON_TOOL_NAME, ResearchPhase, StreamEvent, ToolCall, ToolDefinition, WEB_SEARCH_TOOL_NAME,
 };
 use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
 use sandbox::{MontySandbox, SandboxFile};
@@ -320,9 +319,9 @@ async fn run_chat_direct_single_pass_and_sync_pass1_error() {
 
     // Synchronous Pass-1 readiness error surfaces directly as Err from run_chat.
     let err = registry.run_chat(
-        vec![ChatMessage {
-            role: Role::User,
+        vec![InferenceMessage::User {
             content: "Hi".to_string(),
+            images: Vec::new(),
         }],
         GenerationParams::default(),
         &[WEB_SEARCH_TOOL_NAME, PYTHON_TOOL_NAME],
@@ -336,9 +335,9 @@ async fn run_chat_direct_single_pass_and_sync_pass1_error() {
     let calls_ref = Arc::clone(&calls);
     let events: Vec<StreamEvent> = registry
         .run_chat(
-            vec![ChatMessage {
-                role: Role::User,
+            vec![InferenceMessage::User {
                 content: "Say hello".to_string(),
+                images: Vec::new(),
             }],
             GenerationParams::default(),
             &[WEB_SEARCH_TOOL_NAME, PYTHON_TOOL_NAME],
@@ -382,9 +381,12 @@ async fn run_chat_chains_web_then_python_and_python_then_web_with_global_citatio
 
     let events: Vec<StreamEvent> = registry
         .run_chat(
-            vec![ChatMessage {
-                role: Role::User,
+            vec![InferenceMessage::User {
                 content: "Find the Rust base factor and double it.".to_string(),
+                images: vec![InferenceImage {
+                    id: "att-img-1".to_string(),
+                    bytes: vec![0x89, 0x50, 0x4E, 0x47],
+                }],
             }],
             GenerationParams {
                 context_length: 16_384,
@@ -467,6 +469,13 @@ async fn run_chat_chains_web_then_python_and_python_then_web_with_global_citatio
     {
         let history_passes = seen_msgs.lock().unwrap();
         assert_eq!(history_passes.len(), 3);
+        for pass_msgs in history_passes.iter() {
+            assert!(matches!(
+                &pass_msgs[0],
+                InferenceMessage::User { images, .. }
+                    if images.len() == 1 && images[0].id == "att-img-1" && images[0].bytes == [0x89, 0x50, 0x4E, 0x47]
+            ));
+        }
         assert!(matches!(
             &history_passes[1][1],
             InferenceMessage::Assistant { content, tool_calls }
@@ -494,9 +503,9 @@ async fn run_chat_chains_web_then_python_and_python_then_web_with_global_citatio
     let rev_ref = Arc::clone(&rev_step);
     let rev_events: Vec<StreamEvent> = registry
         .run_chat(
-            vec![ChatMessage {
-                role: Role::User,
+            vec![InferenceMessage::User {
                 content: "Compute then verify online.".to_string(),
+                images: Vec::new(),
             }],
             GenerationParams::default(),
             &[WEB_SEARCH_TOOL_NAME, PYTHON_TOOL_NAME],
@@ -564,9 +573,9 @@ async fn run_chat_guards_duplicates_recovers_from_errors_and_enforces_step_cap()
 
     let events: Vec<StreamEvent> = registry
         .run_chat(
-            vec![ChatMessage {
-                role: Role::User,
+            vec![InferenceMessage::User {
                 content: "Check duplicate and error recovery".to_string(),
+                images: Vec::new(),
             }],
             GenerationParams::default(),
             &[WEB_SEARCH_TOOL_NAME],
@@ -656,9 +665,9 @@ async fn run_chat_guards_duplicates_recovers_from_errors_and_enforces_step_cap()
 
     let cap_events: Vec<StreamEvent> = registry
         .run_chat(
-            vec![ChatMessage {
-                role: Role::User,
+            vec![InferenceMessage::User {
                 content: "Run many steps".to_string(),
+                images: Vec::new(),
             }],
             GenerationParams::default(),
             &[PYTHON_TOOL_NAME],
@@ -724,9 +733,9 @@ async fn run_chat_cancels_inner_stream_immediately_on_drop() {
     let registry = Arc::new(ToolRegistry::with_default_tools(Arc::new(
         MontySandbox::new(),
     )));
-    let history = vec![ChatMessage {
-        role: Role::User,
+    let history = vec![InferenceMessage::User {
         content: "Cancel me during prefill".to_string(),
+        images: Vec::new(),
     }];
 
     // Case 1: Drop while blocked on Pass 1 before any token arrives.

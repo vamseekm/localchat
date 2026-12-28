@@ -22,6 +22,8 @@ pub(crate) struct QueuedDownloadEntry {
     pub(crate) size_bytes: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) license: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) is_vision: bool,
 }
 
 impl QueuedDownloadEntry {
@@ -35,6 +37,7 @@ impl QueuedDownloadEntry {
             quantization: entry.variant.quantization.clone(),
             size_bytes: entry.variant.size_bytes,
             license: entry.license.clone(),
+            is_vision: entry.is_vision_sidecar,
         }
     }
 }

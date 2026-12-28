@@ -70,6 +70,8 @@ pub(crate) struct LocalWeightRow {
     pub(crate) size_bytes: i64,
     pub(crate) active_label: String,
     pub(crate) created_at: i64,
+    pub(crate) mmproj_path: Option<String>,
+    pub(crate) mmproj_size_bytes: Option<i64>,
 }
 
 /// Insertable payload for creating a new row in `local_weights`.
@@ -85,6 +87,8 @@ pub(crate) struct NewLocalWeightRow<'a> {
     pub(crate) active_label: &'a str,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
+    pub(crate) mmproj_path: Option<&'a str>,
+    pub(crate) mmproj_size_bytes: Option<i64>,
 }
 
 /// Database row for the `conversations` table.
@@ -139,7 +143,8 @@ pub(crate) struct NewMessageRow<'a> {
     pub(crate) created_at: i64,
 }
 
-/// Full database row for the `attachments` table including extracted `content_text`.
+/// Full database row for the `attachments` table including extracted `content_text` and binary
+/// `content_blob`.
 #[derive(Debug, Clone, Queryable, Selectable)]
 #[diesel(table_name = attachments)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
@@ -154,13 +159,16 @@ pub(crate) struct AttachmentRow {
     pub(crate) size_bytes: i64,
     pub(crate) extracted_chars: i64,
     pub(crate) content_text: String,
+    pub(crate) content_blob: Option<Vec<u8>>,
     pub(crate) page_count: Option<i32>,
+    pub(crate) image_width: Option<i32>,
+    pub(crate) image_height: Option<i32>,
     pub(crate) truncated: bool,
     pub(crate) created_at: i64,
 }
 
-/// Summary-only database projection for `attachments` excluding `content_text` so conversation
-/// loads stay fast and lightweight.
+/// Summary-only database projection for `attachments` excluding `content_text` and `content_blob`
+/// so conversation loads stay fast and lightweight.
 #[derive(Debug, Clone, Queryable, Selectable)]
 #[diesel(table_name = attachments)]
 #[diesel(check_for_backend(diesel::sqlite::Sqlite))]
@@ -173,6 +181,8 @@ pub(crate) struct AttachmentSummaryRow {
     pub(crate) size_bytes: i64,
     pub(crate) extracted_chars: i64,
     pub(crate) page_count: Option<i32>,
+    pub(crate) image_width: Option<i32>,
+    pub(crate) image_height: Option<i32>,
     pub(crate) truncated: bool,
     pub(crate) created_at: i64,
 }
@@ -191,7 +201,10 @@ pub(crate) struct NewAttachmentRow<'a> {
     pub(crate) size_bytes: i64,
     pub(crate) extracted_chars: i64,
     pub(crate) content_text: &'a str,
+    pub(crate) content_blob: Option<&'a [u8]>,
     pub(crate) page_count: Option<i32>,
+    pub(crate) image_width: Option<i32>,
+    pub(crate) image_height: Option<i32>,
     pub(crate) truncated: bool,
     pub(crate) created_at: i64,
 }

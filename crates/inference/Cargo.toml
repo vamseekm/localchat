@@ -10,13 +10,15 @@ repository.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 # Pinned to utilityai/llama-cpp-rs#1202 with llama-cpp-sys-2 patched locally to llama.cpp v1.2.0
-# (b13368) in workspace Cargo.toml for Qwen4 (`qwen4exp` + `qwen4` pre-tokenizer), Muse Glimmer, and Inkling 2 support.
-llama-cpp-2 = { git = "https://github.com/ocavue-forks/llama-cpp-rs", rev = "125e89165384bdb52c1ba37aa026e9cf3410bc4d", default-features = false }
-llama-cpp-sys-2 = { git = "https://github.com/ocavue-forks/llama-cpp-rs", rev = "125e89165384bdb52c1ba37aa026e9cf3410bc4d", features = ["common"] }
+# (b13368) in workspace Cargo.toml for Qwen4 (`qwen4exp` + `qwen4` pre-tokenizer), Muse Glimmer,
+# Inkling 2, and multimodal Vision (`mtmd`) support.
+llama-cpp-2 = { git = "https://github.com/ocavue-forks/llama-cpp-rs", rev = "125e89165384bdb52c1ba37aa026e9cf3410bc4d", default-features = false, features = ["mtmd"] }
+llama-cpp-sys-2 = { git = "https://github.com/ocavue-forks/llama-cpp-rs", rev = "125e89165384bdb52c1ba37aa026e9cf3410bc4d", features = ["common", "mtmd"] }
 protocol = { path = "../protocol" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-llama-cpp-2 = { git = "https://github.com/ocavue-forks/llama-cpp-rs", rev = "125e89165384bdb52c1ba37aa026e9cf3410bc4d", default-features = false, features = ["metal"] }
+llama-cpp-2 = { git = "https://github.com/ocavue-forks/llama-cpp-rs", rev = "125e89165384bdb52c1ba37aa026e9cf3410bc4d", default-features = false, features = ["metal", "mtmd"] }

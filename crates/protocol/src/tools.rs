@@ -36,13 +36,23 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
-/// Typed chat turn passed into an inference engine, supporting user messages, assistant replies
-/// with optional native tool calls, and tool response messages.
+/// One validated image payload attached to an [`InferenceMessage::User`] turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceImage {
+    pub id: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Typed chat turn passed into an inference engine, supporting user messages (with optional
+/// attached images), assistant replies with optional native tool calls, and tool response
+/// messages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum InferenceMessage {
     User {
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<InferenceImage>,
     },
     Assistant {
         content: String,
@@ -62,6 +72,7 @@ impl From<ChatMessage> for InferenceMessage {
         match message.role {
             Role::User => Self::User {
                 content: message.content,
+                images: Vec::new(),
             },
             Role::Assistant => Self::Assistant {
                 content: message.content,
@@ -77,6 +88,7 @@ impl From<&ChatMessage> for InferenceMessage {
         match message.role {
             Role::User => Self::User {
                 content: message.content.clone(),
+                images: Vec::new(),
             },
             Role::Assistant => Self::Assistant {
                 content: message.content.clone(),

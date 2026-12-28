@@ -56,7 +56,7 @@ pub(crate) async fn handle(
         ));
     };
 
-    // Extract normalized UTF-8 text and persist the unstaged draft attachment.
+    // Extract normalized text or validated image bytes and persist the unstaged draft attachment.
     let extracted = AttachmentExtractor::extract(&filename, bytes).await?;
     let summary = state
         .storage
@@ -67,7 +67,10 @@ pub(crate) async fn handle(
             size_bytes: extracted.size_bytes,
             extracted_chars: extracted.extracted_chars,
             content_text: extracted.content_text,
+            content_blob: extracted.content_blob,
             page_count: extracted.page_count,
+            image_width: extracted.image_width,
+            image_height: extracted.image_height,
             truncated: extracted.truncated,
         })
         .await?;

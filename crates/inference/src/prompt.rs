@@ -61,15 +61,26 @@ pub(crate) fn fallback_tools_prompt(tools: &[ToolDefinition]) -> String {
 ///
 /// Strips all `<think>...</think>` blocks and summarizes `<python_run>` records from prior
 /// assistant replies while preserving structured `tool_calls` and `tool` result turns verbatim.
+/// When `media_marker` is `Some(marker)`, strips any stray occurrences of `marker` from text and
+/// prepends one `marker` per image in [`InferenceMessage::User::images`] directly before the
+/// user's text so `mtmd_tokenize` expands native vision tokens model-agnostically.
 pub(crate) fn prepare_messages(
     messages: &[InferenceMessage],
     system_prompt: Option<&str>,
+    media_marker: Option<&str>,
 ) -> Vec<PreparedChatMessage> {
+    let sanitize_marker = |text: &str| -> String {
+        match media_marker {
+            Some(marker) if !marker.is_empty() && text.contains(marker) => text.replace(marker, ""),
+            _ => text.to_string(),
+        }
+    };
+
     let mut prepared = Vec::with_capacity(messages.len() + 1);
     if let Some(system) = trim_non_empty(system_prompt) {
         prepared.push(PreparedChatMessage {
             role: "system",
-            content: system.to_string(),
+            content: sanitize_marker(system),
             tool_name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
@@ -78,10 +89,23 @@ pub(crate) fn prepare_messages(
 
     for msg in messages {
         match msg {
-            InferenceMessage::User { content } => {
+            InferenceMessage::User { content, images } => {
+                let safe_content = sanitize_marker(content);
+                let final_content = match media_marker {
+                    Some(marker) if !images.is_empty() => {
+                        let mut combined =
+                            String::with_capacity(marker.len() * images.len() + safe_content.len());
+                        for _ in 0..images.len() {
+                            combined.push_str(marker);
+                        }
+                        combined.push_str(&safe_content);
+                        combined
+                    }
+                    _ => safe_content,
+                };
                 prepared.push(PreparedChatMessage {
                     role: "user",
-                    content: content.clone(),
+                    content: final_content,
                     tool_name: None,
                     tool_call_id: None,
                     tool_calls: Vec::new(),
@@ -92,13 +116,14 @@ pub(crate) fn prepare_messages(
                 tool_calls,
             } => {
                 let without_thinking = ParsedMessage::strip_thinking(content);
-                let cleaned = PythonRunRecord::strip_from_history(&without_thinking);
+                let cleaned =
+                    sanitize_marker(&PythonRunRecord::strip_from_history(&without_thinking));
                 let prepared_calls = tool_calls
                     .iter()
                     .map(|tc| PreparedToolCall {
                         id: tc.id.clone(),
                         name: tc.name.clone(),
-                        arguments_json: tc.arguments.clone(),
+                        arguments_json: sanitize_marker(&tc.arguments),
                     })
                     .collect();
                 prepared.push(PreparedChatMessage {
@@ -116,7 +141,7 @@ pub(crate) fn prepare_messages(
             } => {
                 prepared.push(PreparedChatMessage {
                     role: "tool",
-                    content: content.clone(),
+                    content: sanitize_marker(content),
                     tool_name: Some(tool_name.clone()),
                     tool_call_id: Some(tool_call_id.clone()),
                     tool_calls: Vec::new(),

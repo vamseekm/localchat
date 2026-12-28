@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use protocol::{ATTACHMENT_SANDBOX_DIR, AttachmentKind, ChatMessage, Role};
+use protocol::{ATTACHMENT_SANDBOX_DIR, AttachmentKind, InferenceImage, InferenceMessage, Role};
 
 use crate::sandbox::SandboxAttachment;
 
@@ -26,6 +26,7 @@ pub struct PromptAttachment {
     pub page_count: Option<u32>,
     pub truncated: bool,
     pub content_text: String,
+    pub content_blob: Option<Vec<u8>>,
 }
 
 /// One conversation message paired with its ordered attachments for prompt assembly.
@@ -36,23 +37,26 @@ pub struct PromptMessage {
     pub attachments: Vec<PromptAttachment>,
 }
 
-/// Formats persisted messages and attached files into prompt [`ChatMessage`] turns without
+/// Formats persisted messages and attached files into prompt [`InferenceMessage`] turns without
 /// mutating stored message text in SQLite.
 pub struct AttachmentPrompt;
 
 impl AttachmentPrompt {
-    /// Injects `<attached_file ...>...</attached_file>` blocks after each message's user text so
-    /// tool routers see the user's question first and prefix-cache hits remain stable across
-    /// follow-up turns.
+    /// Injects `<attached_file ...>...</attached_file>` blocks after each message's user text and
+    /// attaches image bytes onto [`InferenceMessage::User::images`] when `include_images` is true.
     ///
-    /// The per-message character budget depends strictly on `context_length` (never on turn index
-    /// or whether Python is toggled on), ensuring historical user turns stay byte-identical across
-    /// follow-up turns for `LlamaCppEngine` KV prefix reuse.
+    /// When `include_images` is `false` (continuing a multimodal conversation on text-only
+    /// weights), image bitmaps are omitted and replaced by a short plain placeholder note.
+    ///
+    /// The per-message text character budget depends strictly on `context_length` (never on turn
+    /// index or whether Python is toggled on), ensuring historical user turns stay byte-identical
+    /// across follow-up turns for `LlamaCppEngine` KV prefix reuse.
     pub fn inject_into_messages(
         messages: &[PromptMessage],
         sandbox_files: &[SandboxAttachment],
         context_length: u32,
-    ) -> Vec<ChatMessage> {
+        include_images: bool,
+    ) -> Vec<InferenceMessage> {
         let sandbox_by_id: HashMap<&str, &str> = sandbox_files
             .iter()
             .map(|entry| (entry.attachment_id.as_str(), entry.path.as_str()))
@@ -62,40 +66,89 @@ impl AttachmentPrompt {
         messages
             .iter()
             .map(|msg| {
-                if msg.attachments.is_empty() {
-                    return ChatMessage {
-                        role: msg.role,
+                if msg.role == Role::Assistant {
+                    return InferenceMessage::Assistant {
                         content: msg.content.clone(),
+                        tool_calls: Vec::new(),
+                    };
+                }
+                if msg.attachments.is_empty() {
+                    return InferenceMessage::User {
+                        content: msg.content.clone(),
+                        images: Vec::new(),
                     };
                 }
 
-                let safe_texts: Vec<String> = msg
-                    .attachments
-                    .iter()
-                    .map(|att| escape_closing_tag(&att.content_text))
-                    .collect();
-                let budgets = distribute_budget(&safe_texts, message_budget);
-                let blocks: Vec<String> = msg
-                    .attachments
-                    .iter()
-                    .zip(safe_texts.iter())
-                    .zip(budgets)
-                    .map(|((att, safe_text), char_budget)| {
-                        let sandbox_path = sandbox_by_id.get(att.id.as_str()).copied();
-                        render_attachment_block(att, safe_text, sandbox_path, char_budget)
-                    })
-                    .collect();
+                // Partition text/document attachments from binary image attachments.
+                let mut text_atts: Vec<&PromptAttachment> = Vec::new();
+                let mut image_atts: Vec<&PromptAttachment> = Vec::new();
+                for att in &msg.attachments {
+                    if att.kind.is_image() {
+                        image_atts.push(att);
+                    } else {
+                        text_atts.push(att);
+                    }
+                }
 
-                let lead = if msg.content.trim().is_empty() {
-                    attachment_only_lead(&msg.attachments)
-                } else {
+                let mut blocks: Vec<String> = Vec::new();
+                if !text_atts.is_empty() {
+                    let safe_texts: Vec<String> = text_atts
+                        .iter()
+                        .map(|att| escape_closing_tag(&att.content_text))
+                        .collect();
+                    let budgets = distribute_budget(&safe_texts, message_budget);
+                    for ((att, safe_text), char_budget) in
+                        text_atts.iter().zip(safe_texts.iter()).zip(budgets)
+                    {
+                        let sandbox_path = sandbox_by_id.get(att.id.as_str()).copied();
+                        blocks.push(render_attachment_block(
+                            att,
+                            safe_text,
+                            sandbox_path,
+                            char_budget,
+                        ));
+                    }
+                }
+
+                let mut images: Vec<InferenceImage> = Vec::new();
+                for att in &image_atts {
+                    if include_images {
+                        if let Some(bytes) = att.content_blob.as_ref()
+                            && !bytes.is_empty()
+                        {
+                            images.push(InferenceImage {
+                                id: att.id.clone(),
+                                bytes: bytes.clone(),
+                            });
+                        }
+                    } else {
+                        blocks.push(format!(
+                            "[Attached image omitted: {} (current weights do not support vision)]",
+                            att.filename
+                        ));
+                    }
+                }
+
+                let content = if blocks.is_empty() {
                     msg.content.clone()
+                } else {
+                    let lead = if msg.content.trim().is_empty() {
+                        if !text_atts.is_empty() {
+                            attachment_only_lead(&text_atts)
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        msg.content.clone()
+                    };
+                    if lead.is_empty() {
+                        blocks.join("\n\n")
+                    } else {
+                        format!("{lead}\n\n{}", blocks.join("\n\n"))
+                    }
                 };
 
-                ChatMessage {
-                    role: msg.role,
-                    content: format!("{lead}\n\n{}", blocks.join("\n\n")),
-                }
+                InferenceMessage::User { content, images }
             })
             .collect()
     }
@@ -368,7 +421,7 @@ fn json_structure_hint(text: &str, total_lines: usize) -> Option<String> {
 
 /// Builds a short opening line for attachment-only messages so tool routers see attached filenames
 /// immediately in the leading 400-character summary window.
-fn attachment_only_lead(attachments: &[PromptAttachment]) -> String {
+fn attachment_only_lead(attachments: &[&PromptAttachment]) -> String {
     let names = attachments
         .iter()
         .map(|att| att.filename.as_str())

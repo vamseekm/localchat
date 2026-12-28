@@ -135,6 +135,17 @@ pub(crate) fn valid_gguf_files(files: &[String], _context: &()) -> garde::Result
     Ok(())
 }
 
+/// Validates an optional list of relative `.gguf` file paths inside a repository when present.
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`valid_gguf_files`] when `files` is `Some`.
+pub(crate) fn optional_gguf_files(files: &Option<Vec<String>>, context: &()) -> garde::Result {
+    if let Some(files) = files {
+        valid_gguf_files(files, context)?;
+    }
+    Ok(())
+}
+
 /// Returns `true` when `segment` is a safe single path component with no traversal or URI markers.
 fn is_safe_path_segment(segment: &str) -> bool {
     !segment.is_empty()
@@ -220,6 +231,17 @@ pub(crate) fn valid_local_gguf_path(value: &str, _context: &()) -> garde::Result
         && leaf[leaf.len() - 5..].eq_ignore_ascii_case(".gguf");
     if !has_gguf_ext {
         return Err(garde::Error::new("must end with a .gguf filename"));
+    }
+    Ok(())
+}
+
+/// Validates an optional user-supplied local `.gguf` filesystem path when present.
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`valid_local_gguf_path`] when `value` is `Some`.
+pub(crate) fn optional_local_gguf_path(value: &Option<String>, context: &()) -> garde::Result {
+    if let Some(path) = value {
+        valid_local_gguf_path(path, context)?;
     }
     Ok(())
 }

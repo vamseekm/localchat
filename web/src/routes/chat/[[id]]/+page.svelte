@@ -12,10 +12,13 @@
   import {
     ACCEPT_ATTACHMENTS,
     MAX_ATTACHMENTS_PER_MESSAGE,
+    attachmentContentUrl,
     deleteStagedAttachment,
     formatAttachmentBytes,
     formatAttachmentMeta,
     getAttachmentDetail,
+    isImageFile,
+    normalizeAttachmentFile,
     uploadAttachment,
     validateClientFile,
     type AttachmentDetail,
@@ -48,7 +51,15 @@
     outputTokens?: number;
   };
   type StagedAttachment =
-    | { key: string; status: 'uploading'; filename: string; sizeBytes: number; controller: AbortController }
+    | {
+        key: string;
+        status: 'uploading';
+        filename: string;
+        sizeBytes: number;
+        isImage: boolean;
+        previewUrl?: string;
+        controller: AbortController;
+      }
     | { key: string; status: 'ready'; summary: AttachmentSummary };
   type Conversation = Summary & {
     prompt_preset_id?: string | null;
@@ -61,7 +72,7 @@
     enable_web_search?: boolean;
     enable_python?: boolean;
   };
-  type Health = { status: string; weights_name: string; error?: string };
+  type Health = { status: string; weights_name: string; error?: string; supports_vision?: boolean };
   type Phase = 'loading' | 'idle' | 'saving' | 'preparing' | 'streaming' | 'failed';
 
   const shell = getContext<ShellSlots>(SHELL_CONTEXT);
@@ -110,6 +121,9 @@
   let copiedAttachmentId = $state('');
   let dragDepth = $state(0);
   let uploadTarget = $state<'composer' | 'edit'>('composer');
+  let lightboxImage = $state<AttachmentSummary | null>(null);
+  let lightboxCloseBtn = $state<HTMLButtonElement>();
+  let lightboxReturnFocus: HTMLElement | null = null;
 
   let prompt = $state<HTMLTextAreaElement>();
   let customPromptInput = $state<HTMLTextAreaElement>();
@@ -138,11 +152,14 @@
     for (const model of $catalog ?? []) {
       for (const variant of model.variants) {
         if (variant.download.state !== 'downloaded') continue;
-        const sizeBytes = variant.download.size_bytes || variant.size_bytes;
+        const baseSize = variant.download.size_bytes || variant.size_bytes;
+        const visionBytes = variant.supports_vision ? (variant.vision_size_bytes ?? 0) : 0;
+        const sizeBytes = baseSize + visionBytes;
         const label = [
           model.name,
           variant.quantization.trim(),
-          variant.source === 'local' ? 'Local' : ''
+          variant.source === 'local' ? 'Local' : '',
+          variant.supports_vision ? 'Vision' : ''
         ].filter(Boolean).join(' · ');
         items.push({ id: variant.id, label, size: bytes(sizeBytes), active: variant.active, variant });
       }
@@ -152,7 +169,10 @@
   let weightsLabel = $derived.by(() => {
     const loaded = health?.weights_name.trim() ?? '';
     if (loaded && health && ['ready', 'loading'].includes(health.status)) {
-      return health.status === 'ready' ? loaded : 'Loading ' + loaded + '...';
+      if (health.status === 'ready') {
+        return health.supports_vision ? `${loaded} · Vision` : loaded;
+      }
+      return 'Loading ' + loaded + '...';
     }
     return downloadedWeights.length ? 'Select weights' : '';
   });
@@ -274,10 +294,18 @@
     });
   }
 
+  /** Release any object URL held for an in-flight local image preview. */
+  function revokePreview(item: StagedAttachment) {
+    if (item.status === 'uploading' && item.previewUrl) {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+  }
+
   /** Abort in-flight uploads and soft-delete abandoned unstaged drafts outside `keepIds`. */
   function discardUnstaged(list: StagedAttachment[], keepIds: readonly string[] = []) {
     for (const item of list) {
       if (item.status === 'uploading') {
+        revokePreview(item);
         item.controller.abort();
       } else if (!keepIds.includes(item.summary.id)) {
         void deleteStagedAttachment(item.summary.id).catch(() => {});
@@ -297,6 +325,8 @@
     editOriginalAttachmentIds = [];
     composerPreviewId = null;
     editPreviewId = null;
+    lightboxImage = null;
+    lightboxReturnFocus = null;
     threadOpenPreviews = {};
     loadingPreviews = {};
     dragDepth = 0;
@@ -561,6 +591,35 @@
     }
   }
 
+  /** Open the quiet dark image lightbox and move focus onto its close button. */
+  async function openLightbox(summary: AttachmentSummary, trigger?: HTMLElement | null) {
+    lightboxReturnFocus = trigger ?? (document.activeElement as HTMLElement | null);
+    lightboxImage = summary;
+    await tick();
+    lightboxCloseBtn?.focus();
+  }
+
+  /** Close the image lightbox and restore focus to the element that opened it. */
+  function closeLightbox() {
+    const returnTo = lightboxReturnFocus;
+    lightboxImage = null;
+    lightboxReturnFocus = null;
+    if (returnTo && returnTo.isConnected) returnTo.focus();
+  }
+
+  /** Sum byte sizes of uploading and ready images in a staged attachment list. */
+  function stagedImageBytes(list: StagedAttachment[]): number {
+    let total = 0;
+    for (const item of list) {
+      if (item.status === 'uploading') {
+        if (item.isImage) total += item.sizeBytes;
+      } else if (item.summary.kind === 'image') {
+        total += item.summary.size_bytes;
+      }
+    }
+    return total;
+  }
+
   /** Open the hidden file picker for either the main composer or the active inline edit card. */
   function openFilePicker(target: 'composer' | 'edit') {
     if (target === 'composer' ? attachDisabled : editAttachDisabled) return;
@@ -580,9 +639,10 @@
       else editAttachments = next;
     };
 
-    for (const file of incoming) {
+    for (const rawFile of incoming) {
+      const file = normalizeAttachmentFile(rawFile);
       const current = getList();
-      const validationError = validateClientFile(file, current.length);
+      const validationError = validateClientFile(file, current.length, stagedImageBytes(current));
       if (validationError) {
         if (!firstError) firstError = validationError;
         continue;
@@ -590,13 +650,16 @@
 
       const key = `upload-${++uploadSeq}`;
       const controller = new AbortController();
+      const isImage = isImageFile(file);
+      const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
       setList([
         ...current,
-        { key, status: 'uploading', filename: file.name, sizeBytes: file.size, controller }
+        { key, status: 'uploading', filename: file.name, sizeBytes: file.size, isImage, previewUrl, controller }
       ]);
 
       void uploadAttachment(file, controller.signal)
         .then(summary => {
+          if (previewUrl) URL.revokeObjectURL(previewUrl);
           if (controller.signal.aborted || sessionSignal.aborted) {
             void deleteStagedAttachment(summary.id).catch(() => {});
             return;
@@ -612,6 +675,7 @@
           setList(updated);
         })
         .catch(err => {
+          if (previewUrl) URL.revokeObjectURL(previewUrl);
           if (controller.signal.aborted || sessionSignal.aborted) return;
           setList(getList().filter(item => item.key !== key));
           error = err instanceof HttpError ? err.message : String(err);
@@ -631,18 +695,20 @@
     input.value = '';
   }
 
-  /** Remove an uploading or ready attachment chip from the composer or inline edit tray. */
+  /** Remove an uploading or ready attachment chip or image tile from the composer or inline edit tray. */
   function removeAttachment(key: string, target: 'composer' | 'edit') {
     const list = target === 'composer' ? stagedAttachments : editAttachments;
     const item = list.find(entry => entry.key === key);
     if (!item) return;
 
     if (item.status === 'uploading') {
+      revokePreview(item);
       item.controller.abort();
     } else {
       const attId = item.summary.id;
       if (target === 'composer' && composerPreviewId === attId) composerPreviewId = null;
       if (target === 'edit' && editPreviewId === attId) editPreviewId = null;
+      if (lightboxImage?.id === attId) closeLightbox();
       const isOriginalBound =
         target === 'edit' && editOriginalAttachmentIds.includes(attId);
       if (!isOriginalBound) {
@@ -992,6 +1058,7 @@
 
   /** Show the user turn immediately and accept tokens only for this session. */
   async function send() {
+    const originalDraft = draft;
     const content = draft.trim();
     const outgoingAttachments = composerReadyAttachments.slice();
     const outgoingIds = outgoingAttachments.map(att => att.id);
@@ -1009,6 +1076,7 @@
     const { signal } = session;
     const reply = new AbortController();
     const previousLastId = messages.at(-1)?.id;
+    let rejectedBeforePersist = false;
     stream = reply;
     phase = 'preparing';
     error = '';
@@ -1051,12 +1119,29 @@
         method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
         body: JSON.stringify(body), signal: reply.signal
       });
+      if (!response.ok) {
+        // Server rejects invalid or unsupported turns before persisting; restore draft and staged files.
+        const errText = (await response.text()).trim() || response.statusText || `HTTP ${response.status}`;
+        rejectedBeforePersist = true;
+        messages.splice(targetIndex - 1, 2);
+        draft = originalDraft;
+        stagedAttachments = outgoingAttachments.map(summary => ({
+          key: summary.id,
+          status: 'ready',
+          summary
+        }));
+        throw new HttpError(response.status, errText);
+      }
       await streamInto(response, targetIndex, reply.signal, signal);
-    } catch (e) { if (!reply.signal.aborted && !signal.aborted) error = String(e); }
+    } catch (e) {
+      if (!reply.signal.aborted && !signal.aborted) {
+        error = e instanceof HttpError ? e.message : String(e);
+      }
+    }
     finally {
       if (!signal.aborted && stream === reply) {
         researchStatus = null;
-        if (phase === 'streaming') {
+        if (phase === 'streaming' && !rejectedBeforePersist) {
           const hadReply = Boolean(messages.at(-1)?.content.trim());
           if (!hadReply) messages.pop();
           try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
@@ -1255,10 +1340,13 @@
     }
   }
 
-  /** Close open popovers or cancel inline edit on Escape without blocking other keys. */
+  /** Close open lightbox, popovers, or inline edit on Escape without blocking other keys. */
   function handleWindowKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
-    if (promptMenuOpen) {
+    if (lightboxImage) {
+      event.preventDefault();
+      closeLightbox();
+    } else if (promptMenuOpen) {
       event.preventDefault();
       promptMenuOpen = false;
       customPromptOpen = false;
@@ -1375,38 +1463,72 @@
   {#if items.length > 0}
     <div class="attachment-tray" role="list" aria-label="Attached files">
       {#each items as item (item.key)}
-        <div class="att-chip" role="listitem" class:uploading={item.status === 'uploading'}>
-          {#if item.status === 'uploading'}
-            <span class="att-chip-main static">
-              <i class="live"></i>
-              <span class="att-name" title={item.filename}>{item.filename}</span>
-              <span class="att-meta">Reading...</span>
-            </span>
-          {:else}
+        {@const isImg = item.status === 'uploading' ? item.isImage : item.summary.kind === 'image'}
+        {#if isImg}
+          <div class="att-image-tile" role="listitem" class:uploading={item.status === 'uploading'}>
+            {#if item.status === 'uploading'}
+              <div class="att-image-loading" aria-label={`Uploading ${item.filename}`}>
+                {#if item.previewUrl}
+                  <img src={item.previewUrl} alt={item.filename} />
+                {/if}
+                <span class="att-image-dot"><i class="live"></i></span>
+              </div>
+            {:else}
+              <button
+                type="button"
+                class="att-image-btn"
+                aria-label={`Preview ${item.summary.filename}`}
+                title={`${item.summary.filename} (${formatAttachmentMeta(item.summary)})`}
+                onclick={e => void openLightbox(item.summary, e.currentTarget)}
+              >
+                <img src={attachmentContentUrl(item.summary.id)} alt={item.summary.filename} />
+              </button>
+            {/if}
             <button
               type="button"
-              class="att-chip-main"
-              class:active={openPreviewId === item.summary.id}
-              aria-expanded={openPreviewId === item.summary.id}
-              title={`${item.summary.filename} (${formatAttachmentBytes(item.summary.size_bytes)})`}
-              onclick={() => void toggleAttachmentPreview(item.summary, target)}
+              class="att-image-remove"
+              aria-label={`Remove ${item.status === 'uploading' ? item.filename : item.summary.filename}`}
+              onclick={() => removeAttachment(item.key, target)}
             >
-              {@render fileIcon(item.summary.kind)}
-              <span class="att-name">{item.summary.filename}</span>
-              <span class="att-meta">{formatAttachmentMeta(item.summary)}</span>
+              <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M3 3l6 6M9 3 3 9" />
+              </svg>
             </button>
-          {/if}
-          <button
-            type="button"
-            class="att-remove"
-            aria-label={`Remove ${item.status === 'uploading' ? item.filename : item.summary.filename}`}
-            onclick={() => removeAttachment(item.key, target)}
-          >
-            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-              <path d="M3 3l6 6M9 3 3 9" />
-            </svg>
-          </button>
-        </div>
+          </div>
+        {:else}
+          <div class="att-chip" role="listitem" class:uploading={item.status === 'uploading'}>
+            {#if item.status === 'uploading'}
+              <span class="att-chip-main static">
+                <i class="live"></i>
+                <span class="att-name" title={item.filename}>{item.filename}</span>
+                <span class="att-meta">Reading...</span>
+              </span>
+            {:else}
+              <button
+                type="button"
+                class="att-chip-main"
+                class:active={openPreviewId === item.summary.id}
+                aria-expanded={openPreviewId === item.summary.id}
+                title={`${item.summary.filename} (${formatAttachmentBytes(item.summary.size_bytes)})`}
+                onclick={() => void toggleAttachmentPreview(item.summary, target)}
+              >
+                {@render fileIcon(item.summary.kind)}
+                <span class="att-name">{item.summary.filename}</span>
+                <span class="att-meta">{formatAttachmentMeta(item.summary)}</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="att-remove"
+              aria-label={`Remove ${item.status === 'uploading' ? item.filename : item.summary.filename}`}
+              onclick={() => removeAttachment(item.key, target)}
+            >
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <path d="M3 3l6 6M9 3 3 9" />
+              </svg>
+            </button>
+          </div>
+        {/if}
       {/each}
     </div>
     {#if openSummary}
@@ -1899,33 +2021,57 @@
                 </div>
               </div>
             {:else}
+              {@const userImages = (message.attachments ?? []).filter(att => att.kind === 'image')}
+              {@const userDocs = (message.attachments ?? []).filter(att => att.kind !== 'image')}
               <div class="user-turn" class:dimmed={isDimmed} inert={isDimmed}>
                 <div class="user">
-                  {#if message.attachments?.length}
-                    <div class="user-attachments" class:with-text={Boolean(message.content)}>
-                      {#each message.attachments as att (att.id)}
-                        {@const isOpen = Boolean(threadOpenPreviews[att.id])}
-                        <div class="user-att-item">
+                  {#if userImages.length || userDocs.length}
+                    {#if userImages.length}
+                      <div
+                        class="user-images"
+                        class:single={userImages.length === 1}
+                        class:multi={userImages.length > 1}
+                        class:with-below={userDocs.length > 0 || Boolean(message.content)}
+                      >
+                        {#each userImages as img (img.id)}
                           <button
                             type="button"
-                            class="att-row"
-                            class:expanded={isOpen}
-                            aria-expanded={isOpen}
-                            onclick={() => void toggleAttachmentPreview(att, 'thread')}
+                            class="user-image-btn"
+                            aria-label={`View ${img.filename}`}
+                            title={`${img.filename} (${formatAttachmentMeta(img)})`}
+                            onclick={e => void openLightbox(img, e.currentTarget)}
                           >
-                            {@render fileIcon(att.kind)}
-                            <span class="att-name">{att.filename}</span>
-                            <span class="att-meta">{formatAttachmentMeta(att)}</span>
-                            <svg class="att-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                              {#if isOpen}<path d="M2.5 4.5L6 8l3.5-3.5" />{:else}<path d="M4.5 2.5L8 6l-3.5 3.5" />{/if}
-                            </svg>
+                            <img src={attachmentContentUrl(img.id)} alt={img.filename} loading="lazy" />
                           </button>
-                          {#if isOpen}
-                            {@render attachmentPreviewPanel(att)}
-                          {/if}
-                        </div>
-                      {/each}
-                    </div>
+                        {/each}
+                      </div>
+                    {/if}
+                    {#if userDocs.length}
+                      <div class="user-attachments" class:with-text={Boolean(message.content)}>
+                        {#each userDocs as att (att.id)}
+                          {@const isOpen = Boolean(threadOpenPreviews[att.id])}
+                          <div class="user-att-item">
+                            <button
+                              type="button"
+                              class="att-row"
+                              class:expanded={isOpen}
+                              aria-expanded={isOpen}
+                              onclick={() => void toggleAttachmentPreview(att, 'thread')}
+                            >
+                              {@render fileIcon(att.kind)}
+                              <span class="att-name">{att.filename}</span>
+                              <span class="att-meta">{formatAttachmentMeta(att)}</span>
+                              <svg class="att-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                {#if isOpen}<path d="M2.5 4.5L6 8l3.5-3.5" />{:else}<path d="M4.5 2.5L8 6l-3.5 3.5" />{/if}
+                              </svg>
+                            </button>
+                            {#if isOpen}
+                              {@render attachmentPreviewPanel(att)}
+                            {/if}
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
                     {#if message.content}
                       <div class="user-text">{message.content}</div>
                     {/if}
@@ -2003,6 +2149,47 @@
     </footer>
   {/if}
 </section>
+
+{#if lightboxImage}
+  <div
+    class="lightbox-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label={lightboxImage.filename}
+    tabindex="-1"
+    onclick={e => { if (e.target === e.currentTarget) closeLightbox(); }}
+    onkeydown={e => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeLightbox();
+      }
+    }}
+  >
+    <div class="lightbox-frame">
+      <div class="lightbox-bar">
+        <span class="lightbox-title">
+          <span class="lightbox-name">{lightboxImage.filename}</span>
+          <span class="lightbox-meta">{formatAttachmentMeta(lightboxImage)}</span>
+        </span>
+        <button
+          type="button"
+          class="lightbox-close"
+          aria-label="Close image preview"
+          bind:this={lightboxCloseBtn}
+          onclick={closeLightbox}
+        >
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 3l8 8M11 3 3 11" />
+          </svg>
+        </button>
+      </div>
+      <div class="lightbox-stage">
+        <img src={attachmentContentUrl(lightboxImage.id)} alt={lightboxImage.filename} />
+      </div>
+    </div>
+  </div>
+{/if}
 
 <style>
   .chat-pane {
@@ -2226,6 +2413,50 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
+  .user-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    white-space: normal;
+  }
+  .user-images.with-below {
+    margin-bottom: 10px;
+  }
+  .user-image-btn {
+    padding: 0;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
+    overflow: hidden;
+    display: block;
+    line-height: 0;
+  }
+  .user-image-btn:hover {
+    box-shadow: var(--shadow-inset-sm), 0 0 0 1px var(--hairline-focus);
+  }
+  .user-images.single .user-image-btn {
+    max-width: 240px;
+    max-height: 220px;
+  }
+  .user-images.single .user-image-btn img {
+    display: block;
+    max-width: 240px;
+    max-height: 220px;
+    width: auto;
+    height: auto;
+    object-fit: cover;
+  }
+  .user-images.multi .user-image-btn {
+    width: 112px;
+    height: 112px;
+  }
+  .user-images.multi .user-image-btn img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
   .user-attachments {
     display: flex;
     flex-direction: column;
@@ -2413,7 +2644,67 @@
   .attachment-tray {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    align-items: center;
+    gap: 8px;
+  }
+  .att-image-tile {
+    position: relative;
+    width: 56px;
+    height: 56px;
+    flex: none;
+    border-radius: var(--control-radius);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
+    overflow: visible;
+  }
+  .att-image-btn,
+  .att-image-loading {
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: transparent;
+    overflow: hidden;
+    display: block;
+    line-height: 0;
+  }
+  .att-image-btn img,
+  .att-image-loading img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .att-image-loading img {
+    opacity: 0.45;
+  }
+  .att-image-dot {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+  .att-image-remove {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--round-radius);
+    background: rgba(22, 22, 22, 0.92);
+    color: var(--text);
+    box-shadow: var(--shadow-raise-md);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .att-image-remove:hover {
+    background: var(--selected);
   }
   .att-chip {
     display: inline-flex;
@@ -2775,12 +3066,139 @@
   i.live { background: var(--live); }
   i.warn { background: var(--warn); }
 
+  .lightbox-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgba(12, 12, 12, 0.86);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .lightbox-frame {
+    max-width: min(92vw, 960px);
+    max-height: 90vh;
+    background: var(--surface);
+    border-radius: var(--card-radius);
+    box-shadow: var(--shadow-raise-lg), 0 18px 48px rgba(0, 0, 0, 0.65);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .lightbox-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 2px;
+  }
+  .lightbox-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+    font-size: var(--text-meta);
+  }
+  .lightbox-name {
+    color: var(--text);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .lightbox-meta {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex: none;
+  }
+  .lightbox-close {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--elevated);
+    color: var(--text);
+    box-shadow: var(--shadow-raise-md);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .lightbox-close:hover { background: var(--selected); }
+  .lightbox-stage {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    border-radius: var(--control-radius);
+    background: var(--surface-inset);
+  }
+  .lightbox-stage img {
+    display: block;
+    max-width: 100%;
+    max-height: calc(90vh - 76px);
+    object-fit: contain;
+  }
+
+  @media (pointer: coarse) {
+    .attach-btn,
+    .think,
+    .prompt-trigger,
+    .weights-trigger,
+    .send,
+    .stop,
+    .edit-cancel,
+    .lightbox-close {
+      min-height: 40px;
+    }
+    .attach-btn,
+    .lightbox-close {
+      min-width: 40px;
+    }
+    .copy-btn {
+      min-height: 36px;
+      padding: 0 11px;
+    }
+    .att-remove {
+      width: 36px;
+      height: 36px;
+    }
+    .att-image-remove {
+      width: 24px;
+      height: 24px;
+    }
+    .att-image-remove::after {
+      content: '';
+      position: absolute;
+      inset: -10px;
+    }
+    .pop-item,
+    .pop-action,
+    .pop-link {
+      min-height: 42px;
+    }
+  }
+
   @media (width < 760px) {
     .centered-stage { padding: 14px; }
     .thread { padding: 12px 14px 14px; }
     .thread .column { gap: 18px; }
     .user-turn { max-width: 86%; }
     .user { padding: 10px 14px; }
+    .user-images.single .user-image-btn,
+    .user-images.single .user-image-btn img {
+      max-width: 200px;
+      max-height: 180px;
+    }
+    .user-images.multi .user-image-btn {
+      width: 96px;
+      height: 96px;
+    }
     .edit-card { padding: 12px 12px 10px 14px; }
     footer { padding: 6px 14px 16px; }
     .composer-bar { flex-wrap: wrap; row-gap: 8px; }
@@ -2793,5 +3211,6 @@
     .prompt-popover { left: 0; right: 0; width: auto; max-width: none; }
     .weights-menu { max-width: calc(100% - 88px); }
     .weights-trigger { max-width: 100%; }
+    .lightbox-backdrop { padding: 12px; }
   }
 </style>
