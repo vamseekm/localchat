@@ -111,6 +111,20 @@ export function repoAuthor(repo) {
   return slash > 0 ? repo.slice(0, slash) : repo;
 }
 
+/**
+ * Format the compact inline metadata for a local strip row (`Q4_K_M · unsloth`, `Q4_K_M · Local`,
+ * or `Q4_K · 3 shards · Local`).
+ * @param {Pick<import('./types').Variant, 'source' | 'quantization' | 'repo' | 'files'>} variant
+ */
+export function localRowMeta(variant) {
+  if (variant.source === 'local') {
+    const shards = variant.files.length > 1 ? `${variant.files.length} shards` : '';
+    return [variant.quantization.trim(), shards, 'Local'].filter(Boolean).join(' · ');
+  }
+  const author = repoAuthor(variant.repo.trim());
+  return [variant.quantization.trim(), author].filter(Boolean).join(' · ');
+}
+
 /** @param {import('./types').Variant} variant */
 export function variantRank(variant) {
   if (variant.download.state === 'downloading') return 0;
@@ -119,7 +133,8 @@ export function variantRank(variant) {
   if (variant.download.state === 'downloaded' && variant.active) return 3;
   if (variant.download.state === 'downloaded') return 4;
   if (variant.download.state === 'failed') return 5;
-  return 6;
+  if (variant.download.state === 'missing') return 6;
+  return 7;
 }
 
 /** @param {number} value */

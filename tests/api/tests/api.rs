@@ -21,11 +21,11 @@ use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
     CreatePromptPresetRequest, DownloadHubWeightRequest, EditConversationMessageRequest,
     EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
-    HubWeightFilesResponse, HubWeightSearchResponse, MemoryFitLevel, MemoryKind, PromptPreset,
-    RegenerateReplyRequest, ResearchPhase, Role, SendConversationMessageRequest, Settings,
-    SettingsPatch, StreamEvent, UpdateConversationRequest, UpdatePromptPresetRequest, WebSource,
-    WeightDownloadState, WeightHealthResponse, WeightsFormat, WeightsResponse,
-    sse::decode_sse_data_line,
+    HubWeightFilesResponse, HubWeightSearchResponse, LinkLocalWeightRequest, MemoryFitLevel,
+    MemoryKind, PromptPreset, RegenerateReplyRequest, ResearchPhase, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
+    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource, WeightDownloadState,
+    WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
 use storage::Storage;
@@ -4088,4 +4088,370 @@ async fn prompt_presets_and_conversation_system_prompt_resolution_end_to_end() {
             .and_then(|p| p.system_prompt.as_deref()),
         Some("Global default instruction.")
     );
+}
+
+fn write_test_gguf(path: &Path, total_len: usize) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut bytes = vec![0u8; total_len.max(24)];
+    bytes[0..4].copy_from_slice(b"GGUF");
+    bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let cache_dir = tmp.path().join("hf-cache");
+    let external = tmp.path().join("external");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+
+    let single = external.join("Local-Qwen-Q4_K_M.gguf");
+    write_test_gguf(&single, 2048);
+    let split1 = external.join("Split-Model-Q6_K-00001-of-00002.gguf");
+    let split2 = external.join("Split-Model-Q6_K-00002-of-00002.gguf");
+    write_test_gguf(&split1, 1500);
+    write_test_gguf(&split2, 2500);
+    let inside_cache = cache_dir.join("models--demo--a/snapshots/rev/InCache-Q4_K_M.gguf");
+    write_test_gguf(&inside_cache, 1024);
+    let bad_magic = external.join("NotGguf-Q4_K_M.gguf");
+    std::fs::write(&bad_magic, vec![b'X'; 64]).unwrap();
+
+    let host_mem = HostMemory {
+        kind: MemoryKind::Unified,
+        total_ram_bytes: 36 * GIB,
+        gpu_memory_bytes: Some(27 * GIB),
+        usable_bytes: 27 * GIB,
+    };
+
+    let make_store =
+        || Arc::new(WeightStore::new(cache_dir.clone(), vec![]).with_host_memory(Some(host_mem)));
+
+    let (single_id, split_id) = {
+        let engine = Arc::new(MockEngine::unloaded());
+        let api = TestApi::spawn(
+            ApiConfig::new()
+                .with_data_dir(data_dir.clone())
+                .with_engine(engine)
+                .with_weights(make_store())
+                .with_tools(Arc::new(ToolRegistry::new())),
+        )
+        .await;
+
+        // 1. Validation, missing file, bad GGUF magic, and inside-cache rejections.
+        assert_eq!(
+            post_json_resp!(
+                api,
+                "/api/weights/local",
+                &LinkLocalWeightRequest {
+                    path: "relative/model.gguf".to_string(),
+                }
+            )
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post_json_resp!(
+                api,
+                "/api/weights/local",
+                &LinkLocalWeightRequest {
+                    path: external.join("missing.gguf").to_str().unwrap().to_string(),
+                }
+            )
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post_json_resp!(
+                api,
+                "/api/weights/local",
+                &LinkLocalWeightRequest {
+                    path: bad_magic.to_str().unwrap().to_string(),
+                }
+            )
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post_json_resp!(
+                api,
+                "/api/weights/local",
+                &LinkLocalWeightRequest {
+                    path: inside_cache.to_str().unwrap().to_string(),
+                }
+            )
+            .status(),
+            StatusCode::CONFLICT
+        );
+
+        // 2. Link single local GGUF -> 201 Created, duplicate -> 409 Conflict.
+        let link_resp = post_json_resp!(
+            api,
+            "/api/weights/local",
+            &LinkLocalWeightRequest {
+                path: single.to_str().unwrap().to_string(),
+            }
+        );
+        assert_eq!(link_resp.status(), StatusCode::CREATED);
+        let snap: WeightsResponse = link_resp.json().await.unwrap();
+        let single_var = snap
+            .weights
+            .iter()
+            .flat_map(|m| m.variants.iter())
+            .find(|v| v.source == WeightSource::Local)
+            .expect("linked single variant present");
+        assert!(single_var.id.starts_with("local--"));
+        assert_eq!(single_var.quantization, "Q4_K_M");
+        assert_eq!(
+            single_var.download,
+            WeightDownloadState::Downloaded { size_bytes: 2048 }
+        );
+        assert_eq!(
+            single_var.fit.map(|fit| fit.level),
+            Some(MemoryFitLevel::Fits)
+        );
+        let single_id = single_var.id.clone();
+
+        assert_eq!(
+            post_json_resp!(
+                api,
+                "/api/weights/local",
+                &LinkLocalWeightRequest {
+                    path: single.to_str().unwrap().to_string(),
+                }
+            )
+            .status(),
+            StatusCode::CONFLICT
+        );
+
+        // 3. Link split GGUF by passing shard 2 -> normalized to shard 1; shard 1 conflicts.
+        let split_resp = post_json_resp!(
+            api,
+            "/api/weights/local",
+            &LinkLocalWeightRequest {
+                path: split2.to_str().unwrap().to_string(),
+            }
+        );
+        assert_eq!(split_resp.status(), StatusCode::CREATED);
+        let split_snap: WeightsResponse = split_resp.json().await.unwrap();
+        let split_var = split_snap
+            .weights
+            .iter()
+            .flat_map(|m| m.variants.iter())
+            .find(|v| v.id != single_id && v.source == WeightSource::Local)
+            .expect("linked split variant present");
+        assert_eq!(split_var.files.len(), 2);
+        assert_eq!(
+            split_var.download,
+            WeightDownloadState::Downloaded { size_bytes: 4000 }
+        );
+        let split_id = split_var.id.clone();
+
+        assert_eq!(
+            post_json_resp!(
+                api,
+                "/api/weights/local",
+                &LinkLocalWeightRequest {
+                    path: split1.to_str().unwrap().to_string(),
+                }
+            )
+            .status(),
+            StatusCode::CONFLICT
+        );
+
+        // 4. Download/pause/cancel endpoints reject linked local weights with 409 Conflict.
+        for verb in ["download", "pause", "cancel"] {
+            let resp = api
+                .client
+                .post(api.url(&format!("/api/weights/{single_id}/{verb}")))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+        }
+
+        // 5. Load linked local weight, verify active & protected from DELETE, then unload.
+        let load_resp = api
+            .client
+            .post(api.url(&format!("/api/weights/{single_id}/load")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(load_resp.status(), StatusCode::OK);
+        let loaded_snap: WeightsResponse = load_resp.json().await.unwrap();
+        assert!(
+            loaded_snap
+                .weights
+                .iter()
+                .flat_map(|m| m.variants.iter())
+                .any(|v| v.id == single_id && v.active)
+        );
+        let settings: Settings = get_json!(api, "/api/settings");
+        assert_eq!(
+            settings.active_weight_id.as_deref(),
+            Some(single_id.as_str())
+        );
+
+        assert_eq!(
+            api.delete_status(&format!("/api/weights/{single_id}"))
+                .await,
+            StatusCode::CONFLICT
+        );
+        assert!(single.is_file());
+
+        // Enable auto_load_last_weights before testing restart hydration + auto-restore.
+        let _: Settings = patch_json!(
+            api,
+            "/api/settings",
+            &SettingsPatch {
+                auto_load_last_weights: Some(true),
+                ..Default::default()
+            }
+        );
+
+        (single_id, split_id)
+    };
+
+    // 6. Restart server with fresh WeightStore + MockEngine: linked weights hydrate BEFORE restore
+    //    and startup restore auto-loads the persisted linked local active_weight_id.
+    let restarted_engine = Arc::new(MockEngine::unloaded());
+    let (router, restore) = ApiServer::build_with_restore(
+        ApiConfig::new()
+            .with_data_dir(data_dir.clone())
+            .with_engine(restarted_engine.clone())
+            .with_weights(make_store())
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await
+    .unwrap();
+    let base = spawn_router(router).await;
+    let client = reqwest::Client::new();
+
+    let immediate: WeightsResponse = client
+        .get(format!("{base}/api/weights"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        immediate
+            .weights
+            .iter()
+            .flat_map(|m| m.variants.iter())
+            .filter(|v| v.source == WeightSource::Local)
+            .count(),
+        2
+    );
+
+    restore.await;
+    let status: WeightHealthResponse = client
+        .get(format!("{base}/api/weights/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status.status, EngineStatus::Ready);
+    assert_eq!(status.weights_name, "Local Qwen · Q4_K_M · Local");
+
+    // Unload and unlink split_id: disk files MUST remain intact!
+    let unlink_split = client
+        .delete(format!("{base}/api/weights/{split_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlink_split.status(), StatusCode::OK);
+    let after_unlink_split: WeightsResponse = unlink_split.json().await.unwrap();
+    assert!(
+        !after_unlink_split
+            .weights
+            .iter()
+            .flat_map(|m| m.variants.iter())
+            .any(|v| v.id == split_id)
+    );
+    assert!(split1.is_file() && split2.is_file());
+
+    // Re-linking split1 succeeds after unlink with a fresh ID.
+    let relink = client
+        .post(format!("{base}/api/weights/local"))
+        .json(&LinkLocalWeightRequest {
+            path: split1.to_str().unwrap().to_string(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(relink.status(), StatusCode::CREATED);
+
+    // 7. Remove single file on disk, restart, and verify Missing state + resilient restore + unlink.
+    std::fs::remove_file(&single).unwrap();
+    let missing_engine = Arc::new(MockEngine::unloaded());
+    let (missing_router, missing_restore) = ApiServer::build_with_restore(
+        ApiConfig::new()
+            .with_data_dir(data_dir.clone())
+            .with_engine(missing_engine)
+            .with_weights(make_store())
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await
+    .unwrap();
+    let missing_base = spawn_router(missing_router).await;
+    missing_restore.await;
+
+    let missing_status: WeightHealthResponse = client
+        .get(format!("{missing_base}/api/weights/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(missing_status.status, EngineStatus::Unloaded);
+
+    let missing_snap: WeightsResponse = client
+        .get(format!("{missing_base}/api/weights"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let missing_var = missing_snap
+        .weights
+        .iter()
+        .flat_map(|m| m.variants.iter())
+        .find(|v| v.id == single_id)
+        .expect("missing local weight still listed");
+    assert_eq!(missing_var.download, WeightDownloadState::Missing);
+    assert_eq!(missing_var.fit, None);
+
+    let load_missing = client
+        .post(format!("{missing_base}/api/weights/{single_id}/load"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(load_missing.status(), StatusCode::CONFLICT);
+
+    // Unlinking the missing active weight removes it and clears settings.active_weight_id.
+    let unlink_missing = client
+        .delete(format!("{missing_base}/api/weights/{single_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlink_missing.status(), StatusCode::OK);
+    let final_settings: Settings = client
+        .get(format!("{missing_base}/api/settings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_settings.active_weight_id, None);
 }

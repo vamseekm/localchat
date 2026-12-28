@@ -140,6 +140,84 @@ fn is_safe_path_segment(segment: &str) -> bool {
             .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '?' | '#' | ':'))
 }
 
+const MAX_LOCAL_GGUF_PATH_BYTES: usize = 4096;
+
+/// Trims outer whitespace and strips at most one matching pair of outer single or double quotes
+/// from a user-supplied local filesystem path, returning `None` on mismatched quotes or empty text.
+pub(crate) fn unquote_local_path(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    let is_quote = |b: u8| b == b'"' || b == b'\'';
+    if is_quote(first) || is_quote(last) {
+        if bytes.len() < 2 || first != last {
+            return None;
+        }
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return (!inner.is_empty()).then_some(inner);
+    }
+    Some(trimmed)
+}
+
+/// Validates a user-supplied local `.gguf` filesystem path (absolute path or `~/` home shorthand).
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is blank, exceeds 4096 bytes, contains mismatched outer
+/// quotes or control characters, is relative or uses `~user/` syntax, includes a `..` traversal
+/// component, or does not name a `.gguf` file.
+pub(crate) fn valid_local_gguf_path(value: &str, _context: &()) -> garde::Result {
+    // Reject oversized or malformed quoted input before parsing path structure.
+    if value.len() > MAX_LOCAL_GGUF_PATH_BYTES {
+        return Err(garde::Error::new("path is too long"));
+    }
+    let Some(path) = unquote_local_path(value) else {
+        return Err(garde::Error::new(
+            "must be a non-empty path without mismatched quotes",
+        ));
+    };
+    if path.chars().any(char::is_control) {
+        return Err(garde::Error::new("must not contain control characters"));
+    }
+
+    // Require an absolute Unix/Windows path or `~/` home shorthand (never relative or `~user/`).
+    let bytes = path.as_bytes();
+    let is_unix_abs = path.starts_with('/');
+    let is_home_rel = path.starts_with("~/") || path.starts_with("~\\");
+    let is_win_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    if !is_unix_abs && !is_home_rel && !is_win_abs {
+        return Err(garde::Error::new(
+            "must be an absolute path or start with ~/",
+        ));
+    }
+    if path.ends_with('/') || path.ends_with('\\') {
+        return Err(garde::Error::new(
+            "must point to a .gguf file, not a folder",
+        ));
+    }
+    if path.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(garde::Error::new(
+            "must not contain parent directory (..) segments",
+        ));
+    }
+
+    // Require a non-empty filename stem with a case-insensitive `.gguf` extension.
+    let leaf = path.rsplit(['/', '\\']).next().unwrap_or("");
+    let has_gguf_ext = leaf.len() > 5
+        && leaf.is_char_boundary(leaf.len() - 5)
+        && leaf[leaf.len() - 5..].eq_ignore_ascii_case(".gguf");
+    if !has_gguf_ext {
+        return Err(garde::Error::new("must end with a .gguf filename"));
+    }
+    Ok(())
+}
+
 /// Validates an optional `idle_unload_minutes` override, requiring a value in
 /// [`IDLE_UNLOAD_MINUTES_MIN`]..=[`IDLE_UNLOAD_MINUTES_MAX`] when set to `Some(Some(minutes))`.
 ///

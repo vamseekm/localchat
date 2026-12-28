@@ -14,6 +14,21 @@ diesel::table! {
 }
 
 diesel::table! {
+    local_weights (id) {
+        id -> Text,
+        name -> Text,
+        quantization -> Text,
+        entry_path -> Text,
+        files_json -> Text,
+        size_bytes -> BigInt,
+        active_label -> Text,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+        deleted_at -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
     messages (id) {
         id -> BigInt,
         conversation_id -> Text,
@@ -60,4 +75,10 @@ diesel::joinable!(conversations -> prompt_presets (prompt_preset_id));
 diesel::joinable!(messages -> conversations (conversation_id));
 diesel::joinable!(settings -> conversations (active_conversation_id));
 
-diesel::allow_tables_to_appear_in_same_query!(conversations, messages, prompt_presets, settings);
+diesel::allow_tables_to_appear_in_same_query!(
+    conversations,
+    local_weights,
+    messages,
+    prompt_presets,
+    settings
+);

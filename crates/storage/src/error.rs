@@ -28,6 +28,12 @@ impl StorageError {
     pub(crate) fn preset_not_found(id: &str) -> Self {
         Self::NotFound(format!("prompt preset `{id}` was not found"))
     }
+
+    /// Builds the canonical [`StorageError::NotFound`] message for a missing linked local weight
+    /// `id`.
+    pub(crate) fn local_weight_not_found(id: &str) -> Self {
+        Self::NotFound(format!("local weight `{id}` was not found"))
+    }
 }
 
 impl fmt::Display for StorageError {

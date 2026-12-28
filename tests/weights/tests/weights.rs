@@ -15,11 +15,11 @@ use axum::{
     routing::{MethodRouter, get, head},
 };
 use protocol::{
-    DownloadHubWeightRequest, HostMemory, HubWeightSort, MemoryFitLevel, MemoryKind,
-    WeightDownloadState, WeightsFormat,
+    DownloadHubWeightRequest, HostMemory, HubWeightSort, LinkedLocalWeight, MemoryFitLevel,
+    MemoryKind, WeightDownloadState, WeightSource, WeightsFormat,
 };
 use tokio::net::TcpListener;
-use weights::{CatalogVariant, CatalogWeight, WeightError, WeightStore};
+use weights::{CatalogVariant, CatalogWeight, InspectedLocalWeight, WeightError, WeightStore};
 
 const COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -2559,4 +2559,327 @@ async fn list_hub_variants_populates_fit_from_card_scale_and_omits_when_host_mem
         .await
         .unwrap();
     assert!(no_host.variants.iter().all(|v| v.fit.is_none()));
+}
+
+/// Writes a minimal valid GGUF header (`magic`, little-endian `version`) padded to `total_len` bytes.
+fn write_fake_gguf(path: &Path, version: u32, total_len: usize) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut bytes = vec![0u8; total_len.max(8)];
+    bytes[0..4].copy_from_slice(b"GGUF");
+    bytes[4..8].copy_from_slice(&version.to_le_bytes());
+    bytes.truncate(total_len);
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn inspect_local_weight_validates_single_split_symlinks_and_rejects_unsafe_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("hf-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let external = tmp.path().join("My Local Models");
+    std::fs::create_dir_all(&external).unwrap();
+
+    let store = WeightStore::new(cache_dir.clone(), vec![]);
+
+    // 1. Valid single GGUF v3 file with spaces and outer quotes.
+    let single_path = external.join("Qwen3-8B-Q4_K_M.gguf");
+    write_fake_gguf(&single_path, 3, 4096);
+    let quoted = format!("  '{}'  ", single_path.display());
+    let inspected: InspectedLocalWeight = store.inspect_local_weight(&quoted).unwrap();
+    assert_eq!(inspected.name, "Qwen3 8B");
+    assert_eq!(inspected.quantization, "Q4_K_M");
+    assert_eq!(inspected.files, vec!["Qwen3-8B-Q4_K_M.gguf"]);
+    assert_eq!(inspected.size_bytes, 4096);
+    assert_eq!(
+        PathBuf::from(&inspected.entry_path),
+        std::fs::canonicalize(&external)
+            .unwrap()
+            .join("Qwen3-8B-Q4_K_M.gguf")
+    );
+
+    // 2. Valid GGUF v2 precision-only filename falls back to parent directory name.
+    let quant_only_dir = external.join("Qwen3-30B-A3B");
+    let quant_only_path = quant_only_dir.join("UD-Q4_K_XL.gguf");
+    write_fake_gguf(&quant_only_path, 2, 2048);
+    let inspected_v2 = store
+        .inspect_local_weight(quant_only_path.to_str().unwrap())
+        .unwrap();
+    assert_eq!(inspected_v2.name, "Qwen3 30B A3B");
+    assert_eq!(inspected_v2.quantization, "UD-Q4_K_XL");
+    assert_eq!(inspected_v2.size_bytes, 2048);
+
+    // 3. Split-shard GGUF inspected from shard 2 normalizes entry_path to shard 1 and sums bytes.
+    let split_dir = external.join("split");
+    let shard1 = split_dir.join("Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf");
+    let shard2 = split_dir.join("Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf");
+    let shard3 = split_dir.join("Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf");
+    write_fake_gguf(&shard1, 3, 1000);
+    write_fake_gguf(&shard2, 3, 2000);
+    write_fake_gguf(&shard3, 3, 3000);
+    let split_info = store
+        .inspect_local_weight(shard2.to_str().unwrap())
+        .unwrap();
+    assert_eq!(split_info.name, "Qwen4 35B A3B");
+    assert_eq!(split_info.quantization, "Q4_K");
+    assert_eq!(split_info.size_bytes, 6000);
+    assert_eq!(
+        split_info.files,
+        vec![
+            "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf",
+            "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf",
+        ]
+    );
+    assert_eq!(
+        PathBuf::from(&split_info.entry_path),
+        std::fs::canonicalize(&split_dir)
+            .unwrap()
+            .join("Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf")
+    );
+
+    // Missing shard in split set rejects with InvalidInput.
+    let incomplete_dir = external.join("incomplete-split");
+    let inc1 = incomplete_dir.join("Demo-Q4_K-00001-of-00003.gguf");
+    let inc2 = incomplete_dir.join("Demo-Q4_K-00002-of-00003.gguf");
+    write_fake_gguf(&inc1, 3, 1000);
+    write_fake_gguf(&inc2, 3, 1000);
+    assert!(matches!(
+        store.inspect_local_weight(inc1.to_str().unwrap()),
+        Err(WeightError::InvalidInput(_))
+    ));
+
+    // Corrupted sibling shard in split set rejects with InvalidInput.
+    let inc3 = incomplete_dir.join("Demo-Q4_K-00003-of-00003.gguf");
+    std::fs::write(&inc3, vec![b'X'; 64]).unwrap();
+    assert!(matches!(
+        store.inspect_local_weight(inc1.to_str().unwrap()),
+        Err(WeightError::InvalidInput(_))
+    ));
+
+    // Excessive shard count (> 64) rejects with InvalidInput.
+    let too_many = external.join("Huge-Q4_K-00001-of-00065.gguf");
+    write_fake_gguf(&too_many, 3, 1024);
+    assert!(matches!(
+        store.inspect_local_weight(too_many.to_str().unwrap()),
+        Err(WeightError::InvalidInput(_))
+    ));
+
+    // 4. Rejects missing file, relative path, ~user, directory, truncated, bad magic, bad version, and auxiliary GGUFs.
+    assert!(matches!(
+        store.inspect_local_weight(external.join("does-not-exist.gguf").to_str().unwrap()),
+        Err(WeightError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.inspect_local_weight("~/definitely-missing-lch-47-local-weight.gguf"),
+        Err(WeightError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.inspect_local_weight("~otheruser/model.gguf"),
+        Err(WeightError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.inspect_local_weight("relative/model.gguf"),
+        Err(WeightError::InvalidInput(_))
+    ));
+
+    let fake_dir = external.join("folder.gguf");
+    std::fs::create_dir_all(&fake_dir).unwrap();
+    assert!(matches!(
+        store.inspect_local_weight(fake_dir.to_str().unwrap()),
+        Err(WeightError::InvalidInput(_))
+    ));
+
+    let tiny = external.join("tiny-Q4_K_M.gguf");
+    write_fake_gguf(&tiny, 3, 16);
+    assert!(matches!(
+        store.inspect_local_weight(tiny.to_str().unwrap()),
+        Err(WeightError::InvalidInput(_))
+    ));
+
+    let bad_magic = external.join("bad-magic-Q4_K_M.gguf");
+    std::fs::write(&bad_magic, vec![b'N'; 64]).unwrap();
+    assert!(matches!(
+        store.inspect_local_weight(bad_magic.to_str().unwrap()),
+        Err(WeightError::InvalidInput(_))
+    ));
+
+    let bad_ver = external.join("v1-Q4_K_M.gguf");
+    write_fake_gguf(&bad_ver, 1, 64);
+    assert!(matches!(
+        store.inspect_local_weight(bad_ver.to_str().unwrap()),
+        Err(WeightError::InvalidInput(_))
+    ));
+
+    for aux_name in [
+        "mmproj-Qwen3-F16.gguf",
+        "imatrix-Qwen3.gguf",
+        "Qwen3-lora-F16.gguf",
+        "dflash-Qwen3-draft-Q8_0.gguf",
+    ] {
+        let aux_path = external.join(aux_name);
+        write_fake_gguf(&aux_path, 3, 64);
+        assert!(
+            matches!(
+                store.inspect_local_weight(aux_path.to_str().unwrap()),
+                Err(WeightError::InvalidInput(_))
+            ),
+            "expected auxiliary GGUF `{aux_name}` to be rejected"
+        );
+    }
+
+    // 5. Rejects files inside HF_HUB_CACHE with Conflict.
+    let inside_cache = cache_dir.join("models--demo--m/snapshots/rev/Demo-Q4_K_M.gguf");
+    write_fake_gguf(&inside_cache, 3, 1024);
+    assert!(matches!(
+        store.inspect_local_weight(inside_cache.to_str().unwrap()),
+        Err(WeightError::Conflict(_))
+    ));
+
+    // 6. Unix symlink handling: leaf symlink preserves its link name; symlink into cache is rejected; dangling symlink fails.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let blob_target = external.join("sha256-raw-blob");
+        write_fake_gguf(&blob_target, 3, 2560);
+        let leaf_link = external.join("Symlink-Model-Q6_K.gguf");
+        symlink(&blob_target, &leaf_link).unwrap();
+        let sym_info = store
+            .inspect_local_weight(leaf_link.to_str().unwrap())
+            .unwrap();
+        assert_eq!(sym_info.name, "Symlink Model");
+        assert_eq!(sym_info.quantization, "Q6_K");
+        assert_eq!(sym_info.size_bytes, 2560);
+        assert!(
+            sym_info.entry_path.ends_with("Symlink-Model-Q6_K.gguf"),
+            "leaf symlink filename must be preserved for llama.cpp"
+        );
+
+        let escape_into_cache = external.join("Cache-Escape-Q4_K_M.gguf");
+        symlink(&inside_cache, &escape_into_cache).unwrap();
+        assert!(matches!(
+            store.inspect_local_weight(escape_into_cache.to_str().unwrap()),
+            Err(WeightError::Conflict(_))
+        ));
+
+        let dangling = external.join("Dangling-Q4_K_M.gguf");
+        symlink(external.join("missing-target.gguf"), &dangling).unwrap();
+        assert!(matches!(
+            store.inspect_local_weight(dangling.to_str().unwrap()),
+            Err(WeightError::InvalidInput(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn linked_local_weights_snapshot_live_resolve_guard_mutations_and_never_delete_disk_files() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("hf-cache");
+    let external = tmp.path().join("external");
+    let shard1 = external.join("Local-Mix-Q4_K-00001-of-00002.gguf");
+    let shard2 = external.join("Local-Mix-Q4_K-00002-of-00002.gguf");
+    write_fake_gguf(&shard1, 3, 1200);
+    write_fake_gguf(&shard2, 3, 1800);
+
+    let store = Arc::new(
+        WeightStore::new(cache_dir, vec![]).with_host_memory(Some(HostMemory {
+            kind: MemoryKind::Unified,
+            total_ram_bytes: 36 * GIB,
+            gpu_memory_bytes: Some(27 * GIB),
+            usable_bytes: 27 * GIB,
+        })),
+    );
+
+    let inspected = store
+        .inspect_local_weight(shard1.to_str().unwrap())
+        .unwrap();
+    let linked = LinkedLocalWeight {
+        id: "local--test-1".to_string(),
+        name: inspected.name,
+        quantization: inspected.quantization,
+        entry_path: inspected.entry_path.clone(),
+        files: inspected.files,
+        size_bytes: inspected.size_bytes,
+        active_label: "Local Mix · Q4_K · Local".to_string(),
+        created_at: 100,
+    };
+    store.load_linked_weights(vec![linked.clone()]);
+    assert_eq!(store.linked_local(&linked.id), Some(linked.clone()));
+
+    // Snapshot reports Local source, live summed size, memory fit, and active matching.
+    let snap = store.snapshot(&linked.active_label);
+    let variant = find_variant(&snap, &linked.id).expect("linked variant present");
+    assert_eq!(variant.source, WeightSource::Local);
+    assert_eq!(
+        variant.local_path.as_deref(),
+        Some(linked.entry_path.as_str())
+    );
+    assert_eq!(variant.repo, "");
+    assert_eq!(variant.files.len(), 2);
+    assert!(variant.active);
+    assert_eq!(
+        variant.download,
+        WeightDownloadState::Downloaded { size_bytes: 3000 }
+    );
+    assert_eq!(variant.fit.map(|fit| fit.level), Some(MemoryFitLevel::Fits));
+
+    // Resolving loadable path returns shard 1 entry_path and active_label.
+    let resolved = store.resolve_loadable(&linked.id).unwrap();
+    assert_eq!(resolved.name, linked.active_label);
+    assert_eq!(resolved.format, WeightsFormat::Gguf);
+    assert_eq!(resolved.path, PathBuf::from(&linked.entry_path));
+
+    // Download, pause, cancel, and cache delete are all rejected on linked local IDs.
+    assert!(matches!(
+        store.start_download(&linked.id),
+        Err(WeightError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.pause_download(&linked.id),
+        Err(WeightError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.cancel_download(&linked.id),
+        Err(WeightError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.delete(&linked.id, ""),
+        Err(WeightError::Conflict(_))
+    ));
+    assert!(shard1.is_file() && shard2.is_file());
+
+    // Removing one shard makes snapshot report Missing (with fit: None) and resolve_loadable fail.
+    std::fs::remove_file(&shard2).unwrap();
+    let missing_snap = store.snapshot("");
+    let missing_var = find_variant(&missing_snap, &linked.id).expect("missing variant present");
+    assert_eq!(missing_var.download, WeightDownloadState::Missing);
+    assert_eq!(missing_var.fit, None);
+    assert_eq!(missing_var.size_bytes, 3000);
+    assert!(matches!(
+        store.resolve_loadable(&linked.id),
+        Err(WeightError::Conflict(_))
+    ));
+
+    // Restoring the shard brings it back to Downloaded immediately.
+    write_fake_gguf(&shard2, 3, 2800);
+    let restored_snap = store.snapshot("");
+    let restored_var = find_variant(&restored_snap, &linked.id).unwrap();
+    assert_eq!(
+        restored_var.download,
+        WeightDownloadState::Downloaded { size_bytes: 4000 }
+    );
+
+    // Unlink refuses while active, succeeds once unloaded, and NEVER deletes files on disk.
+    assert!(matches!(
+        store.unlink_local(&linked.id, &linked.active_label),
+        Err(WeightError::Conflict(_))
+    ));
+    store.unlink_local(&linked.id, "").unwrap();
+    assert_eq!(store.linked_local(&linked.id), None);
+    assert!(find_variant(&store.snapshot(""), &linked.id).is_none());
+    assert!(shard1.is_file(), "unlink must never delete user shard 1");
+    assert!(shard2.is_file(), "unlink must never delete user shard 2");
 }

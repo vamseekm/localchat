@@ -5,8 +5,8 @@ Mirror tests: `tests/storage/tests/storage.rs`.
 
 ## Ownership and Exports
 - Pure async SQLite persistence crate using `diesel`, `diesel-async`, `diesel_migrations`, and bundled `libsqlite3-sys` (zero HTTP server or UI coupling).
-- `src/lib.rs` (facade) exports only `Storage`, `StorageError`, and `UserMessageEdit`.
-- Internal modules: `error.rs`, `schema.rs`, `models.rs`, `db.rs`, `settings.rs`, `prompt_presets.rs`, `conversations.rs`, `store.rs`.
+- `src/lib.rs` (facade) exports only `Storage`, `StorageError`, `NewLocalWeight`, and `UserMessageEdit`.
+- Internal modules: `error.rs`, `schema.rs`, `models.rs`, `db.rs`, `settings.rs`, `prompt_presets.rs`, `local_weights.rs`, `conversations.rs`, `store.rs`.
 
 ## Database Setup and Defaults
 - Database file path: `localchat.db` under `LOCALCHAT_DATA_DIR` / `--data-dir`, or the platform local app data directory (`dirs::data_local_dir()/localchat/localchat.db`).
@@ -20,6 +20,7 @@ Mirror tests: `tests/storage/tests/storage.rs`.
   - `2026-12-14-000001_enable_python` adds `enable_python` (`INTEGER NOT NULL DEFAULT 1`) to `settings`.
   - `2026-12-27-000001_idle_unload_minutes` adds nullable `idle_unload_minutes` (`INTEGER`, `NULL` = off) to `settings`.
   - `2026-12-27-000002_prompt_presets` creates `prompt_presets` with a case-insensitive active-name unique index (`WHERE deleted_at IS NULL`) and adds nullable `system_prompt` and `prompt_preset_id` columns (with partial active index) to `conversations`.
+  - `2026-12-28-000001_local_weights` creates `local_weights` (`id` `local--<uuid>`, `name`, `quantization`, `entry_path`, `files_json`, `size_bytes`, `active_label`, `created_at`, `updated_at`, nullable `deleted_at`) with a partial active unique index on `entry_path` (`WHERE deleted_at IS NULL`) and an active `created_at` index.
 
 ## Persisted Data and Domain Rules
 - **Singleton `settings` row**: stores `active_weight_id`, `auto_load_last_weights`, `idle_unload_minutes` (nullable, `1..=1440`, default `None`), `active_conversation_id`, `system_prompt`, `temperature`, `top_p`, `enable_thinking` (defaults to `true`), `enable_web_search` (defaults to `true`), and `enable_python` (defaults to `true`). `patch_settings` reads the row, validates `active_conversation_id`, updates the row, and reads counts inside one atomic SQLite transaction.
@@ -28,6 +29,10 @@ Mirror tests: `tests/storage/tests/storage.rs`.
   - Starts empty (no pre-seeded presets) and lists active rows ordered case-insensitively by `name` then `created_at ASC` via `Storage::list_prompt_presets`.
   - `Storage::create_prompt_preset` and `Storage::update_prompt_preset` validate DTOs via `.validate()`, trim `name` and `prompt`, enforce active case-insensitive name uniqueness (`StorageError::Conflict`), and reject empty patches (`StorageError::InvalidInput`).
   - `Storage::delete_prompt_preset` runs an atomic soft-delete transaction: stamps `deleted_at` and `updated_at` on the active preset row, copies the preset's text into `conversations.system_prompt` and clears `prompt_preset_id` on active referencing conversations without changing their `updated_at`, and clears `prompt_preset_id` on soft-deleted conversations.
+- **Linked `local_weights`**:
+  - `Storage::list_local_weights` lists active rows (`deleted_at IS NULL`) ordered by `created_at ASC, id ASC`.
+  - `Storage::create_local_weight` generates a `local--<uuid>` ID, disambiguates immutable `active_label` inside the transaction when active rows share the same `name` and `quantization` (using parent folder name and numeric suffix when needed), and maps active `entry_path` unique index collisions to `StorageError::Conflict`.
+  - `Storage::delete_local_weight` soft-deletes the active row (`deleted_at`, `updated_at`) and clears matching `settings.active_weight_id` inside one atomic transaction, allowing later re-linking of the same path.
 - **`conversations` and ordered `messages`**:
   - Uses canonical `protocol::Role` conversions and `DEFAULT_CONVERSATION_TITLE` (`"New chat"`), auto-titling default conversations from the first user message.
   - Enforces mutually exclusive conversation prompt states (`Default` with both `prompt_preset_id` and `system_prompt` null, `Preset` linking an active preset row, or `Custom` storing trimmed `system_prompt`) across `create_conversation_with_key` and partial `update_conversation`. `Storage::resolve_conversation_system_prompt` resolves active linked preset text, then custom `system_prompt`, then global `settings.system_prompt` under one connection lock.

@@ -110,3 +110,19 @@ export function unloadActive(): Promise<void> {
     requestJson<WeightsPayload>('/api/weights/unload', {method: 'POST'})
   );
 }
+
+/** Link an external local `.gguf` file through the shared catalog queue without setting page-level actionError. */
+export function linkLocal(path: string): Promise<void> {
+  const run = queue.then(async () => {
+    const data = await requestJson<WeightsPayload>('/api/weights/local', {
+      method: 'POST',
+      body: {path}
+    });
+    ++generation;
+    reader?.abort();
+    if (data) accept(data);
+    schedule();
+  });
+  queue = run.then(() => {}, () => {});
+  return run;
+}

@@ -9,6 +9,7 @@ import {
   fitSummary,
   formatAge,
   formatHostMemory,
+  localRowMeta,
   repoAuthor,
   repoScale,
   transferProgress,
@@ -46,6 +47,7 @@ test('download progress preserves the rate, time and total fallbacks', () => {
   assert.deepEqual(
     [
       { active: false, download: { state: 'not_downloaded' } },
+      { active: false, download: { state: 'missing' } },
       { active: false, download: { state: 'failed', message: 'err' } },
       { active: false, download: { state: 'downloaded', size_bytes: 10 } },
       { active: true, download: { state: 'downloaded', size_bytes: 10 } },
@@ -53,7 +55,34 @@ test('download progress preserves the rate, time and total fallbacks', () => {
       { active: false, download: { state: 'queued', position: 1, downloaded_bytes: 0, total_bytes: 10 } },
       { active: false, download: { state: 'downloading', downloaded_bytes: 1, total_bytes: 10, bytes_per_sec: 1 } }
     ].map(variant => variantRank(/** @type {any} */ (variant))),
-    [6, 5, 4, 3, 2, 1, 0]
+    [7, 6, 5, 4, 3, 2, 1, 0]
+  );
+
+  assert.equal(
+    localRowMeta(/** @type {any} */ ({ source: 'local', quantization: 'Q4_K_M', repo: '', files: ['a.gguf'] })),
+    'Q4_K_M · Local'
+  );
+  assert.equal(
+    localRowMeta(
+      /** @type {any} */ ({
+        source: 'local',
+        quantization: 'Q4_K',
+        repo: '',
+        files: ['a-00001-of-00003.gguf', 'a-00002-of-00003.gguf', 'a-00003-of-00003.gguf']
+      })
+    ),
+    'Q4_K · 3 shards · Local'
+  );
+  assert.equal(
+    localRowMeta(
+      /** @type {any} */ ({
+        source: 'hub',
+        quantization: 'Q4_K_M',
+        repo: 'unsloth/Qwen3-8B-GGUF',
+        files: ['a.gguf']
+      })
+    ),
+    'Q4_K_M · unsloth'
   );
 });
 

@@ -10,10 +10,16 @@
 }
 .weights-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 6px 16px;
+  gap: 8px 16px;
+}
+.weights-head-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
 }
 .weights h1, .weights p { margin: 0; }
 .weights h1 {
@@ -26,6 +32,11 @@
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+.weights .link-toggle[aria-expanded="true"],
+.weights .link-toggle[aria-expanded="true"]:hover:enabled {
+  background: var(--surface-inset);
+  box-shadow: var(--shadow-inset-sm);
+}
 .weights .local-box {
   background: var(--surface);
   border-radius: var(--card-radius);
@@ -34,6 +45,60 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.weights .link-bar {
+  padding: 4px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.weights .link-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.weights .link-field {
+  flex: 1 1 280px;
+  min-width: 0;
+  height: 34px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  background: var(--surface-inset);
+  border-radius: var(--control-radius);
+  box-shadow: var(--shadow-inset-md);
+}
+.weights .link-field:focus-within {
+  box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus);
+}
+.weights .link-field input {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-body);
+}
+.weights .link-field input::placeholder { color: var(--muted); }
+.weights .link-field input:focus-visible { outline: none; }
+.weights .link-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.weights .link-actions button { height: 34px; }
+.weights .link-actions button:disabled { cursor: default; }
+.weights .link-error {
+  padding: 9px 12px;
+  background: var(--surface-inset);
+  color: var(--text);
+  border-radius: var(--control-radius);
+  box-shadow: var(--shadow-inset-sm);
+  font-size: var(--text-meta);
 }
 .weights button {
   height: 32px;
@@ -70,4 +135,6 @@
 @media (width < 760px) {
   .weights { padding: 14px 14px 32px; gap: 16px; }
   .weights .local-box { padding: 6px 8px; }
+  .weights .link-bar { padding: 4px 4px 8px; }
+  .weights .link-field { flex: 1 1 100%; }
 }

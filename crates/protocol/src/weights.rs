@@ -3,7 +3,9 @@ use std::str::FromStr;
 use garde::Validate;
 use serde::{Deserialize, Serialize};
 
-use crate::validate::{optional_non_blank, valid_gguf_files, valid_hf_repo};
+use crate::validate::{
+    optional_non_blank, unquote_local_path, valid_gguf_files, valid_hf_repo, valid_local_gguf_path,
+};
 
 /// Checkpoint packaging format supported by the local inference engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,9 +47,22 @@ pub enum WeightDownloadState {
     Downloaded {
         size_bytes: u64,
     },
+    /// Linked local `.gguf` file (or one of its split shards) is absent on disk.
+    Missing,
     Failed {
         message: String,
     },
+}
+
+/// Origin of a weights variant returned by `GET /api/weights`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightSource {
+    /// Built-in or searched Hugging Face Hub cache entry.
+    #[default]
+    Hub,
+    /// User-owned `.gguf` checkpoint linked directly from an external path on disk.
+    Local,
 }
 
 /// Hardware memory layout detected on the host machine.
@@ -106,6 +121,10 @@ pub struct WeightVariant {
     pub active: bool,
     #[serde(default)]
     pub fit: Option<MemoryFit>,
+    #[serde(default)]
+    pub source: WeightSource,
+    #[serde(default)]
+    pub local_path: Option<String>,
 }
 
 /// One grouped weights model entry returned by `GET /api/weights`, containing one or more
@@ -294,4 +313,34 @@ pub struct DownloadHubWeightRequest {
     pub quantization: Option<String>,
     #[garde(custom(optional_non_blank))]
     pub license: Option<String>,
+}
+
+/// Persisted local `.gguf` file (or complete split-shard set) linked from outside the Hugging Face
+/// cache and shared between `storage`, `weights`, and `api`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedLocalWeight {
+    pub id: String,
+    pub name: String,
+    pub quantization: String,
+    pub entry_path: String,
+    pub files: Vec<String>,
+    pub size_bytes: u64,
+    pub active_label: String,
+    pub created_at: i64,
+}
+
+/// Validated request payload for `POST /api/weights/local` to link an existing local `.gguf` file
+/// or split-shard set stored outside the Hugging Face cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct LinkLocalWeightRequest {
+    #[garde(custom(valid_local_gguf_path))]
+    pub path: String,
+}
+
+impl LinkLocalWeightRequest {
+    /// Returns the trimmed path with at most one matching pair of outer single or double quotes
+    /// removed, or `None` if quotes are mismatched or the resulting path is empty.
+    pub fn unquoted_path(&self) -> Option<&str> {
+        unquote_local_path(&self.path)
+    }
 }

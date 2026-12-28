@@ -52,6 +52,11 @@ impl ApiServer {
         let weights = config
             .weights
             .unwrap_or_else(|| Arc::new(WeightStore::default()));
+        let linked_weights = storage
+            .list_local_weights()
+            .await
+            .map_err(|err| err.to_string())?;
+        weights.load_linked_weights(linked_weights);
         let tools = config
             .tools
             .unwrap_or_else(|| Arc::new(ToolRegistry::with_default_web_research()));
@@ -89,6 +94,10 @@ impl ApiServer {
             .route(
                 "/api/weights/download",
                 post(api::weights::download::post::handle),
+            )
+            .route(
+                "/api/weights/local",
+                post(api::weights::local::post::handle),
             )
             .route(
                 "/api/weights/unload",

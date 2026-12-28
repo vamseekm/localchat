@@ -1064,3 +1064,222 @@ test('Settings prompt presets CRUD and Chat prompt selector work across desktop 
   await presetsCard.getByRole('button', { name: 'Delete', exact: true }).click();
   await expect(presetsCard.getByRole('button', { name: /Plain writer/ })).toHaveCount(0);
 });
+
+test('Option 1 local GGUF linking bar, Unlink vs Delete, Missing state, and narrow layout work cleanly', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const hostMemory = {
+    kind: 'unified',
+    total_ram_bytes: 36 * 1024 ** 3,
+    gpu_memory_bytes: 27 * 1024 ** 3,
+    usable_bytes: 27 * 1024 ** 3
+  };
+  let localItems: Array<{
+    id: string;
+    name: string;
+    quantization: string;
+    files: string[];
+    size_bytes: number;
+    local_path: string;
+    missing?: boolean;
+  }> = [
+    {
+      id: 'local--split-1',
+      name: 'Qwen4 35B A3B',
+      quantization: 'Q4_K',
+      files: [
+        'Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf',
+        'Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf',
+        'Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf'
+      ],
+      size_bytes: 21_474_836_480,
+      local_path: '/Volumes/SSD/models/Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf'
+    },
+    {
+      id: 'local--missing-1',
+      name: 'Llama 3.1 8B',
+      quantization: 'Q6_K',
+      files: ['Llama-3.1-8B-Q6_K.gguf'],
+      size_bytes: 6_979_321_856,
+      local_path: '/Volumes/USB/Llama-3.1-8B-Q6_K.gguf',
+      missing: true
+    }
+  ];
+  const deletedIds: string[] = [];
+
+  const makePayload = () => ({
+    host_memory: hostMemory,
+    weights: [
+      {
+        id: 'qwen3-8b',
+        name: 'Qwen3 8B',
+        parameters: '8.2B',
+        license: 'Apache-2.0',
+        variants: [
+          {
+            id: 'qwen3-8b:q4',
+            quantization: 'Q4_K_M',
+            repo: 'unsloth/Qwen3-8B-GGUF',
+            files: ['qwen3-8b-q4.gguf'],
+            size_bytes: 5_368_709_120,
+            active: false,
+            source: 'hub',
+            local_path: null,
+            download: { state: 'downloaded', size_bytes: 5_368_709_120 },
+            fit: {
+              level: 'fits',
+              weights_bytes: 5_368_709_120,
+              kv_overhead_bytes: 1_825_361_100,
+              estimated_bytes: 7_194_070_220,
+              budget_bytes: hostMemory.usable_bytes
+            }
+          }
+        ]
+      },
+      ...localItems.map(item => ({
+        id: `model--${item.id}`,
+        name: item.name,
+        parameters: '',
+        license: '',
+        variants: [
+          {
+            id: item.id,
+            quantization: item.quantization,
+            repo: '',
+            files: item.files,
+            size_bytes: item.size_bytes,
+            active: false,
+            source: 'local',
+            local_path: item.local_path,
+            download: item.missing
+              ? { state: 'missing' }
+              : { state: 'downloaded', size_bytes: item.size_bytes },
+            fit: item.missing
+              ? null
+              : {
+                  level: 'fits',
+                  weights_bytes: item.size_bytes,
+                  kv_overhead_bytes: 2_147_483_648,
+                  estimated_bytes: item.size_bytes + 2_147_483_648,
+                  budget_bytes: hostMemory.usable_bytes
+                }
+          }
+        ]
+      }))
+    ]
+  });
+
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/api/weights') return route.fulfill({ json: makePayload() });
+    if (path === '/api/weights/local' && req.method() === 'POST') {
+      const body = req.postDataJSON() as { path: string };
+      if (body.path.includes('bad.gguf')) {
+        return route.fulfill({ status: 400, body: 'File is not a valid GGUF checkpoint.' });
+      }
+      localItems = [
+        ...localItems,
+        {
+          id: 'local--linked-new',
+          name: 'Gemma 3 12B',
+          quantization: 'Q4_K_M',
+          files: ['Gemma-3-12B-Q4_K_M.gguf'],
+          size_bytes: 7_516_192_768,
+          local_path: body.path
+        }
+      ];
+      return route.fulfill({ status: 201, json: makePayload() });
+    }
+    if (path.startsWith('/api/weights/') && req.method() === 'DELETE') {
+      const id = decodeURIComponent(path.slice('/api/weights/'.length));
+      deletedIds.push(id);
+      localItems = localItems.filter(item => item.id !== id);
+      return route.fulfill({ json: makePayload() });
+    }
+    if (path === '/api/weights/search') return route.fulfill({ json: { query: '', results: [] } });
+    if (path === '/api/settings') {
+      return route.fulfill({
+        json: {
+          active_conversation_id: null,
+          active_weight_id: 'local--missing-1',
+          auto_load_last_weights: true,
+          idle_unload_minutes: null,
+          enable_thinking: true,
+          enable_web_search: true,
+          enable_python: true,
+          temperature: 0.7,
+          top_p: 0.9,
+          system_prompt: null,
+          storage_path: '/tmp/localchat.db'
+        }
+      });
+    }
+    if (path === '/api/prompt-presets') return route.fulfill({ json: [] });
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto('/weights');
+
+  // 1. Header toggle starts collapsed; rows show Local / N shards · Local, Unlink vs Delete, and Missing state.
+  const toggle = page.getByRole('button', { name: '+ Link local file', exact: true });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+  const hubRow = page.locator('.local-box .variant').filter({ hasText: 'Qwen3 8B' });
+  await expect(hubRow.getByRole('button', { name: 'Delete', exact: true })).toBeVisible();
+
+  const splitRow = page.locator('.local-box .variant').filter({ hasText: 'Qwen4 35B A3B' });
+  await expect(splitRow.locator('.meta')).toHaveText('Q4_K · 3 shards · Local');
+  await expect(splitRow.locator('.meta')).toHaveAttribute(
+    'title',
+    '/Volumes/SSD/models/Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf'
+  );
+  await expect(splitRow.getByRole('button', { name: 'Unlink', exact: true })).toBeVisible();
+  await expect(splitRow.getByRole('button', { name: 'Delete', exact: true })).toHaveCount(0);
+
+  const missingRow = page.locator('.local-box .variant').filter({ hasText: 'Llama 3.1 8B' });
+  await expect(missingRow).toHaveClass(/\bmissing\b/);
+  await expect(missingRow).toContainText('Missing');
+  await expect(missingRow.getByRole('button', { name: 'Unlink', exact: true })).toBeVisible();
+  await expect(missingRow.getByRole('button', { name: 'Use in chat', exact: true })).toHaveCount(0);
+
+  // 2. Toggle opens inline recessed bar, focuses input, Escape closes and returns focus to toggle.
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const pathInput = page.getByRole('textbox', { name: 'Local GGUF file path' });
+  await expect(pathInput).toBeFocused();
+  await pathInput.press('Escape');
+  await expect(pathInput).toHaveCount(0);
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggle).toBeFocused();
+
+  // 3. Error keeps bar open with inline alert and draft intact; valid path links via Enter and closes bar.
+  await toggle.click();
+  await pathInput.fill('/Volumes/SSD/bad.gguf');
+  await pathInput.press('Enter');
+  await expect(page.locator('.link-bar [role="alert"]')).toContainText('not a valid GGUF');
+  await expect(pathInput).toHaveValue('/Volumes/SSD/bad.gguf');
+  await expect(page.locator('[role="alert"]')).toHaveCount(1);
+
+  await pathInput.fill('/Volumes/SSD/Gemma-3-12B-Q4_K_M.gguf');
+  await pathInput.press('Enter');
+  await expect(pathInput).toHaveCount(0);
+  const linkedRow = page.locator('.local-box .variant').filter({ hasText: 'Gemma 3 12B' });
+  await expect(linkedRow.locator('.meta')).toHaveText('Q4_K_M · Local');
+  await expect(linkedRow.getByRole('button', { name: 'Unlink', exact: true })).toBeVisible();
+
+  // 4. Narrow viewport (390px) keeps link bar and rows aligned with zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await toggle.click();
+  await expect(pathInput).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+  // 5. Clicking Unlink sends DELETE and removes the row.
+  await linkedRow.getByRole('button', { name: 'Unlink', exact: true }).click();
+  await expect(linkedRow).toHaveCount(0);
+  expect(deletedIds).toEqual(['local--linked-new']);
+
+  // 6. Settings Last active shows Missing for a missing linked local weight.
+  await page.goto('/settings');
+  await expect(page.getByText('Llama 3.1 8B · Q6_K · Local · Missing')).toBeVisible();
+});

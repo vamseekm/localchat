@@ -4,7 +4,7 @@ use protocol::{
     CreateConversationRequest, CreatePromptPresetRequest, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, Role,
     SettingsPatch, UpdateConversationRequest, UpdatePromptPresetRequest, WebSource,
 };
-use storage::{Storage, StorageError, UserMessageEdit};
+use storage::{NewLocalWeight, Storage, StorageError, UserMessageEdit};
 
 #[tokio::test]
 async fn settings_defaults_patch_validation_and_reload_preserve_state() {
@@ -1743,4 +1743,171 @@ async fn prompt_presets_crud_resolution_and_soft_delete_preservation() {
         forked_custom.system_prompt.as_deref(),
         Some("Keep replies to 3 bullets.")
     );
+}
+
+#[tokio::test]
+async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("localchat.db");
+
+    let (first_id, second_id, third_id) = {
+        let store = Storage::open(&db_path).await.unwrap();
+        assert!(store.list_local_weights().await.unwrap().is_empty());
+
+        // Blank fields or empty file lists are rejected.
+        assert!(matches!(
+            store
+                .create_local_weight(NewLocalWeight {
+                    name: "   ".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    entry_path: "/models/a.gguf".to_string(),
+                    files: vec!["a.gguf".to_string()],
+                    size_bytes: 1024,
+                })
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .create_local_weight(NewLocalWeight {
+                    name: "Qwen3 8B".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    entry_path: "/models/a.gguf".to_string(),
+                    files: vec![],
+                    size_bytes: 1024,
+                })
+                .await,
+            Err(StorageError::InvalidInput(_))
+        ));
+
+        // First linked local weight gets a clean base label and `local--` ID prefix.
+        let first = store
+            .create_local_weight(NewLocalWeight {
+                name: "Qwen3 8B".to_string(),
+                quantization: "Q4_K_M".to_string(),
+                entry_path: "/Volumes/DriveA/models/Qwen3-8B-Q4_K_M.gguf".to_string(),
+                files: vec!["Qwen3-8B-Q4_K_M.gguf".to_string()],
+                size_bytes: 5_368_709_120,
+            })
+            .await
+            .unwrap();
+        assert!(first.id.starts_with("local--"));
+        assert_eq!(first.active_label, "Qwen3 8B · Q4_K_M · Local");
+        assert_eq!(first.files, vec!["Qwen3-8B-Q4_K_M.gguf"]);
+        assert_eq!(first.size_bytes, 5_368_709_120);
+
+        // Duplicate active entry_path maps cleanly to StorageError::Conflict.
+        assert!(matches!(
+            store
+                .create_local_weight(NewLocalWeight {
+                    name: "Qwen3 8B".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    entry_path: "/Volumes/DriveA/models/Qwen3-8B-Q4_K_M.gguf".to_string(),
+                    files: vec!["Qwen3-8B-Q4_K_M.gguf".to_string()],
+                    size_bytes: 5_368_709_120,
+                })
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+
+        // Same name + quant in another folder disambiguates active_label using parent folder name.
+        let second = store
+            .create_local_weight(NewLocalWeight {
+                name: "Qwen3 8B".to_string(),
+                quantization: "Q4_K_M".to_string(),
+                entry_path: "/Volumes/DriveB/backup/Qwen3-8B-Q4_K_M.gguf".to_string(),
+                files: vec!["Qwen3-8B-Q4_K_M.gguf".to_string()],
+                size_bytes: 5_368_709_120,
+            })
+            .await
+            .unwrap();
+        assert_eq!(second.active_label, "Qwen3 8B · Q4_K_M · Local (backup)");
+
+        // Same name + quant + same parent folder name adds a numeric suffix.
+        let third = store
+            .create_local_weight(NewLocalWeight {
+                name: "Qwen3 8B".to_string(),
+                quantization: "Q4_K_M".to_string(),
+                entry_path: "/Volumes/DriveC/backup/Qwen3-8B-Q4_K_M.gguf".to_string(),
+                files: vec![
+                    "Qwen3-8B-Q4_K_M-00001-of-00002.gguf".to_string(),
+                    "Qwen3-8B-Q4_K_M-00002-of-00002.gguf".to_string(),
+                ],
+                size_bytes: 9_000_000_000,
+            })
+            .await
+            .unwrap();
+        assert_eq!(third.active_label, "Qwen3 8B · Q4_K_M · Local (backup 2)");
+        assert_eq!(third.files.len(), 2);
+
+        // Soft-deleting an active local weight clears matching settings.active_weight_id atomically.
+        store
+            .set_active_weight_id(Some(first.id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_settings()
+                .await
+                .unwrap()
+                .active_weight_id
+                .as_deref(),
+            Some(first.id.as_str())
+        );
+
+        store.delete_local_weight(&first.id).await.unwrap();
+        assert_eq!(store.get_settings().await.unwrap().active_weight_id, None);
+        assert!(matches!(
+            store.delete_local_weight(&first.id).await,
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.delete_local_weight("local--does-not-exist").await,
+            Err(StorageError::NotFound(_))
+        ));
+
+        // Soft-deleting an unrelated local weight preserves another saved active_weight_id.
+        store
+            .set_active_weight_id(Some(third.id.clone()))
+            .await
+            .unwrap();
+        store.delete_local_weight(&second.id).await.unwrap();
+        assert_eq!(
+            store
+                .get_settings()
+                .await
+                .unwrap()
+                .active_weight_id
+                .as_deref(),
+            Some(third.id.as_str())
+        );
+
+        // Re-linking the previously soft-deleted entry_path succeeds with a fresh ID and base label.
+        let relinked = store
+            .create_local_weight(NewLocalWeight {
+                name: "Qwen3 8B".to_string(),
+                quantization: "Q4_K_M".to_string(),
+                entry_path: "/Volumes/DriveA/models/Qwen3-8B-Q4_K_M.gguf".to_string(),
+                files: vec!["Qwen3-8B-Q4_K_M.gguf".to_string()],
+                size_bytes: 5_368_709_120,
+            })
+            .await
+            .unwrap();
+        assert_ne!(relinked.id, first.id);
+        assert_eq!(relinked.active_label, "Qwen3 8B · Q4_K_M · Local");
+
+        (relinked.id, second.id, third.id)
+    };
+
+    // Reopening from disk preserves active local weights and excludes soft-deleted rows.
+    let reopened = Storage::open(&db_path).await.unwrap();
+    let listed = reopened.list_local_weights().await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|w| w.id == first_id));
+    assert!(
+        listed
+            .iter()
+            .any(|w| w.id == third_id && w.files.len() == 2)
+    );
+    assert!(!listed.iter().any(|w| w.id == second_id));
 }

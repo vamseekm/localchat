@@ -1,12 +1,13 @@
 //! Local SQLite persistence domain crate powered by Diesel, owning settings, prompt presets,
-//! conversations, and ordered chat messages.
+//! linked local weights, conversations, and ordered chat messages.
 //!
-//! Exports [`Storage`], [`StorageError`], and [`UserMessageEdit`] with zero HTTP server or UI
-//! coupling.
+//! Exports [`Storage`], [`StorageError`], [`NewLocalWeight`], and [`UserMessageEdit`] with zero
+//! HTTP server or UI coupling.
 
 mod conversations;
 mod db;
 mod error;
+mod local_weights;
 mod models;
 mod prompt_presets;
 mod schema;
@@ -15,4 +16,5 @@ mod store;
 
 pub use conversations::UserMessageEdit;
 pub use error::StorageError;
+pub use local_weights::NewLocalWeight;
 pub use store::Storage;

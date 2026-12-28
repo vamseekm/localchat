@@ -2,7 +2,7 @@
 
 use diesel::prelude::*;
 
-use crate::schema::{conversations, messages, prompt_presets, settings};
+use crate::schema::{conversations, local_weights, messages, prompt_presets, settings};
 
 /// Database row for the singleton `settings` table (`id = 1`).
 #[derive(Debug, Clone, Queryable, Selectable, Insertable, AsChangeset)]
@@ -45,6 +45,36 @@ pub(crate) struct NewPromptPresetRow<'a> {
     pub(crate) id: &'a str,
     pub(crate) name: &'a str,
     pub(crate) prompt: &'a str,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+/// Database row for the `local_weights` table.
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = local_weights)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct LocalWeightRow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) quantization: String,
+    pub(crate) entry_path: String,
+    pub(crate) files_json: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) active_label: String,
+    pub(crate) created_at: i64,
+}
+
+/// Insertable payload for creating a new row in `local_weights`.
+#[derive(Debug, Insertable)]
+#[diesel(table_name = local_weights)]
+pub(crate) struct NewLocalWeightRow<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) quantization: &'a str,
+    pub(crate) entry_path: &'a str,
+    pub(crate) files_json: &'a str,
+    pub(crate) size_bytes: i64,
+    pub(crate) active_label: &'a str,
     pub(crate) created_at: i64,
     pub(crate) updated_at: i64,
 }

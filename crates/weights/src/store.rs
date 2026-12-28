@@ -9,8 +9,8 @@ use garde::Validate;
 use hf_hub::HFClient;
 use protocol::{
     DownloadHubWeightRequest, HostMemory, HubAuxiliaryFile, HubWeightFilesResponse,
-    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, WeightDownloadState, WeightRecord,
-    WeightVariant, WeightsFormat, WeightsResponse,
+    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, LinkedLocalWeight,
+    WeightDownloadState, WeightRecord, WeightSource, WeightVariant, WeightsFormat, WeightsResponse,
 };
 use tokio::task::AbortHandle;
 use xet_runtime::core::XetRuntime;
@@ -25,6 +25,7 @@ use crate::{
         fetch_hub_model_card, fetch_merged_repo_gguf_variants, group_gguf_entries,
         non_empty_trimmed, parse_split_shard, search_hub_models,
     },
+    local::{InspectedLocalWeight, inspect_local_weight, live_local_size},
     memory::{estimate_fit, probe_host_memory},
     queue::{QueuedDownloadEntry, load_persisted_queue, save_persisted_queue},
     resolved::ResolvedWeights,
@@ -44,6 +45,7 @@ pub struct WeightStore {
     host_memory: Option<HostMemory>,
     catalog: Vec<CatalogWeight>,
     dynamic: Mutex<HashMap<String, VariantEntry>>,
+    linked: Mutex<HashMap<String, LinkedLocalWeight>>,
     coordinator: Mutex<DownloadCoordinator>,
     queue_persist_lock: Mutex<()>,
     next_generation: AtomicU64,
@@ -73,6 +75,7 @@ impl WeightStore {
             host_memory: probe_host_memory(),
             catalog,
             dynamic: Mutex::new(HashMap::new()),
+            linked: Mutex::new(HashMap::new()),
             coordinator: Mutex::new(DownloadCoordinator::default()),
             queue_persist_lock: Mutex::new(()),
             next_generation: AtomicU64::new(1),
@@ -111,6 +114,77 @@ impl WeightStore {
     pub fn with_host_memory(mut self, host_memory: Option<HostMemory>) -> Self {
         self.host_memory = host_memory;
         self
+    }
+
+    /// Validates and inspects a user-supplied local `.gguf` file or split-shard set stored outside
+    /// this store's Hugging Face cache directory.
+    ///
+    /// # Errors
+    /// Returns [`WeightError::InvalidInput`], [`WeightError::NotFound`], [`WeightError::Conflict`],
+    /// or [`WeightError::Internal`] when validation fails.
+    pub fn inspect_local_weight(
+        &self,
+        raw_path: &str,
+    ) -> Result<InspectedLocalWeight, WeightError> {
+        inspect_local_weight(&self.cache_dir, raw_path)
+    }
+
+    /// Replaces the in-memory linked local weights registry with `entries` hydrated from storage.
+    ///
+    /// # Panics
+    /// Panics if the linked weights mutex is poisoned.
+    pub fn load_linked_weights(&self, entries: Vec<LinkedLocalWeight>) {
+        let mut linked = self.lock_linked();
+        linked.clear();
+        for entry in entries {
+            linked.insert(entry.id.clone(), entry);
+        }
+    }
+
+    /// Inserts or updates a persisted linked local weight in the in-memory registry.
+    ///
+    /// # Panics
+    /// Panics if the linked weights mutex is poisoned.
+    pub fn register_linked_weight(&self, entry: LinkedLocalWeight) {
+        self.lock_linked().insert(entry.id.clone(), entry);
+    }
+
+    /// Returns a cloned [`LinkedLocalWeight`] if `weight_id` is registered as an external linked
+    /// local file.
+    ///
+    /// # Panics
+    /// Panics if the linked weights mutex is poisoned.
+    pub fn linked_local(&self, weight_id: &str) -> Option<LinkedLocalWeight> {
+        self.lock_linked().get(weight_id).cloned()
+    }
+
+    /// Removes `weight_id` from the linked local weights registry without ever touching user files
+    /// on disk.
+    ///
+    /// # Errors
+    /// Returns [`WeightError::NotFound`] if `weight_id` is not a linked local weight, or
+    /// [`WeightError::Conflict`] if it matches `active_weights_name`.
+    ///
+    /// # Panics
+    /// Panics if the linked weights mutex is poisoned.
+    pub fn unlink_local(
+        &self,
+        weight_id: &str,
+        active_weights_name: &str,
+    ) -> Result<(), WeightError> {
+        let mut linked = self.lock_linked();
+        let Some(entry) = linked.get(weight_id) else {
+            return Err(WeightError::NotFound(format!(
+                "Unknown local weights `{weight_id}`"
+            )));
+        };
+        if active_weights_name == entry.active_label {
+            return Err(WeightError::Conflict(
+                "Cannot unlink the weights currently loaded in chat.".to_string(),
+            ));
+        }
+        linked.remove(weight_id);
+        Ok(())
     }
 
     /// Searches or browses Hugging Face Hub for GGUF repositories matching `query` (or all GGUF
@@ -292,13 +366,20 @@ impl WeightStore {
     /// # Panics
     /// Panics if internal store mutexes are poisoned.
     pub fn snapshot(&self, active_weights_name: &str) -> WeightsResponse {
-        // Discover any newly cached custom GGUFs and clone dynamic entries before locking jobs.
+        // Discover any newly cached custom GGUFs and clone dynamic and linked entries before locking jobs.
         self.sync_cached_dynamic_entries();
         let mut custom: Vec<VariantEntry> = self.lock_dynamic().values().cloned().collect();
         custom.sort_by(|a, b| {
             a.model_name
                 .cmp(&b.model_name)
                 .then_with(|| a.variant.id.cmp(&b.variant.id))
+        });
+        let mut linked_entries: Vec<LinkedLocalWeight> =
+            self.lock_linked().values().cloned().collect();
+        linked_entries.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
         });
 
         let coord = self.lock_coordinator();
@@ -333,6 +414,8 @@ impl WeightStore {
                     download,
                     active: active_weights_name == active_label,
                     fit,
+                    source: WeightSource::Hub,
+                    local_path: None,
                 }
             };
 
@@ -379,6 +462,51 @@ impl WeightStore {
             }
         }
 
+        // Release coordinator lock before re-statting external linked local files on disk.
+        drop(coord);
+        for entry in linked_entries {
+            let (download, fit) = match live_local_size(&entry) {
+                Some(live_size) => {
+                    let fit = self.host_memory.as_ref().and_then(|host| {
+                        estimate_fit(host, live_size, &entry.quantization, None, None)
+                    });
+                    (
+                        WeightDownloadState::Downloaded {
+                            size_bytes: live_size,
+                        },
+                        fit,
+                    )
+                }
+                None => (WeightDownloadState::Missing, None),
+            };
+            let wire_variant = WeightVariant {
+                id: entry.id,
+                quantization: entry.quantization,
+                repo: String::new(),
+                files: entry.files,
+                size_bytes: entry.size_bytes,
+                download,
+                active: active_weights_name == entry.active_label,
+                fit,
+                source: WeightSource::Local,
+                local_path: Some(entry.entry_path),
+            };
+            let key = model_group_key(&entry.name);
+            if let Some(&idx) = group_index.get(&key) {
+                weights[idx].variants.push(wire_variant);
+            } else {
+                group_index.insert(key, weights.len());
+                weights.push(WeightRecord {
+                    id: model_group_id(&entry.name),
+                    name: entry.name,
+                    format: WeightsFormat::Gguf,
+                    parameters: String::new(),
+                    license: String::new(),
+                    variants: vec![wire_variant],
+                });
+            }
+        }
+
         for model in &mut weights {
             model.variants.sort_by(|a, b| {
                 a.size_bytes
@@ -408,6 +536,11 @@ impl WeightStore {
     /// # Panics
     /// Panics if called outside a Tokio runtime or if internal store mutexes are poisoned.
     pub fn start_download(self: &Arc<Self>, weight_id: &str) -> Result<(), WeightError> {
+        if self.linked_local(weight_id).is_some() {
+            return Err(WeightError::Conflict(
+                "Linked local files are stored on disk and cannot be downloaded.".to_string(),
+            ));
+        }
         let entry = self.find_variant(weight_id)?;
         let _ = self.spawn_or_enqueue(entry)?;
         Ok(())
@@ -423,6 +556,11 @@ impl WeightStore {
     /// Panics if internal store mutexes are poisoned or if promoting a queued download is called
     /// outside a Tokio runtime.
     pub fn pause_download(self: &Arc<Self>, weight_id: &str) -> Result<(), WeightError> {
+        if self.linked_local(weight_id).is_some() {
+            return Err(WeightError::Conflict(
+                "Linked local files do not have a download to pause.".to_string(),
+            ));
+        }
         let _entry = self.find_variant(weight_id)?;
         let (was_active, was_queued, abort, xet_runtime) = {
             let mut coord = self.lock_coordinator();
@@ -455,6 +593,11 @@ impl WeightStore {
     /// Panics if internal store mutexes are poisoned or if promoting a queued download is called
     /// outside a Tokio runtime.
     pub fn cancel_download(self: &Arc<Self>, weight_id: &str) -> Result<(), WeightError> {
+        if self.linked_local(weight_id).is_some() {
+            return Err(WeightError::Conflict(
+                "Linked local files do not have a download to cancel.".to_string(),
+            ));
+        }
         let entry = self.find_variant(weight_id)?;
         let repo_ids = self.entry_ids_for_repo(&entry.variant.repo);
         let (was_active, was_queued, abort, xet_runtime, should_cleanup) = {
@@ -496,6 +639,21 @@ impl WeightStore {
     /// # Panics
     /// Panics if internal store mutexes are poisoned.
     pub fn resolve_loadable(&self, weight_id: &str) -> Result<ResolvedWeights, WeightError> {
+        // Resolve externally linked local weights directly after verifying all shards are present.
+        if let Some(linked) = self.linked_local(weight_id) {
+            if live_local_size(&linked).is_none() {
+                return Err(WeightError::Conflict(
+                    "This linked local file is missing from disk. Reconnect its drive or unlink it."
+                        .to_string(),
+                ));
+            }
+            return Ok(ResolvedWeights {
+                name: linked.active_label,
+                format: WeightsFormat::Gguf,
+                path: PathBuf::from(linked.entry_path),
+            });
+        }
+
         // Guard against unknown entries, in-flight or queued downloads, and uncached checkpoints.
         let entry = self.find_variant(weight_id)?;
         {
@@ -540,6 +698,13 @@ impl WeightStore {
     /// # Panics
     /// Panics if internal store mutexes are poisoned.
     pub fn delete(&self, weight_id: &str, active_weights_name: &str) -> Result<(), WeightError> {
+        // Physically block cache deletion for externally linked local files; callers must unlink.
+        if self.linked_local(weight_id).is_some() {
+            return Err(WeightError::Conflict(
+                "Linked local files must be unlinked without deleting files on disk.".to_string(),
+            ));
+        }
+
         // Block deletion when the weights are currently loaded in chat, downloading, or queued.
         let entry = self.find_variant(weight_id)?;
         if active_weights_name == entry.active_label {
@@ -578,6 +743,13 @@ impl WeightStore {
     /// Locks the dynamically registered custom weights map (panics if poisoned).
     fn lock_dynamic(&self) -> MutexGuard<'_, HashMap<String, VariantEntry>> {
         self.dynamic.lock().expect("dynamic weights lock poisoned")
+    }
+
+    /// Locks the externally linked local weights map (panics if poisoned).
+    fn lock_linked(&self) -> MutexGuard<'_, HashMap<String, LinkedLocalWeight>> {
+        self.linked
+            .lock()
+            .expect("linked local weights lock poisoned")
     }
 
     /// Builds an [`HFClient`] pinned to `self.cache_dir` and any configured custom Hub endpoint.

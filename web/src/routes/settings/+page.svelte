@@ -15,7 +15,10 @@
   import type { PromptPreset, Settings } from '$lib/settings/types';
 
   type Toggle = 'auto_load_last_weights' | 'enable_thinking' | 'enable_web_search' | 'enable_python';
-  type Weight = { name: string; variants: { id: string; quantization: string; download: { state: string } }[] };
+  type Weight = {
+    name: string;
+    variants: { id: string; quantization: string; source?: 'hub' | 'local'; download: { state: string } }[];
+  };
   const NEW_PRESET_ID = '__new__';
   const ranges = [
     { field: 'temperature', label: 'Temperature', min: 0, max: 2, inc: 0.1 },
@@ -47,10 +50,17 @@
     for (const weights of catalog) {
       const variant = weights.variants.find(v => v.id === id);
       if (variant) {
+        const stateLabel =
+          variant.download.state === 'downloaded'
+            ? ''
+            : variant.download.state === 'missing'
+              ? 'Missing'
+              : 'Not downloaded';
         return [
           weights.name,
           variant.quantization.trim(),
-          variant.download.state === 'downloaded' ? '' : 'Not downloaded'
+          variant.source === 'local' ? 'Local' : '',
+          stateLabel
         ].filter(Boolean).join(' · ');
       }
     }

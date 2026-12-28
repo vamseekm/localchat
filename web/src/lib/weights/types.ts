@@ -1,10 +1,12 @@
 // Wire records used by the Weights endpoints.
+export type WeightSource = 'hub' | 'local';
 export type Transfer =
   | {state: 'not_downloaded'}
   | {state: 'queued'; position: number; downloaded_bytes: number; total_bytes: number | null}
   | {state: 'downloading'; downloaded_bytes: number; total_bytes: number | null; bytes_per_sec: number}
   | {state: 'paused'; downloaded_bytes: number; total_bytes: number | null}
   | {state: 'downloaded'; size_bytes: number}
+  | {state: 'missing'}
   | {state: 'failed'; message: string};
 
 export type MemoryKind = 'unified' | 'discrete_gpu' | 'system_ram';
@@ -26,6 +28,7 @@ export interface MemoryFit {
 export interface Variant {
   id: string; repo: string; files: string[]; quantization: string;
   size_bytes: number; active: boolean; download: Transfer; fit?: MemoryFit | null;
+  source?: WeightSource; local_path?: string | null;
 }
 export interface Model {
   id: string; name: string; parameters: string; license: string; variants: Variant[];

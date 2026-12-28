@@ -1,7 +1,7 @@
 <!-- Render one local weights strip row or one Hub quantization grid cell with memory-fit and transfer progress. -->
 <script lang="ts">
   import { act, hostMemory, pending } from './monitor';
-  import { bytes, fitLabel, fitSummary, repoAuthor, transferProgress } from './format';
+  import { bytes, fitLabel, fitSummary, localRowMeta, transferProgress } from './format';
   import type { Variant, HubRepo, Action } from './types';
 
   let {
@@ -22,7 +22,9 @@
   );
   let percent = $derived(progress ? Math.round(progress.ratio * 100) : 0);
   let size = $derived(mode === 'local' && transfer.state === 'downloaded' ? transfer.size_bytes : row.size_bytes);
-  let author = $derived(repoAuthor(row.repo.trim()));
+  let isLocal = $derived(row.source === 'local');
+  let isMissing = $derived(transfer.state === 'missing');
+  let metaText = $derived(localRowMeta(row));
   let fit = $derived(row.fit ?? null);
   let tooLarge = $derived(fit?.level === 'too_large');
   let fitText = $derived(fit ? fitLabel(fit) : '');
@@ -37,6 +39,9 @@
     load: 'Loading...',
     unload: 'Unloading...'
   };
+  function pendingLabel(action: Action): string {
+    return action === 'delete' && isLocal ? 'Unlinking...' : working[action];
+  }
 </script>
 
 {#snippet button(action: Action, label: string, primary = false)}
@@ -47,7 +52,7 @@
     disabled={!!$pending[row.id]}
     onclick={() => act(action, row, hubRepo)}
   >
-    {$pending[row.id] === action ? working[action] : label}
+    {$pending[row.id] === action ? pendingLabel(action) : label}
   </button>
 {/snippet}
 
@@ -67,7 +72,14 @@
   {/if}
 {/snippet}
 
-<div class="variant" class:hub={mode === 'hub'} class:local={mode === 'local'} class:has-fit={hasFitCol} class:too-large={tooLarge}>
+<div
+  class="variant"
+  class:hub={mode === 'hub'}
+  class:local={mode === 'local'}
+  class:has-fit={hasFitCol}
+  class:too-large={tooLarge}
+  class:missing={isMissing}
+>
   <div class="grid">
     {#if mode === 'hub'}
       <div class="hub-info">
@@ -88,7 +100,7 @@
     {:else}
       <div class="label">
         <strong class="model-name">{modelName}</strong>
-        <span class="meta">{row.quantization}{author ? ' · ' + author : ''}</span>
+        <span class="meta" title={isLocal ? (row.local_path ?? undefined) : undefined}>{metaText}</span>
       </div>
       <span class="size">{bytes(size)}</span>
       {#if hasFitCol}
@@ -99,7 +111,9 @@
       {#if row.active}
         <span class="active"><i></i>Active</span>{@render button('unload', 'Unload')}
       {:else if transfer.state === 'downloaded'}
-        {@render button('load', 'Use in chat', !tooLarge)}{@render button('delete', 'Delete')}
+        {@render button('load', 'Use in chat', !tooLarge)}{@render button('delete', isLocal ? 'Unlink' : 'Delete')}
+      {:else if transfer.state === 'missing'}
+        <span class="missing-status">Missing</span>{@render button('delete', 'Unlink')}
       {:else if transfer.state === 'downloading'}
         {@render button('pause', 'Pause')}{@render button('cancel', 'Cancel')}
       {:else if transfer.state === 'queued'}
@@ -235,10 +249,13 @@
   .fit.too-large .fit-word,
   .fit.too-large .fit-est { color: var(--fit-dim-text); }
   .variant.too-large .model-name,
-  .variant.too-large .quant { color: var(--fit-dim-title); }
+  .variant.too-large .quant,
+  .variant.missing .model-name { color: var(--fit-dim-title); }
   .variant.too-large .meta,
   .variant.too-large .size,
-  .variant.too-large .sep { color: var(--fit-dim-text); }
+  .variant.too-large .sep,
+  .variant.missing .meta,
+  .variant.missing .size { color: var(--fit-dim-text); }
   .actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
   .actions button { height: 28px; padding: 0 11px; border-radius: 7px; }
   .actions button.quiet { background: var(--elevated); color: var(--text); }
@@ -254,6 +271,13 @@
     white-space: nowrap;
   }
   .active i { width: 6px; height: 6px; border-radius: var(--round-radius); background: var(--live); display: inline-block; }
+  .missing-status {
+    padding: 0 6px;
+    font-size: var(--text-meta);
+    font-weight: 600;
+    color: var(--warn);
+    white-space: nowrap;
+  }
   .queued {
     padding: 0 4px;
     font-size: var(--text-meta);

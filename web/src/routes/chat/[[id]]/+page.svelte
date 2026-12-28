@@ -99,7 +99,11 @@
       for (const variant of model.variants) {
         if (variant.download.state !== 'downloaded') continue;
         const sizeBytes = variant.download.size_bytes || variant.size_bytes;
-        const label = [model.name, variant.quantization.trim()].filter(Boolean).join(' · ');
+        const label = [
+          model.name,
+          variant.quantization.trim(),
+          variant.source === 'local' ? 'Local' : ''
+        ].filter(Boolean).join(' · ');
         items.push({ id: variant.id, label, size: bytes(sizeBytes), active: variant.active, variant });
       }
     }

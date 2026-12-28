@@ -8,13 +8,13 @@ use protocol::{
     EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
     HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
     HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
-    IDLE_UNLOAD_MINUTES_MIN, MemoryFit, MemoryFitLevel, MemoryKind, PROMPT_PRESET_NAME_MAX_CHARS,
-    ParsedMessage, PromptPreset, RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
-    TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
-    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource, WeightDownloadState,
-    WeightHealthResponse, WeightRecord, WeightVariant, WeightsFormat, WeightsResponse,
-    sse::decode_sse_data_line,
+    IDLE_UNLOAD_MINUTES_MIN, LinkLocalWeightRequest, LinkedLocalWeight, MemoryFit, MemoryFitLevel,
+    MemoryKind, PROMPT_PRESET_NAME_MAX_CHARS, ParsedMessage, PromptPreset, RegenerateReplyRequest,
+    ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest, Settings, SettingsPatch,
+    StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG,
+    TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, UpdatePromptPresetRequest, WebSource,
+    WeightDownloadState, WeightHealthResponse, WeightRecord, WeightSource, WeightVariant,
+    WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -115,6 +115,8 @@ fn weights_response_and_download_states_round_trip_json() {
                         kv_overhead_bytes: 897_482_880,
                         budget_bytes: 28_991_029_248,
                     }),
+                    source: WeightSource::Hub,
+                    local_path: None,
                 },
                 WeightVariant {
                     id: "qwen3.5-0.8b-gguf-q8_0".to_string(),
@@ -127,6 +129,8 @@ fn weights_response_and_download_states_round_trip_json() {
                     },
                     active: false,
                     fit: None,
+                    source: WeightSource::Hub,
+                    local_path: None,
                 },
                 WeightVariant {
                     id: "qwen4-35b-a3b-gguf-q4_k".to_string(),
@@ -150,6 +154,8 @@ fn weights_response_and_download_states_round_trip_json() {
                         kv_overhead_bytes: 4_102_161_504,
                         budget_bytes: 28_991_029_248,
                     }),
+                    source: WeightSource::Hub,
+                    local_path: None,
                 },
                 WeightVariant {
                     id: "qwen4-35b-a3b-gguf-q8_0".to_string(),
@@ -168,6 +174,8 @@ fn weights_response_and_download_states_round_trip_json() {
                     },
                     active: false,
                     fit: None,
+                    source: WeightSource::Hub,
+                    local_path: None,
                 },
             ],
         }],
@@ -1057,4 +1065,109 @@ fn host_memory_and_fit_types_round_trip_and_deserialize_legacy_payloads() {
     )
     .unwrap();
     assert_eq!(legacy_hub.variants[0].fit, None);
+}
+
+#[test]
+fn local_weight_protocol_types_and_path_validation() {
+    assert_eq!(WeightSource::default(), WeightSource::Hub);
+    for (source, wire) in [
+        (WeightSource::Hub, "\"hub\""),
+        (WeightSource::Local, "\"local\""),
+    ] {
+        assert_eq!(serde_json::to_string(&source).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<WeightSource>(wire).unwrap(), source);
+    }
+
+    let missing_json = serde_json::to_string(&WeightDownloadState::Missing).unwrap();
+    assert_eq!(missing_json, r#"{"state":"missing"}"#);
+    assert_eq!(
+        serde_json::from_str::<WeightDownloadState>(&missing_json).unwrap(),
+        WeightDownloadState::Missing
+    );
+
+    // Legacy WeightVariant payloads omitting source and local_path deserialize with Hub defaults.
+    let legacy_variant: WeightVariant = serde_json::from_str(
+        r#"{
+            "id": "v1",
+            "quantization": "Q4_K_M",
+            "repo": "unsloth/Qwen3-8B-GGUF",
+            "files": ["Qwen3-8B-Q4_K_M.gguf"],
+            "size_bytes": 100,
+            "download": { "state": "downloaded", "size_bytes": 100 },
+            "active": false
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_variant.source, WeightSource::Hub);
+    assert_eq!(legacy_variant.local_path, None);
+
+    let linked = LinkedLocalWeight {
+        id: "local--550e8400-e29b-41d4-a716-446655440000".to_string(),
+        name: "Qwen3 8B".to_string(),
+        quantization: "Q4_K_M".to_string(),
+        entry_path: "/Volumes/SSD/models/Qwen3-8B-Q4_K_M.gguf".to_string(),
+        files: vec!["Qwen3-8B-Q4_K_M.gguf".to_string()],
+        size_bytes: 5_368_709_120,
+        active_label: "Qwen3 8B · Q4_K_M · Local".to_string(),
+        created_at: 1_798_420_000_000,
+    };
+    let encoded_linked = serde_json::to_string(&linked).unwrap();
+    assert_eq!(
+        serde_json::from_str::<LinkedLocalWeight>(&encoded_linked).unwrap(),
+        linked
+    );
+
+    for valid_path in [
+        "/Volumes/SSD/models/Qwen3-8B-Q4_K_M.gguf",
+        "  /Users/me/My Models/Qwen3 8B.GGUF  ",
+        "~/models/llama-3.1-8b-q6_k.gguf",
+        "'/Users/me/My Models/model.gguf'",
+        "\"/Users/me/My Models/model.gguf\"",
+        "\"~/models/model-00001-of-00003.gguf\"",
+        r"C:\models\Qwen3-8B-Q4_K_M.gguf",
+        "C:/models/Qwen3-8B-Q4_K_M.gguf",
+        "/models/my..version2.gguf",
+    ] {
+        let req = LinkLocalWeightRequest {
+            path: valid_path.to_string(),
+        };
+        assert!(
+            req.validate().is_ok(),
+            "expected valid local path `{valid_path}` to pass"
+        );
+    }
+
+    let too_long = format!("/{}.gguf", "a".repeat(4100));
+    for bad_path in [
+        "",
+        "   ",
+        "''",
+        "\"\"",
+        "relative.gguf",
+        "./relative.gguf",
+        "models/relative.gguf",
+        "~otheruser/model.gguf",
+        "/models/../escape.gguf",
+        "~/../escape.gguf",
+        "/models/not-gguf.bin",
+        "/models/model.gguf.bak",
+        "/.gguf",
+        "/models/.gguf",
+        "/models/file.gguf/",
+        "/models/bad\0null.gguf",
+        "/models/bad\nline.gguf",
+        "/models/bad\rcarriage.gguf",
+        "/models/bad\ttab.gguf",
+        "\"/models/mismatched.gguf'",
+        "'/models/mismatched.gguf\"",
+        too_long.as_str(),
+    ] {
+        let req = LinkLocalWeightRequest {
+            path: bad_path.to_string(),
+        };
+        assert!(
+            req.validate().is_err(),
+            "expected invalid local path `{bad_path}` to fail"
+        );
+    }
 }

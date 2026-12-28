@@ -4534,6 +4534,7 @@ dependencies = [
 name = "weights"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "futures",
  "garde",
  "hf-hub",
