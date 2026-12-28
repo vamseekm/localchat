@@ -29,3 +29,34 @@ export type PromptPreset = {
   created_at: number;
   updated_at: number;
 };
+
+export type McpServerStatus = 'disabled' | 'idle' | 'connecting' | 'running' | 'error';
+
+export type McpToolInfo = {
+  name: string;
+  exposed_name: string;
+  description: string;
+  parameters_json: string;
+};
+
+export type McpEnvPatch = {
+  key: string;
+  value?: string;
+};
+
+export type McpServerView = {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  cwd: string | null;
+  env_keys: string[];
+  timeout_secs: number;
+  enabled: boolean;
+  status: McpServerStatus;
+  tools: McpToolInfo[];
+  truncated_tools?: number;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+};

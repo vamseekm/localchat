@@ -25,14 +25,20 @@
     type AttachmentKind,
     type AttachmentSummary
   } from '$lib/chat/attachments.js';
-  import { formatContextNotice, readReply, type ContextUsage } from '$lib/chat/protocol.js';
+  import {
+    formatContextNotice,
+    readReply,
+    type ContextUsage,
+    type ToolActivityStatus
+  } from '$lib/chat/protocol.js';
   import {
     conversationPromptBody,
     ordered,
     resolvePromptDisplay,
     sortPromptPresets
   } from '$lib/settings/editor.js';
-  import type { PromptPreset } from '$lib/settings/types';
+  import { formatMcpToolCount, sortMcpServers } from '$lib/settings/mcp.js';
+  import type { McpServerView, PromptPreset } from '$lib/settings/types';
   import { act, catalog, pending as weightPending, unloadActive } from '$lib/weights/monitor';
   import { bytes } from '$lib/weights/format.js';
   import type { Variant } from '$lib/weights/types';
@@ -95,9 +101,13 @@
   let webSearch = $state(true);
   let savingWebSearch = $state(false);
   let researchStatus = $state<ResearchStatus | null>(null);
+  let toolStatus = $state<ToolActivityStatus | null>(null);
   let contextUsage = $state<ContextUsage | null>(null);
   let autoRun = $state(true);
   let savingAuto = $state(false);
+  let mcpServers = $state<McpServerView[]>([]);
+  let togglingMcp = $state<Record<string, boolean>>({});
+  let toolsMenuOpen = $state(false);
   let awayFromBottom = $state(false);
   let weightsMenuOpen = $state(false);
   let unloading = $state(false);
@@ -133,6 +143,7 @@
   let renameInput = $state<HTMLInputElement>();
   let weightsMenuRef = $state<HTMLElement>();
   let promptMenuRef = $state<HTMLElement>();
+  let toolsMenuRef = $state<HTMLElement>();
   let session = new AbortController();
   let stream: AbortController | undefined;
   let creation: { action: 'new' | 'send'; key: string } | undefined;
@@ -187,6 +198,10 @@
       presets
     )
   );
+  let anyToolActive = $derived(
+    webSearch || autoRun || mcpServers.some(server => server.enabled)
+  );
+  let toolsDisabled = $derived(phase === 'loading' || phase === 'failed');
   let promptDisabled = $derived(
     savingPrompt ||
       phase === 'loading' ||
@@ -332,6 +347,7 @@
     dragDepth = 0;
     weightsMenuOpen = false;
     promptMenuOpen = false;
+    toolsMenuOpen = false;
     customPromptOpen = false;
     editingIndex = null;
     editDraft = '';
@@ -362,21 +378,26 @@
     savingThink = false;
     savingWebSearch = false;
     researchStatus = null;
+    toolStatus = null;
     contextUsage = null;
     savingAuto = false;
     savingPrompt = false;
     unloading = false;
     awayFromBottom = false;
     try {
-      const [settings, loadedPresets] = await Promise.all([
+      const [settings, loadedPresets, loadedMcp] = await Promise.all([
         ordered(() => json<Settings>('/api/settings', { signal })),
         requestJson<PromptPreset[]>('/api/prompt-presets', { signal })
           .then(list => (Array.isArray(list) ? sortPromptPresets(list) : []))
           .catch(() => [] as PromptPreset[]),
+        requestJson<McpServerView[]>('/api/mcp-servers', { signal })
+          .then(list => (Array.isArray(list) ? sortMcpServers(list) : []))
+          .catch(() => [] as McpServerView[]),
         refresh(signal)
       ]);
       if (signal.aborted) return;
       presets = loadedPresets;
+      mcpServers = loadedMcp;
       think = settings.enable_thinking;
       webSearch = settings.enable_web_search ?? true;
       autoRun = settings.enable_python ?? true;
@@ -565,6 +586,7 @@
     error = '';
     weightsMenuOpen = false;
     promptMenuOpen = false;
+    toolsMenuOpen = false;
     customPromptOpen = false;
     editingIndex = null;
     editDraft = '';
@@ -894,6 +916,30 @@
     finally { if (!signal.aborted) savingAuto = false; }
   }
 
+  /** Toggle one configured MCP server's enabled state from the Chat Tools menu. */
+  async function toggleChatMcpServer(server: McpServerView) {
+    if (togglingMcp[server.id]) return;
+    const { signal } = session;
+    togglingMcp = { ...togglingMcp, [server.id]: true };
+    try {
+      const updated = await json<McpServerView>(
+        `/api/mcp-servers/${encodeURIComponent(server.id)}`,
+        { method: 'PATCH', body: { enabled: !server.enabled }, signal }
+      );
+      if (!signal.aborted) {
+        mcpServers = sortMcpServers(mcpServers.map(item => (item.id === updated.id ? updated : item)));
+      }
+    } catch (e) {
+      if (!signal.aborted) error = String(e);
+    } finally {
+      if (!signal.aborted) {
+        const next = { ...togglingMcp };
+        delete next[server.id];
+        togglingMcp = next;
+      }
+    }
+  }
+
   /** Switch active weights in-place via the shared catalog queue and refresh status. */
   function switchWeight(variant: Variant) {
     weightsMenuOpen = false;
@@ -988,7 +1034,7 @@
     prompt?.focus();
   }
 
-  /** Stream one SSE reply into `messages[targetIndex]`, updating research status and scroll position. */
+  /** Stream one SSE reply into `messages[targetIndex]`, updating research/tool status and scroll position. */
   async function streamInto(
     response: Response,
     targetIndex: number,
@@ -1000,6 +1046,7 @@
       token => {
         if (replySignal.aborted || sessionSignal.aborted) return;
         researchStatus = null;
+        toolStatus = null;
         const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
         messages[targetIndex].content += token;
         if (follow) void scrollDown();
@@ -1007,9 +1054,11 @@
       event => {
         if (replySignal.aborted || sessionSignal.aborted) return;
         if (event.type === 'status') {
+          toolStatus = null;
           researchStatus = event.status;
         } else if (event.type === 'sources') {
           researchStatus = null;
+          toolStatus = null;
           messages[targetIndex].sources = event.sources;
         }
         const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
@@ -1020,6 +1069,13 @@
         contextUsage = usage;
         messages[targetIndex].hitOutputLimit = usage.hit_output_limit;
         messages[targetIndex].outputTokens = usage.output_tokens;
+      },
+      status => {
+        if (replySignal.aborted || sessionSignal.aborted) return;
+        researchStatus = null;
+        toolStatus = status;
+        const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
+        if (follow) void scrollDown();
       }
     );
   }
@@ -1081,8 +1137,10 @@
     phase = 'preparing';
     error = '';
     researchStatus = null;
+    toolStatus = null;
     weightsMenuOpen = false;
     promptMenuOpen = false;
+    toolsMenuOpen = false;
     customPromptOpen = false;
     editingIndex = null;
     editDraft = '';
@@ -1141,6 +1199,7 @@
     finally {
       if (!signal.aborted && stream === reply) {
         researchStatus = null;
+        toolStatus = null;
         if (phase === 'streaming' && !rejectedBeforePersist) {
           const hadReply = Boolean(messages.at(-1)?.content.trim());
           if (!hadReply) messages.pop();
@@ -1180,8 +1239,10 @@
     phase = 'preparing';
     error = '';
     researchStatus = null;
+    toolStatus = null;
     weightsMenuOpen = false;
     promptMenuOpen = false;
+    toolsMenuOpen = false;
     customPromptOpen = false;
     editingIndex = null;
     editDraft = '';
@@ -1206,6 +1267,7 @@
     finally {
       if (!signal.aborted && stream === reply) {
         researchStatus = null;
+        toolStatus = null;
         if (replaced) {
           if (!messages[lastIndex]?.content.trim()) {
             // Preserve the previous reply when stopped or errored before the first token.
@@ -1258,8 +1320,10 @@
     phase = 'preparing';
     error = '';
     researchStatus = null;
+    toolStatus = null;
     weightsMenuOpen = false;
     promptMenuOpen = false;
+    toolsMenuOpen = false;
     customPromptOpen = false;
     try {
       await select(id, reply.signal, 'send');
@@ -1305,6 +1369,7 @@
     finally {
       if (!signal.aborted && stream === reply) {
         researchStatus = null;
+        toolStatus = null;
         let reopenEditor = false;
         if (replaced) {
           const hadTokens = Boolean(messages.at(-1)?.content.trim());
@@ -1346,6 +1411,11 @@
     if (lightboxImage) {
       event.preventDefault();
       closeLightbox();
+    } else if (toolsMenuOpen) {
+      event.preventDefault();
+      toolsMenuOpen = false;
+      if (editingIndex !== null) editTextarea?.focus();
+      else prompt?.focus();
     } else if (promptMenuOpen) {
       event.preventDefault();
       promptMenuOpen = false;
@@ -1365,6 +1435,9 @@
 
   function handleWindowClick(event: MouseEvent) {
     const target = event.target as Node;
+    if (toolsMenuOpen && toolsMenuRef && !toolsMenuRef.contains(target)) {
+      toolsMenuOpen = false;
+    }
     if (weightsMenuOpen && weightsMenuRef && !weightsMenuRef.contains(target)) {
       weightsMenuOpen = false;
     }
@@ -1694,24 +1767,99 @@
         >
           <i class:live={think}></i>Think
         </button>
-        <button
-          type="button"
-          class="think"
-          aria-pressed={webSearch}
-          disabled={savingWebSearch || phase === 'loading' || phase === 'failed'}
-          onclick={toggleWebSearch}
-        >
-          <i class:live={webSearch}></i>Web
-        </button>
-        <button
-          type="button"
-          class="think"
-          aria-pressed={autoRun}
-          disabled={savingAuto || phase === 'loading' || phase === 'failed'}
-          onclick={toggleAuto}
-        >
-          <i class:live={autoRun}></i>Python
-        </button>
+
+        <div class="tools-menu" bind:this={toolsMenuRef}>
+          <button
+            type="button"
+            class="tools-trigger"
+            class:active={anyToolActive}
+            class:open={toolsMenuOpen}
+            aria-haspopup="menu"
+            aria-expanded={toolsMenuOpen}
+            disabled={toolsDisabled}
+            onclick={e => {
+              e.stopPropagation();
+              promptMenuOpen = false;
+              customPromptOpen = false;
+              weightsMenuOpen = false;
+              toolsMenuOpen = !toolsMenuOpen;
+            }}
+          >
+            <i class:live={anyToolActive}></i>
+            <span>Tools</span>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 4.5 6 7.5 9 4.5" />
+            </svg>
+          </button>
+
+          {#if toolsMenuOpen}
+            <div class="tools-popover" role="menu" aria-label="Tools">
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={webSearch}
+                class="pop-item"
+                class:active={webSearch}
+                disabled={savingWebSearch}
+                onclick={() => void toggleWebSearch()}
+              >
+                <i class:live={webSearch}></i>
+                <span class="pop-name">Web search</span>
+              </button>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={autoRun}
+                class="pop-item"
+                class:active={autoRun}
+                disabled={savingAuto}
+                onclick={() => void toggleAuto()}
+              >
+                <i class:live={autoRun}></i>
+                <span class="pop-name">Python</span>
+              </button>
+
+              {#if mcpServers.length > 0}
+                <div class="pop-divider"></div>
+                <div class="prompt-list">
+                  {#each mcpServers as server (server.id)}
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={server.enabled}
+                      class="pop-item"
+                      class:active={server.enabled}
+                      disabled={Boolean(togglingMcp[server.id])}
+                      onclick={() => void toggleChatMcpServer(server)}
+                    >
+                      <i
+                        class:live={server.enabled && server.status !== 'error'}
+                        class:warn={server.status === 'error'}
+                      ></i>
+                      <span class="pop-name">{server.name}</span>
+                      <span class="pop-size">
+                        {server.status === 'error' ? 'Error' : formatMcpToolCount(server.tools.length)}
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+
+              <div class="pop-footer spaced">
+                <a
+                  class="pop-link"
+                  href="/settings#mcp"
+                  onclick={() => { toolsMenuOpen = false; }}
+                >
+                  Manage MCP servers
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M6 3.5 10.5 8 6 12.5" />
+                  </svg>
+                </a>
+              </div>
+            </div>
+          {/if}
+        </div>
 
         <div class="prompt-menu" bind:this={promptMenuRef}>
           <button
@@ -1724,6 +1872,7 @@
             disabled={promptDisabled}
             onclick={e => {
               e.stopPropagation();
+              toolsMenuOpen = false;
               weightsMenuOpen = false;
               promptMenuOpen = !promptMenuOpen;
               if (!promptMenuOpen) customPromptOpen = false;
@@ -1852,6 +2001,7 @@
               aria-expanded={weightsMenuOpen}
               onclick={e => {
                 e.stopPropagation();
+                toolsMenuOpen = false;
                 promptMenuOpen = false;
                 customPromptOpen = false;
                 weightsMenuOpen = !weightsMenuOpen;
@@ -2110,6 +2260,7 @@
                 live={phase === 'streaming' && i === messages.length - 1}
                 sources={message.sources}
                 researchStatus={phase === 'streaming' && i === messages.length - 1 ? researchStatus : null}
+                toolStatus={phase === 'streaming' && i === messages.length - 1 ? toolStatus : null}
                 conversationId={id}
                 canRegenerate={i === messages.length - 1 && i > 0 && messages[i - 1]?.role === 'user'}
                 regenerateDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt}
@@ -2863,7 +3014,7 @@
   .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .composer-left { display: flex; align-items: center; gap: 4px; flex: none; min-width: 0; }
   .composer-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .think, .stop, .send, .weights-trigger, .prompt-trigger {
+  .think, .stop, .send, .weights-trigger, .prompt-trigger, .tools-trigger {
     border: 0;
     border-radius: var(--control-radius);
     font-size: var(--text-meta);
@@ -2884,27 +3035,31 @@
   }
   .think:disabled { opacity: 0.45; cursor: default; }
 
-  .prompt-menu { min-width: 0; }
-  .prompt-trigger {
+  .prompt-menu, .tools-menu { min-width: 0; }
+  .prompt-trigger, .tools-trigger {
     height: 32px;
     padding: 0 10px;
     background: transparent;
     color: var(--muted);
     max-width: 164px;
   }
-  .prompt-trigger span { overflow: hidden; text-overflow: ellipsis; }
-  .prompt-trigger:hover:enabled { background: var(--elevated); color: var(--text); }
+  .prompt-trigger span, .tools-trigger span { overflow: hidden; text-overflow: ellipsis; }
+  .prompt-trigger:hover:enabled, .tools-trigger:hover:enabled { background: var(--elevated); color: var(--text); }
   .prompt-trigger.active,
   .prompt-trigger.active:hover:enabled,
   .prompt-trigger.open,
-  .prompt-trigger.open:hover:enabled {
+  .prompt-trigger.open:hover:enabled,
+  .tools-trigger.active,
+  .tools-trigger.active:hover:enabled,
+  .tools-trigger.open,
+  .tools-trigger.open:hover:enabled {
     background: var(--surface-inset);
     color: var(--text);
     box-shadow: var(--shadow-inset-sm);
   }
-  .prompt-trigger:disabled { opacity: 0.45; cursor: default; }
+  .prompt-trigger:disabled, .tools-trigger:disabled { opacity: 0.45; cursor: default; }
 
-  .prompt-popover {
+  .prompt-popover, .tools-popover {
     position: absolute;
     left: 0;
     bottom: calc(100% + 8px);
@@ -3148,6 +3303,7 @@
   @media (pointer: coarse) {
     .attach-btn,
     .think,
+    .tools-trigger,
     .prompt-trigger,
     .weights-trigger,
     .send,
@@ -3206,9 +3362,10 @@
     .composer-right { flex: 1 0 100%; justify-content: flex-end; }
     .attach-btn { width: 30px; height: 30px; }
     .think { padding: 0 7px; gap: 5px; }
+    .tools-trigger { padding: 0 7px; gap: 5px; }
     .prompt-trigger { max-width: 108px; padding: 0 7px; gap: 5px; }
     .att-chip-main { max-width: calc(100vw - 104px); }
-    .prompt-popover { left: 0; right: 0; width: auto; max-width: none; }
+    .prompt-popover, .tools-popover { left: 0; right: 0; width: auto; max-width: none; }
     .weights-menu { max-width: calc(100% - 88px); }
     .weights-trigger { max-width: 100%; }
     .lightbox-backdrop { padding: 12px; }

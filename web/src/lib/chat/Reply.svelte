@@ -1,9 +1,14 @@
-<!-- Render an assistant reply with selectable thinking, collapsible Python runs, and XSS-free Markdown blocks. -->
+<!-- Render an assistant reply with selectable thinking, collapsible Python and MCP calls, and XSS-free Markdown blocks. -->
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { copyText } from '$lib/shared/clipboard';
   import { formatTokens } from '$lib/settings/editor.js';
-  import { parseReplySegments } from './protocol.js';
+  import {
+    formatMcpArguments,
+    formatMcpPreview,
+    parseReplySegments,
+    type ToolActivityStatus
+  } from './protocol.js';
   import { parseMarkdown, type InlineRun } from './markdown.js';
   import {
     formatRunOutput,
@@ -24,6 +29,7 @@
     live,
     sources = [],
     researchStatus = null,
+    toolStatus = null,
     conversationId = '',
     canRegenerate = false,
     regenerateDisabled = false,
@@ -38,6 +44,7 @@
     live: boolean;
     sources?: WebSource[];
     researchStatus?: ResearchStatus | null;
+    toolStatus?: ToolActivityStatus | null;
     conversationId?: string;
     canRegenerate?: boolean;
     regenerateDisabled?: boolean;
@@ -53,6 +60,7 @@
     sources.filter(s => /^https?:\/\//i.test(s.url))
   );
   let statusText = $derived.by(() => {
+    if (toolStatus) return `Running ${toolStatus.server_name} · ${toolStatus.tool_name}...`;
     if (!researchStatus) return '';
     if (researchStatus.phase === 'searching') return `Searching: ${researchStatus.detail}`;
     if (researchStatus.phase === 'reading') return `Reading: ${researchStatus.detail}`;
@@ -274,6 +282,58 @@
               </div>
               <pre><code>{segment.record.code}</code></pre>
               {@render outputPane(output.text, output.isError)}
+            </div>
+          </div>
+        {/if}
+      </div>
+    {:else if segment.type === 'mcp'}
+      {@const open = Boolean(expandedAutos[segIdx])}
+      {@const isError = segment.record.status !== 'completed'}
+      {@const preview = formatMcpPreview(segment.record)}
+      {@const argsText = formatMcpArguments(segment.record.arguments_json)}
+      {@const outputText = segment.record.output.trim()
+        ? (segment.record.truncated ? `${segment.record.output.trimEnd()}\n(output truncated)` : segment.record.output.trimEnd())
+        : preview}
+      {@const argsCopyKey = `mcp-args-${segIdx}`}
+      {@const outCopyKey = `mcp-out-${segIdx}`}
+      <div class="thought auto-run">
+        <button
+          type="button"
+          class="heading auto-heading"
+          aria-expanded={open}
+          onclick={() => toggleAuto(segIdx)}
+        >
+          {@render chevronIcon(open)}
+          <span>{segment.record.server_name} · {segment.record.tool_name}</span>
+          {#if preview}
+            <span class="auto-preview" class:auto-err={isError}>{preview}</span>
+          {/if}
+        </button>
+        {#if open}
+          <div class="auto-body">
+            <div class="code-block">
+              <div class="code-head">
+                <span>Arguments</span>
+                <button type="button" class="copy-btn" onclick={() => copy(argsCopyKey, argsText)}>
+                  {@render copyIcon(copiedKey === argsCopyKey)}
+                  {copiedKey === argsCopyKey ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <pre><code>{argsText}</code></pre>
+              <div class="code-output">
+                <div class="output-head">
+                  <span>Output</span>
+                  <button type="button" class="copy-btn" onclick={() => copy(outCopyKey, outputText)}>
+                    {@render copyIcon(copiedKey === outCopyKey)}
+                    {copiedKey === outCopyKey ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                {#if isError}
+                  <pre class="output-body output-err mcp-output-plain" role="alert">{outputText}</pre>
+                {:else}
+                  <pre class="output-body mcp-output-plain">{outputText}</pre>
+                {/if}
+              </div>
             </div>
           </div>
         {/if}
@@ -632,6 +692,11 @@
   .code-block pre.output-err {
     color: var(--text);
     font-weight: 600;
+  }
+  .code-block pre.mcp-output-plain {
+    font-family: inherit;
+    font-size: var(--text-meta);
+    line-height: 1.55;
   }
 
   .table-wrap {

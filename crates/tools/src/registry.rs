@@ -139,9 +139,10 @@ impl ToolRegistry {
     /// Starts a bounded multi-step tool-calling chat turn, returning a cancellable
     /// [`ToolChatStream`].
     ///
-    /// Resolves `enabled_tools` into `params.tools`, invokes pass-1 `stream_chat` synchronously so
-    /// engine readiness failures surface immediately as `Err`, and drives subsequent tool execution
-    /// and synthesis passes in an abortable background task.
+    /// Resolves `enabled_tools` plus turn-snapshotted `extra_tools` (such as active local MCP
+    /// tools) into `params.tools` in deterministic order, invokes pass-1 `stream_chat`
+    /// synchronously so engine readiness failures surface immediately as `Err`, and drives
+    /// subsequent tool execution and synthesis passes in an abortable background task.
     ///
     /// # Errors
     /// Returns the pass-1 error string from `stream_chat` when weights are not ready.
@@ -150,6 +151,7 @@ impl ToolRegistry {
         messages: Vec<InferenceMessage>,
         mut params: GenerationParams,
         enabled_tools: &[&str],
+        extra_tools: Vec<Arc<dyn Tool>>,
         sandbox_files: Vec<SandboxFile>,
         stream_chat: F,
     ) -> Result<ToolChatStream, String>
@@ -162,12 +164,23 @@ impl ToolRegistry {
             + Sync
             + 'static,
     {
-        let active_defs = self.definitions_for(enabled_tools);
-        let active_names: HashSet<String> = active_defs
-            .iter()
-            .map(|def| def.name.to_ascii_lowercase())
-            .collect();
-        params.tools = active_defs;
+        // Snapshot enabled built-ins followed by extra tools in deterministic deduplicated order.
+        let mut turn_tools: Vec<Arc<dyn Tool>> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        for tool in &self.tools {
+            let requested = enabled_tools
+                .iter()
+                .any(|name| tool.name().eq_ignore_ascii_case(name));
+            if requested && seen_names.insert(tool.name().to_ascii_lowercase()) {
+                turn_tools.push(Arc::clone(tool));
+            }
+        }
+        for tool in extra_tools {
+            if seen_names.insert(tool.name().to_ascii_lowercase()) {
+                turn_tools.push(tool);
+            }
+        }
+        params.tools = turn_tools.iter().map(|tool| tool.definition()).collect();
 
         let first_rx = stream_chat(messages.clone(), params.clone())?;
 
@@ -179,7 +192,7 @@ impl ToolRegistry {
                     first_rx,
                     messages,
                     params,
-                    active_names,
+                    turn_tools,
                     sandbox_files,
                     stream_chat,
                     tx,
@@ -197,7 +210,7 @@ impl ToolRegistry {
         first_rx: UnboundedReceiver<InferenceEvent>,
         mut messages: Vec<InferenceMessage>,
         params: GenerationParams,
-        active_names: HashSet<String>,
+        turn_tools: Vec<Arc<dyn Tool>>,
         sandbox_files: Vec<SandboxFile>,
         stream_chat: F,
         tx: UnboundedSender<StreamEvent>,
@@ -307,7 +320,7 @@ impl ToolRegistry {
                 } else {
                     tool_steps += 1;
                     self.run_single_tool_call(
-                        &active_names,
+                        &turn_tools,
                         &call,
                         &mut ctx,
                         &mut seen_web_queries,
@@ -355,16 +368,19 @@ impl ToolRegistry {
     /// errors into `"Error: ..."` tool responses for graceful recovery.
     async fn run_single_tool_call(
         &self,
-        active_names: &HashSet<String>,
+        turn_tools: &[Arc<dyn Tool>],
         call: &ToolCall,
         ctx: &mut ToolContext,
         seen_web_queries: &mut HashSet<String>,
         tx: &UnboundedSender<StreamEvent>,
         emitted_stream_token: &mut bool,
     ) -> String {
-        if !active_names.contains(&call.name.to_ascii_lowercase()) {
+        let Some(tool) = turn_tools
+            .iter()
+            .find(|tool| tool.name().eq_ignore_ascii_case(&call.name))
+        else {
             return format!("Error: tool `{}` is not enabled for this turn", call.name);
-        }
+        };
 
         let is_web_search = call.name.eq_ignore_ascii_case(WEB_SEARCH_TOOL_NAME);
         if is_web_search
@@ -378,7 +394,7 @@ impl ToolRegistry {
         }
 
         let sources_before = ctx.sources().len();
-        match self.execute(call, ctx, tx).await {
+        match tool.execute(&call.arguments, ctx, tx).await {
             Ok(output) => {
                 // Emit cumulative Sources after source-producing calls (or repeat web searches) so
                 // the browser clears live `Reading:` status before the next pass prefills.

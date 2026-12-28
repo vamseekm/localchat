@@ -4,6 +4,7 @@ use garde::Validate;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    mcp::ToolActivityStatus,
     research::{ResearchStatus, WebSource},
     validate,
 };
@@ -108,6 +109,7 @@ pub struct ContextUsage {
 pub enum StreamEvent {
     Token(String),
     ResearchStatus(ResearchStatus),
+    ToolStatus(ToolActivityStatus),
     Sources(Vec<WebSource>),
     Context(ContextUsage),
     Done,

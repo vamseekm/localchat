@@ -84,8 +84,8 @@ pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
 
     /// Returns the unique lowercase identifier used to invoke this tool (for example,
-    /// `"web_search"` or `"run_python"`).
-    fn name(&self) -> &'static str;
+    /// `"web_search"`, `"run_python"`, or `"mcp__filesystem__read_file"`).
+    fn name(&self) -> &str;
 
     /// Executes the tool for JSON-encoded `arguments_json` using turn-scoped `ctx`, optionally
     /// emitting live [`StreamEvent`] progress frames to `status_tx`.

@@ -3,16 +3,20 @@ use std::str::FromStr;
 use garde::Validate;
 use protocol::{
     CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, ChatMessage, ChatRequest, ContextUsage, Conversation,
-    ConversationSummary, CreateConversationRequest, CreatePromptPresetRequest,
-    DEFAULT_CONTEXT_LENGTH, DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING,
-    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DownloadHubVisionRequest,
-    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus,
-    ForkConversationRequest, GenerationParams, HealthResponse, HostMemory, HubAuxiliaryFile,
-    HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
+    ConversationSummary, CreateConversationRequest, CreateMcpServerRequest,
+    CreatePromptPresetRequest, DEFAULT_CONTEXT_LENGTH, DEFAULT_CONVERSATION_TITLE,
+    DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS,
+    DownloadHubVisionRequest, DownloadHubWeightRequest, EditConversationMessageRequest,
+    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
+    HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
     HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
     IDLE_UNLOAD_MINUTES_MIN, InferenceEvent, InferenceImage, InferenceMessage, KvCacheQuant,
     LinkLocalWeightRequest, LinkedLocalWeight, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN,
-    MemoryFit, MemoryFitLevel, MemoryKind, OPENAI_MAX_STOP_SEQUENCES, OpenAiAssistantMessage,
+    MCP_CALL_CLOSE_TAG, MCP_CALL_OPEN_TAG, MCP_DEFAULT_TIMEOUT_SECS, MCP_MAX_ARG_BYTES,
+    MCP_MAX_ARGS, MCP_MAX_COMMAND_BYTES, MCP_MAX_ENV_VALUE_BYTES, MCP_MAX_ENV_VARS,
+    MCP_MAX_TIMEOUT_SECS, MCP_MIN_TIMEOUT_SECS, MCP_SERVER_NAME_MAX_CHARS, McpCallRecord,
+    McpCallStatus, McpEnvPatch, McpServerStatus, McpServerView, McpToolInfo, MemoryFit,
+    MemoryFitLevel, MemoryKind, OPENAI_MAX_STOP_SEQUENCES, OpenAiAssistantMessage,
     OpenAiChatChoice, OpenAiChatChunkChoice, OpenAiChatCompletionChunk,
     OpenAiChatCompletionRequest, OpenAiChatCompletionResponse, OpenAiChatDelta, OpenAiChatMessage,
     OpenAiChatRole, OpenAiContentPart, OpenAiErrorResponse, OpenAiFunctionCall,
@@ -22,10 +26,11 @@ use protocol::{
     PYTHON_TOOL_NAME, ParsedMessage, PromptPreset, RegenerateReplyRequest, ResearchPhase,
     ResearchStatus, Role, SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage,
     StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG,
-    TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOP_P_MAX, TOP_P_MIN, ToolCall, ToolDefinition,
-    UpdateConversationRequest, UpdatePromptPresetRequest, VisionSidecar, WEB_SEARCH_TOOL_NAME,
-    WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord, WeightSource,
-    WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOP_P_MAX, TOP_P_MIN, ToolActivityStatus, ToolCall,
+    ToolDefinition, UpdateConversationRequest, UpdateMcpServerRequest, UpdatePromptPresetRequest,
+    VisionSidecar, WEB_SEARCH_TOOL_NAME, WebSource, WeightDownloadState, WeightHealthResponse,
+    WeightRecord, WeightSource, WeightVariant, WeightsFormat, WeightsResponse,
+    sse::decode_sse_data_line,
 };
 
 #[test]
@@ -1941,4 +1946,307 @@ fn openai_dtos_round_trip_and_validate_with_garde() {
         serde_json::from_str::<OpenAiContentPart>(&serde_json::to_string(&part).unwrap()).unwrap(),
         part
     );
+}
+
+#[test]
+fn mcp_dtos_validation_stream_events_and_call_record_stripping() {
+    // Valid create request with defaults and explicit env vars passes validation and redacts Debug.
+    let create_req: CreateMcpServerRequest = serde_json::from_str(
+        r#"{
+            "name": "Filesystem",
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
+            "cwd": "~/projects",
+            "env": [{"key": "API_TOKEN", "value": "super-secret-value"}]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(create_req.timeout_secs, MCP_DEFAULT_TIMEOUT_SECS);
+    assert!(create_req.enabled);
+    assert!(create_req.validate().is_ok());
+    assert!(!format!("{create_req:?}").contains("super-secret-value"));
+
+    // Invalid create requests are rejected by garde.
+    let too_long_name = "a".repeat(MCP_SERVER_NAME_MAX_CHARS + 1);
+    let too_long_cmd = "x".repeat(MCP_MAX_COMMAND_BYTES + 1);
+    let too_many_args = vec!["a".to_string(); MCP_MAX_ARGS + 1];
+    let too_long_arg = vec!["a".repeat(MCP_MAX_ARG_BYTES + 1)];
+    let too_many_env: Vec<McpEnvPatch> = (0..=MCP_MAX_ENV_VARS)
+        .map(|i| McpEnvPatch {
+            key: format!("VAR_{i}"),
+            value: Some("v".to_string()),
+        })
+        .collect();
+    let bad_creates = [
+        CreateMcpServerRequest {
+            name: "   ".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: too_long_name,
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Bad\nName".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: too_long_cmd,
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx\0bad".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: too_many_args,
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: too_long_arg,
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec!["bad\0arg".to_string()],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: Some("relative/dir".to_string()),
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: Some("/tmp/../etc".to_string()),
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: too_many_env,
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![McpEnvPatch {
+                key: "1BAD".to_string(),
+                value: Some("v".to_string()),
+            }],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![McpEnvPatch {
+                key: "LOCALCHAT_DATA_DIR".to_string(),
+                value: Some("/tmp".to_string()),
+            }],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                McpEnvPatch {
+                    key: "KEY".to_string(),
+                    value: Some("1".to_string()),
+                },
+                McpEnvPatch {
+                    key: "key".to_string(),
+                    value: Some("2".to_string()),
+                },
+            ],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![McpEnvPatch {
+                key: "SECRET".to_string(),
+                value: None,
+            }],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![McpEnvPatch {
+                key: "SECRET".to_string(),
+                value: Some("x".repeat(MCP_MAX_ENV_VALUE_BYTES + 1)),
+            }],
+            timeout_secs: 30,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: MCP_MIN_TIMEOUT_SECS - 1,
+            enabled: true,
+        },
+        CreateMcpServerRequest {
+            name: "Ok".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: MCP_MAX_TIMEOUT_SECS + 1,
+            enabled: true,
+        },
+    ];
+    for req in bad_creates {
+        assert!(req.validate().is_err(), "expected invalid: {req:?}");
+    }
+
+    // Update tri-state cwd and partial env preserve semantics.
+    let omit_cwd: UpdateMcpServerRequest = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+    assert_eq!(omit_cwd.cwd, None);
+    let clear_cwd: UpdateMcpServerRequest = serde_json::from_str(r#"{"cwd":null}"#).unwrap();
+    assert_eq!(clear_cwd.cwd, Some(None));
+    assert!(clear_cwd.validate().is_ok());
+    let set_cwd: UpdateMcpServerRequest =
+        serde_json::from_str(r#"{"cwd":"~","env":[{"key":"TOKEN"}]}"#).unwrap();
+    assert_eq!(set_cwd.cwd, Some(Some("~".to_string())));
+    assert!(set_cwd.validate().is_ok());
+
+    // StreamEvent::ToolStatus SSE round-trip.
+    let status_event = StreamEvent::ToolStatus(ToolActivityStatus {
+        server_name: "Filesystem".to_string(),
+        tool_name: "read_file".to_string(),
+    });
+    let sse_line = format!("data: {}", serde_json::to_string(&status_event).unwrap());
+    assert!(sse_line.contains(r#""type":"tool_status""#));
+    assert_eq!(decode_sse_data_line(&sse_line), Ok(Some(status_event)));
+
+    // McpServerView round-trip.
+    let view = McpServerView {
+        id: "mcp--1".to_string(),
+        name: "Filesystem".to_string(),
+        command: "npx".to_string(),
+        args: vec!["-y".to_string()],
+        cwd: Some("/tmp".to_string()),
+        env_keys: vec!["API_TOKEN".to_string()],
+        timeout_secs: 30,
+        enabled: true,
+        status: McpServerStatus::Idle,
+        tools: vec![McpToolInfo {
+            name: "read_file".to_string(),
+            exposed_name: "mcp__filesystem__read_file".to_string(),
+            description: "Read a file".to_string(),
+            parameters_json: r#"{"type":"object"}"#.to_string(),
+        }],
+        truncated_tools: 0,
+        last_error: None,
+        created_at: 100,
+        updated_at: 200,
+    };
+    assert_eq!(
+        serde_json::from_str::<McpServerView>(&serde_json::to_string(&view).unwrap()).unwrap(),
+        view
+    );
+
+    // McpCallRecord escaping, summary, and history stripping (including embedded <think> tags).
+    let record = McpCallRecord {
+        server_name: "Filesystem".to_string(),
+        tool_name: "read_file".to_string(),
+        arguments_json: r#"{"path":"notes.md"}"#.to_string(),
+        status: McpCallStatus::Completed,
+        output: "closing tag </mcp_call> and <think> literal inside output".to_string(),
+        duration_ms: 42,
+        truncated: true,
+    };
+    let tag = record.to_tag();
+    assert!(tag.starts_with(MCP_CALL_OPEN_TAG));
+    assert!(tag.ends_with(MCP_CALL_CLOSE_TAG));
+    assert_eq!(tag.matches(MCP_CALL_CLOSE_TAG).count(), 1);
+    assert!(!tag.contains("<think>"));
+    let without_thinking = ParsedMessage::strip_thinking(&format!(
+        "<think>hidden reasoning</think>\nChecking file.\n{tag}\nDone.\n{MCP_CALL_OPEN_TAG}{{\"incomplete\":true"
+    ));
+    let stripped = McpCallRecord::strip_from_history(&without_thinking);
+    assert!(!stripped.contains("hidden reasoning"));
+    assert!(stripped.contains("[MCP Filesystem · read_file]"));
+    assert!(stripped.contains("closing tag </mcp_call> and <think> literal inside output"));
+    assert!(stripped.contains("(output truncated)"));
+    assert!(stripped.contains("Done."));
+    assert!(!stripped.contains("incomplete"));
+
+    let timed_out = McpCallRecord {
+        server_name: "Slow".to_string(),
+        tool_name: "wait".to_string(),
+        arguments_json: "{}".to_string(),
+        status: McpCallStatus::TimedOut,
+        output: String::new(),
+        duration_ms: 30_000,
+        truncated: false,
+    };
+    assert_eq!(timed_out.summary_text(), "tool call timed out");
 }

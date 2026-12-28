@@ -223,6 +223,9 @@ impl Stream for PersistingStream {
             Poll::Ready(Some(StreamEvent::ResearchStatus(status))) => Poll::Ready(Some(Ok(
                 to_axum_event(&StreamEvent::ResearchStatus(status)),
             ))),
+            Poll::Ready(Some(StreamEvent::ToolStatus(status))) => {
+                Poll::Ready(Some(Ok(to_axum_event(&StreamEvent::ToolStatus(status)))))
+            }
             Poll::Ready(Some(StreamEvent::Sources(sources))) => {
                 if let PersistState::Buffering {
                     sources: saved_sources,

@@ -1,4 +1,4 @@
-<!-- Settings manages weights lifecycle defaults, context defaults, generation defaults, prompt presets, local API controls, and read-only storage info. -->
+<!-- Settings manages weights lifecycle defaults, context defaults, generation defaults, prompt presets, MCP servers, local API controls, and read-only storage info. -->
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import { requestJson } from '$lib/shared/api.js';
@@ -17,7 +17,17 @@
     sortPromptPresets,
     step
   } from '$lib/settings/editor.js';
-  import type { PromptPreset, Settings } from '$lib/settings/types';
+  import {
+    MCP_SERVER_NAME_MAX,
+    buildMcpEnvPatches,
+    formatArgsText,
+    formatMcpServerMeta,
+    mcpTimeoutOptions,
+    parseArgsText,
+    parseMcpJsonSnippet,
+    sortMcpServers
+  } from '$lib/settings/mcp.js';
+  import type { McpServerView, PromptPreset, Settings } from '$lib/settings/types';
 
   type Toggle =
     | 'auto_load_last_weights'
@@ -37,6 +47,8 @@
     max_context_length?: number;
   };
   const NEW_PRESET_ID = '__new__';
+  const NEW_MCP_ID = '__new_mcp__';
+  type McpEnvRow = { id: number; key: string; value: string; saved: boolean; replaced: boolean };
   const ranges = [
     { field: 'temperature', label: 'Temperature', min: 0, max: 2, inc: 0.1 },
     { field: 'top_p', label: 'Top-p', min: 0.1, max: 1, inc: 0.05 }
@@ -65,6 +77,22 @@
   let presetName = $state('');
   let presetPrompt = $state('');
   let presetNameInput = $state<HTMLInputElement>();
+
+  let mcpServers = $state<McpServerView[]>([]);
+  let mcpStatus = $state<'loading' | 'ready' | 'failed'>('loading');
+  let mcpError = $state('');
+  let mcpBusy = $state(false);
+  let mcpRefreshingId = $state('');
+  let mcpToggling = $state<Record<string, boolean>>({});
+  let expandedMcpId = $state<string | null>(null);
+  let mcpName = $state('');
+  let mcpCommand = $state('');
+  let mcpArgs = $state('');
+  let mcpCwd = $state('');
+  let mcpTimeout = $state(30);
+  let mcpEnvRows = $state<McpEnvRow[]>([]);
+  let mcpNameInput = $state<HTMLInputElement>();
+  let mcpEnvSeq = 1;
 
   let busy = $derived(!stored || status === 'saving');
   let active = $derived.by(() => {
@@ -246,10 +274,229 @@
     }
   }
 
+  /** Fetch configured local MCP servers independently from the Generation form state. */
+  async function loadMcpServers(signal?: AbortSignal) {
+    mcpStatus = 'loading';
+    mcpError = '';
+    try {
+      const response = await requestJson<McpServerView[]>('/api/mcp-servers', { signal });
+      if (signal?.aborted) return;
+      mcpServers = Array.isArray(response) ? sortMcpServers(response) : [];
+      mcpStatus = 'ready';
+    } catch (cause) {
+      if (signal?.aborted) return;
+      mcpError = String(cause);
+      mcpStatus = 'failed';
+    }
+  }
+
+  /** Populate inline MCP editor fields from an existing server view. */
+  function hydrateMcpForm(server: McpServerView) {
+    mcpName = server.name;
+    mcpCommand = server.command;
+    mcpArgs = formatArgsText(server.args);
+    mcpCwd = server.cwd ?? '';
+    mcpTimeout = server.timeout_secs || 30;
+    mcpEnvRows = server.env_keys.map(key => ({
+      id: mcpEnvSeq++,
+      key,
+      value: '',
+      saved: true,
+      replaced: false
+    }));
+  }
+
+  /** Open the inline editor for adding a new local stdio MCP server. */
+  async function openNewMcpServer() {
+    if (mcpBusy) return;
+    expandedMcpId = NEW_MCP_ID;
+    mcpName = '';
+    mcpCommand = '';
+    mcpArgs = '';
+    mcpCwd = '';
+    mcpTimeout = 30;
+    mcpEnvRows = [];
+    mcpError = '';
+    await tick();
+    mcpNameInput?.focus();
+  }
+
+  /** Expand an existing MCP server row in place or collapse it if already open. */
+  async function toggleMcpRow(server: McpServerView) {
+    if (mcpBusy) return;
+    if (expandedMcpId === server.id) {
+      expandedMcpId = null;
+      mcpError = '';
+      return;
+    }
+    expandedMcpId = server.id;
+    hydrateMcpForm(server);
+    mcpError = '';
+    await tick();
+    mcpNameInput?.focus();
+  }
+
+  /** Close the active MCP server editor without touching unsaved Generation edits. */
+  function cancelMcpEditor() {
+    if (mcpBusy) return;
+    expandedMcpId = null;
+    mcpError = '';
+  }
+
+  /** Append an empty environment variable row to the active MCP editor. */
+  function addMcpEnvRow() {
+    mcpEnvRows = [...mcpEnvRows, { id: mcpEnvSeq++, key: '', value: '', saved: false, replaced: true }];
+  }
+
+  /** Remove an environment variable row from the active MCP editor. */
+  function removeMcpEnvRow(rowId: number) {
+    mcpEnvRows = mcpEnvRows.filter(row => row.id !== rowId);
+  }
+
+  /** Auto-fill Name, Command, Arguments, Working directory, and Environment when pasting a
+   * standard `mcpServers` or server JSON snippet into the Command field. */
+  function handleMcpCommandPaste(event: ClipboardEvent) {
+    const pasted = event.clipboardData?.getData('text') ?? '';
+    const snippet = parseMcpJsonSnippet(pasted);
+    if (!snippet) return;
+    event.preventDefault();
+    if (!mcpName.trim() && snippet.name) mcpName = snippet.name;
+    mcpCommand = snippet.command;
+    mcpArgs = formatArgsText(snippet.args);
+    if (snippet.cwd) mcpCwd = snippet.cwd;
+    if (snippet.env.length > 0) {
+      mcpEnvRows = snippet.env.map(entry => ({
+        id: mcpEnvSeq++,
+        key: entry.key,
+        value: entry.value,
+        saved: false,
+        replaced: true
+      }));
+    }
+  }
+
+  /** Toggle one MCP server's enabled switch immediately without disturbing Generation edits. */
+  async function toggleMcpEnabled(server: McpServerView) {
+    if (mcpBusy || mcpToggling[server.id]) return;
+    mcpToggling = { ...mcpToggling, [server.id]: true };
+    mcpError = '';
+    try {
+      const updated = await requestJson<McpServerView>(
+        `/api/mcp-servers/${encodeURIComponent(server.id)}`,
+        { method: 'PATCH', body: { enabled: !server.enabled } }
+      );
+      if (!updated) throw new Error('Empty MCP server response');
+      mcpServers = sortMcpServers(mcpServers.map(item => (item.id === updated.id ? updated : item)));
+    } catch (cause) {
+      mcpError = String(cause);
+    } finally {
+      const next = { ...mcpToggling };
+      delete next[server.id];
+      mcpToggling = next;
+    }
+  }
+
+  /** Save a new or updated local MCP server and update discovered tools or inline error state. */
+  async function saveMcpServer() {
+    const trimmedName = mcpName.trim();
+    const trimmedCommand = mcpCommand.trim();
+    if (mcpBusy || !expandedMcpId || !trimmedName || !trimmedCommand) return;
+    const targetId = expandedMcpId;
+    const args = parseArgsText(mcpArgs);
+    const cwd = mcpCwd.trim() || null;
+    const env = buildMcpEnvPatches(mcpEnvRows);
+    mcpBusy = true;
+    mcpError = '';
+    try {
+      let saved: McpServerView | undefined;
+      if (targetId === NEW_MCP_ID) {
+        const body: Record<string, unknown> = {
+          name: trimmedName,
+          command: trimmedCommand,
+          args,
+          env,
+          timeout_secs: mcpTimeout,
+          enabled: true
+        };
+        if (cwd !== null) body.cwd = cwd;
+        saved = await requestJson<McpServerView>('/api/mcp-servers', { method: 'POST', body });
+        if (!saved) throw new Error('Empty MCP server response');
+        mcpServers = sortMcpServers([...mcpServers, saved]);
+      } else {
+        saved = await requestJson<McpServerView>(
+          `/api/mcp-servers/${encodeURIComponent(targetId)}`,
+          {
+            method: 'PATCH',
+            body: {
+              name: trimmedName,
+              command: trimmedCommand,
+              args,
+              cwd,
+              env,
+              timeout_secs: mcpTimeout
+            }
+          }
+        );
+        if (!saved) throw new Error('Empty MCP server response');
+        mcpServers = sortMcpServers(mcpServers.map(item => (item.id === saved!.id ? saved! : item)));
+      }
+      mcpStatus = 'ready';
+      if (saved.status === 'error') {
+        expandedMcpId = saved.id;
+        hydrateMcpForm(saved);
+      } else {
+        expandedMcpId = null;
+      }
+    } catch (cause) {
+      mcpError = String(cause);
+    } finally {
+      mcpBusy = false;
+    }
+  }
+
+  /** Force a fresh MCP handshake and tool discovery for an enabled server. */
+  async function refreshMcpServer(id: string) {
+    if (mcpBusy || mcpRefreshingId) return;
+    mcpRefreshingId = id;
+    mcpBusy = true;
+    mcpError = '';
+    try {
+      const updated = await requestJson<McpServerView>(
+        `/api/mcp-servers/${encodeURIComponent(id)}/refresh`,
+        { method: 'POST' }
+      );
+      if (!updated) throw new Error('Empty MCP server response');
+      mcpServers = sortMcpServers(mcpServers.map(item => (item.id === updated.id ? updated : item)));
+      if (expandedMcpId === updated.id) hydrateMcpForm(updated);
+    } catch (cause) {
+      mcpError = String(cause);
+    } finally {
+      mcpRefreshingId = '';
+      mcpBusy = false;
+    }
+  }
+
+  /** Soft-delete an MCP server, stop its process group, and remove it from the list. */
+  async function deleteMcpServer(id: string) {
+    if (mcpBusy) return;
+    mcpBusy = true;
+    mcpError = '';
+    try {
+      await requestJson(`/api/mcp-servers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      mcpServers = mcpServers.filter(item => item.id !== id);
+      if (expandedMcpId === id) expandedMcpId = null;
+    } catch (cause) {
+      mcpError = String(cause);
+    } finally {
+      mcpBusy = false;
+    }
+  }
+
   onMount(() => {
     const controller = new AbortController();
     read();
     void loadPresets(controller.signal);
+    void loadMcpServers(controller.signal);
     requestJson<{ weights: Weight[] }>('/api/weights', { signal: controller.signal })
       .then(response => { catalog = response?.weights ?? []; })
       .catch(() => {}); // Use the saved ID when the catalog is unavailable.
@@ -491,6 +738,200 @@
   </form>
 {/snippet}
 
+{#snippet mcpEditor(server?: McpServerView)}
+  <form
+    class="preset-editor mcp-editor"
+    onsubmit={event => { event.preventDefault(); void saveMcpServer(); }}
+  >
+    <label class="prompt-field">
+      Name
+      <input
+        type="text"
+        maxlength={MCP_SERVER_NAME_MAX}
+        placeholder="Filesystem"
+        disabled={mcpBusy}
+        bind:this={mcpNameInput}
+        bind:value={mcpName}
+        onkeydown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            cancelMcpEditor();
+          }
+        }}
+      />
+    </label>
+
+    <div class="mcp-cmd-grid">
+      <label class="prompt-field">
+        Command
+        <input
+          type="text"
+          placeholder="npx"
+          disabled={mcpBusy}
+          bind:value={mcpCommand}
+          onpaste={handleMcpCommandPaste}
+          onkeydown={event => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              cancelMcpEditor();
+            }
+          }}
+        />
+      </label>
+      <label class="prompt-field">
+        Arguments
+        <input
+          type="text"
+          placeholder="-y @modelcontextprotocol/server-filesystem /path"
+          disabled={mcpBusy}
+          bind:value={mcpArgs}
+          onkeydown={event => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              cancelMcpEditor();
+            }
+          }}
+        />
+      </label>
+    </div>
+
+    <label class="prompt-field">
+      Working directory
+      <input
+        type="text"
+        placeholder="/path/to/folder or ~/"
+        disabled={mcpBusy}
+        bind:value={mcpCwd}
+        onkeydown={event => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            cancelMcpEditor();
+          }
+        }}
+      />
+    </label>
+
+    <div class="mcp-env-block">
+      <div class="row">
+        <span class="mcp-field-label">Environment</span>
+        <button
+          type="button"
+          class="quiet-btn s-btn mcp-add-env"
+          disabled={mcpBusy}
+          onclick={addMcpEnvRow}
+        >+ Add variable</button>
+      </div>
+      {#if mcpEnvRows.length > 0}
+        <div class="mcp-env-list">
+          {#each mcpEnvRows as row (row.id)}
+            <div class="mcp-env-row">
+              <input
+                type="text"
+                aria-label="Variable name"
+                placeholder="API_TOKEN"
+                disabled={mcpBusy}
+                value={row.key}
+                oninput={event => {
+                  row.key = event.currentTarget.value;
+                  if (row.saved) row.replaced = true;
+                }}
+              />
+              <input
+                type={row.saved && !row.replaced ? 'password' : 'text'}
+                aria-label="Variable value"
+                placeholder={row.saved && !row.replaced ? '••••••••' : 'Value'}
+                disabled={mcpBusy}
+                value={row.value}
+                oninput={event => {
+                  row.value = event.currentTarget.value;
+                  row.replaced = true;
+                }}
+              />
+              <button
+                type="button"
+                class="quiet-btn s-btn mcp-env-remove"
+                disabled={mcpBusy}
+                onclick={() => removeMcpEnvRow(row.id)}
+              >Remove</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <div class="row">
+      <span class="mcp-field-label">Timeout</span>
+      <div class="choices" role="group" aria-label="Timeout">
+        {#each mcpTimeoutOptions as option (option.value)}
+          <button
+            type="button"
+            aria-pressed={mcpTimeout === option.value}
+            disabled={mcpBusy}
+            onclick={() => { mcpTimeout = option.value; }}
+          >{option.label}</button>
+        {/each}
+      </div>
+    </div>
+
+    {#if server?.last_error}
+      <div class="mcp-inline-alert" role="alert">{server.last_error}</div>
+    {/if}
+
+    {#if server && server.tools.length > 0}
+      <div class="mcp-tools-block">
+        <div class="row">
+          <span class="mcp-field-label">Discovered tools</span>
+          <span class="muted">
+            {server.tools.length}{#if server.truncated_tools} (+{server.truncated_tools} omitted){/if}
+          </span>
+        </div>
+        <div class="mcp-tools-list" role="list" aria-label="Discovered tools">
+          {#each server.tools as tool (tool.exposed_name)}
+            <div class="mcp-tool-row" role="listitem">
+              <span class="mcp-tool-name">{tool.name}</span>
+              {#if tool.description}
+                <span class="mcp-tool-desc">{tool.description}</span>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    <div class="preset-editor-actions">
+      <div class="actions">
+        <button
+          type="submit"
+          class="primary s-btn"
+          disabled={mcpBusy || !mcpName.trim() || !mcpCommand.trim()}
+        >Save</button>
+        {#if server && server.enabled}
+          <button
+            type="button"
+            class="s-btn"
+            disabled={mcpBusy}
+            onclick={() => void refreshMcpServer(server.id)}
+          >{mcpRefreshingId === server.id ? 'Refreshing...' : 'Refresh'}</button>
+        {/if}
+        <button
+          type="button"
+          class="s-btn"
+          disabled={mcpBusy}
+          onclick={cancelMcpEditor}
+        >Cancel</button>
+      </div>
+      {#if server}
+        <button
+          type="button"
+          class="quiet-btn s-btn"
+          disabled={mcpBusy}
+          onclick={() => void deleteMcpServer(server.id)}
+        >Delete</button>
+      {/if}
+    </div>
+  </form>
+{/snippet}
+
 {#snippet toggle(field: Toggle, label: string)}
   <div class="row">
     <strong>{label}</strong>
@@ -722,6 +1163,96 @@
     {/if}
   </section>
 
+  <section id="mcp" aria-label="MCP servers">
+    <div class="row">
+      <h2>MCP servers</h2>
+      <button
+        type="button"
+        class="s-btn"
+        disabled={mcpBusy || mcpStatus === 'loading'}
+        onclick={openNewMcpServer}
+      >+ Add server</button>
+    </div>
+
+    {#if mcpError}
+      <div class="preset-alert" role="alert">
+        <span>{mcpError}</span>
+        {#if mcpStatus === 'failed'}
+          <button type="button" class="s-btn" onclick={() => void loadMcpServers()}>Retry</button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if expandedMcpId === NEW_MCP_ID || mcpServers.length > 0}
+      <div class="preset-list">
+        {#if expandedMcpId === NEW_MCP_ID}
+          {@render mcpEditor()}
+        {/if}
+
+        {#each mcpServers as server (server.id)}
+          <div class="preset-item" class:expanded={expandedMcpId === server.id}>
+            <div class="mcp-row">
+              <button
+                type="button"
+                class="mcp-row-main"
+                aria-expanded={expandedMcpId === server.id}
+                disabled={mcpBusy}
+                onclick={() => void toggleMcpRow(server)}
+              >
+                <i
+                  class="mcp-dot"
+                  class:live={server.enabled && server.status !== 'error'}
+                  class:warn={server.status === 'error'}
+                ></i>
+                <span class="preset-name">{server.name}</span>
+                <span class="preset-excerpt" class:mcp-err-meta={server.status === 'error'}>
+                  {formatMcpServerMeta(server)}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="switch"
+                class="mcp-switch"
+                aria-label={`Enable ${server.name}`}
+                aria-checked={server.enabled}
+                disabled={mcpBusy || Boolean(mcpToggling[server.id])}
+                onclick={() => void toggleMcpEnabled(server)}
+              ><span></span></button>
+              <button
+                type="button"
+                class="mcp-chev-btn"
+                aria-label={expandedMcpId === server.id ? `Collapse ${server.name}` : `Expand ${server.name}`}
+                aria-expanded={expandedMcpId === server.id}
+                disabled={mcpBusy}
+                onclick={() => void toggleMcpRow(server)}
+              >
+                <svg
+                  class="preset-chevron"
+                  class:open={expandedMcpId === server.id}
+                  width="13"
+                  height="13"
+                  viewBox="0 0 12 12"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M3 4.5 6 7.5 9 4.5" />
+                </svg>
+              </button>
+            </div>
+
+            {#if expandedMcpId === server.id}
+              {@render mcpEditor(server)}
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
   <section id="local-api" aria-label="Local API">
     <h2>Local API</h2>
     {@render toggle('openai_api_enabled', 'OpenAI-compatible API')}
@@ -837,7 +1368,7 @@
   textarea::placeholder { color: var(--muted); }
   textarea:focus-visible { outline: none; box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus); }
 
-  #context, #presets, #local-api { scroll-margin-top: 20px; }
+  #context, #presets, #mcp, #local-api { scroll-margin-top: 20px; }
   .s-btn { white-space: nowrap; flex: none; }
   .preset-alert {
     background: var(--surface-inset);
@@ -912,7 +1443,8 @@
     box-shadow: var(--shadow-inset-md);
   }
   .preset-editor .prompt-field { min-width: 0; }
-  .preset-editor input[type=text] {
+  .preset-editor input[type=text],
+  .preset-editor input[type=password] {
     width: 100%;
     min-width: 0;
     height: 36px;
@@ -925,8 +1457,10 @@
     font-weight: 400;
     box-shadow: var(--shadow-inset-sm);
   }
-  .preset-editor input[type=text]::placeholder { color: var(--muted); }
-  .preset-editor input[type=text]:focus-visible {
+  .preset-editor input[type=text]::placeholder,
+  .preset-editor input[type=password]::placeholder { color: var(--muted); }
+  .preset-editor input[type=text]:focus-visible,
+  .preset-editor input[type=password]:focus-visible {
     outline: none;
     box-shadow: var(--shadow-inset-sm), inset 0 0 0 1px var(--hairline-focus);
   }
@@ -953,6 +1487,127 @@
   .quiet-btn:hover:enabled {
     background: var(--elevated);
     color: var(--text);
+  }
+
+  .mcp-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    border-radius: var(--control-radius);
+    padding-right: 4px;
+  }
+  .mcp-row:hover { background: var(--elevated); }
+  .preset-item.expanded .mcp-row,
+  .preset-item.expanded .mcp-row:hover {
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
+  }
+  .mcp-row-main {
+    flex: 1;
+    min-width: 0;
+    height: auto;
+    min-height: 40px;
+    padding: 9px 8px 9px 12px;
+    display: grid;
+    grid-template-columns: auto minmax(0, auto) minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    text-align: left;
+    background: transparent;
+    box-shadow: none;
+    color: var(--text);
+    font-weight: 400;
+  }
+  .mcp-row-main:hover:enabled { background: transparent; }
+  .mcp-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--round-radius);
+    background: var(--muted);
+    flex: none;
+  }
+  .mcp-dot.live { background: var(--live); }
+  .mcp-dot.warn { background: var(--warn); }
+  .mcp-err-meta { color: var(--warn); }
+  .mcp-switch { flex: none; }
+  .mcp-chev-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--muted);
+    flex: none;
+  }
+  .mcp-chev-btn:hover:enabled { background: transparent; color: var(--text); }
+  .mcp-cmd-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 0.78fr) minmax(0, 1.45fr);
+    gap: 10px;
+    min-width: 0;
+  }
+  .mcp-field-label {
+    font-weight: 600;
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+  .mcp-env-block, .mcp-tools-block {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+  .mcp-add-env { height: 28px; padding: 0 10px; }
+  .mcp-env-list {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+  .mcp-env-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) auto;
+    gap: 8px;
+    align-items: center;
+    min-width: 0;
+  }
+  .mcp-env-remove { height: 34px; padding: 0 10px; }
+  .mcp-inline-alert {
+    background: var(--surface-deep);
+    border-radius: var(--control-radius);
+    box-shadow: var(--shadow-inset-sm);
+    padding: 10px 12px;
+    font-size: var(--text-meta);
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+  .mcp-tools-list {
+    display: grid;
+    background: var(--surface-deep);
+    border-radius: var(--control-radius);
+    box-shadow: var(--shadow-inset-sm);
+    overflow: hidden;
+  }
+  .mcp-tool-row {
+    display: grid;
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+    align-items: baseline;
+    gap: 10px;
+    padding: 8px 12px;
+    font-size: var(--text-meta);
+    min-width: 0;
+  }
+  .mcp-tool-row + .mcp-tool-row { border-top: 1px solid var(--hairline); }
+  .mcp-tool-name {
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .mcp-tool-desc {
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
 
   .ranges { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
@@ -1089,6 +1744,22 @@
     background: var(--live);
   }
 
+  @media (pointer: coarse) {
+    .s-btn,
+    .choices button,
+    .mcp-chev-btn,
+    .mcp-env-remove {
+      min-height: 40px;
+    }
+    .mcp-chev-btn {
+      min-width: 36px;
+    }
+    .mcp-row-main,
+    .preset-row-btn {
+      min-height: 44px;
+    }
+  }
+
   @media (width < 760px) {
     .page { padding: 14px 14px 32px; }
     .page > section, .page > form { padding: 14px; }
@@ -1101,5 +1772,31 @@
     .preset-name { grid-column: 1; grid-row: 1; }
     .preset-excerpt { grid-column: 1; grid-row: 2; }
     .preset-chevron { grid-column: 2; grid-row: 1 / span 2; }
+    .mcp-row-main {
+      grid-template-columns: auto minmax(0, 1fr);
+      grid-template-rows: auto auto;
+      row-gap: 3px;
+      column-gap: 8px;
+      padding: 9px 6px 9px 10px;
+    }
+    .mcp-dot { grid-column: 1; grid-row: 1; }
+    .mcp-row-main .preset-name { grid-column: 2; grid-row: 1; }
+    .mcp-row-main .preset-excerpt { grid-column: 2; grid-row: 2; }
+    .mcp-cmd-grid { grid-template-columns: 1fr; }
+    .mcp-env-row {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-rows: auto auto;
+    }
+    .mcp-env-row input:first-child { grid-column: 1; grid-row: 1; }
+    .mcp-env-remove { grid-column: 2; grid-row: 1; }
+    .mcp-env-row input:nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+    .mcp-tool-row {
+      grid-template-columns: 1fr;
+      gap: 2px;
+    }
+    .mcp-tool-desc {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
   }
 </style>

@@ -50,7 +50,7 @@ async fn main() -> Result<()> {
         None => ApiConfig::new().with_default_storage(),
     }
     .with_listen_addr(bound_addr);
-    let (api_router, restore_task) = ApiServer::build_with_restore(api_config)
+    let (api_router, restore_task, shutdown_task) = ApiServer::build_with_lifecycle(api_config)
         .await
         .map_err(anyhow::Error::msg)
         .context("failed to initialize local backend storage")?;
@@ -66,19 +66,46 @@ async fn main() -> Result<()> {
         println!("no web bundle found (run `just web` to build and serve the web app)");
     }
 
-    // Serve HTTP traffic with peer ConnectInfo until Ctrl-C triggers graceful shutdown.
-    axum::serve(
+    // Serve HTTP traffic with peer ConnectInfo until Ctrl-C triggers graceful shutdown, then
+    // terminate any live local MCP server process groups cleanly before process exit.
+    let serve_result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await
-    .context("backend HTTP server exited with error")
+    .context("backend HTTP server exited with error");
+    shutdown_task.await;
+    serve_result
 }
 
-/// Waits for a process `Ctrl-C` termination signal to trigger graceful HTTP server shutdown.
+/// Waits for `Ctrl-C` (`SIGINT`) or Unix `SIGTERM` to trigger graceful HTTP server shutdown and
+/// local MCP process-group cleanup.
 ///
-/// Ignores signal installation errors by resolving when the future completes.
+/// Ignores signal installation errors by resolving when the signal future completes.
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let terminate = async {
+            if let Ok(mut sigterm) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                let _ = sigterm.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = terminate => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

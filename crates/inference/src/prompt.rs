@@ -1,8 +1,8 @@
 //! Message sanitization and dynamic fallback tool-prompt assembly for `llama.cpp` inference.
 
 use protocol::{
-    InferenceMessage, ParsedMessage, PythonRunRecord, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG,
-    ToolDefinition,
+    InferenceMessage, McpCallRecord, ParsedMessage, PythonRunRecord, TOOL_CALL_CLOSE_TAG,
+    TOOL_CALL_OPEN_TAG, ToolDefinition,
 };
 
 /// Structured tool invocation prepared for `llama.cpp` `common_chat_templates_apply`.
@@ -59,11 +59,11 @@ pub(crate) fn fallback_tools_prompt(tools: &[ToolDefinition]) -> String {
 
 /// Sanitizes `messages` and optional `system_prompt` into structured `common_chat` turns.
 ///
-/// Strips all `<think>...</think>` blocks and summarizes `<python_run>` records from prior
-/// assistant replies while preserving structured `tool_calls` and `tool` result turns verbatim.
-/// When `media_marker` is `Some(marker)`, strips any stray occurrences of `marker` from text and
-/// prepends one `marker` per image in [`InferenceMessage::User::images`] directly before the
-/// user's text so `mtmd_tokenize` expands native vision tokens model-agnostically.
+/// Strips all `<think>...</think>` blocks and summarizes `<python_run>` and `<mcp_call>` records
+/// from prior assistant replies while preserving structured `tool_calls` and `tool` result turns
+/// verbatim. When `media_marker` is `Some(marker)`, strips any stray occurrences of `marker` from
+/// text and prepends one `marker` per image in [`InferenceMessage::User::images`] directly before
+/// the user's text so `mtmd_tokenize` expands native vision tokens model-agnostically.
 pub(crate) fn prepare_messages(
     messages: &[InferenceMessage],
     system_prompt: Option<&str>,
@@ -116,8 +116,8 @@ pub(crate) fn prepare_messages(
                 tool_calls,
             } => {
                 let without_thinking = ParsedMessage::strip_thinking(content);
-                let cleaned =
-                    sanitize_marker(&PythonRunRecord::strip_from_history(&without_thinking));
+                let without_python = PythonRunRecord::strip_from_history(&without_thinking);
+                let cleaned = sanitize_marker(&McpCallRecord::strip_from_history(&without_python));
                 let prepared_calls = tool_calls
                     .iter()
                     .map(|tc| PreparedToolCall {

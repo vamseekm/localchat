@@ -13,18 +13,23 @@ use inference::{InferenceEngine, LlamaCppEngine};
 use protocol::{ATTACHMENT_MAX_IMAGE_UPLOAD_BYTES, ATTACHMENT_MAX_PDF_UPLOAD_BYTES};
 use sandbox::{MontySandbox, SandboxRunner};
 use storage::Storage;
-use tools::ToolRegistry;
+use tools::{McpManager, ToolRegistry};
 use weights::WeightStore;
 
 use crate::{
     config::{ApiConfig, StorageSource},
     handlers::{api, v1},
-    openai,
-    state::AppState,
+    loopback, openai,
+    state::{AppState, to_mcp_config},
 };
 
-/// Boxed background startup task returned by [`ApiServer::build_with_restore`].
+/// Boxed background startup task returned by [`ApiServer::build_with_restore`] and
+/// [`ApiServer::build_with_lifecycle`].
 pub type StartupTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// Boxed graceful shutdown task returned by [`ApiServer::build_with_lifecycle`] to stop any
+/// running local MCP child process groups cleanly before process exit.
+pub type ShutdownTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// Entry point for building the `localchat` `/api/*` router.
 pub struct ApiServer;
@@ -49,7 +54,19 @@ impl ApiServer {
     /// # Errors
     /// Returns a human-readable error string if opening or migrating SQLite storage fails.
     pub async fn build_with_restore(config: ApiConfig) -> Result<(Router, StartupTask), String> {
-        // Resolve domain dependencies (storage, inference engine, and weights cache).
+        let (router, restore, _shutdown) = Self::build_with_lifecycle(config).await?;
+        Ok((router, restore))
+    }
+
+    /// Builds the `/api/*` router alongside its background startup restore task and graceful
+    /// shutdown task (which terminates any live local MCP server process groups cleanly).
+    ///
+    /// # Errors
+    /// Returns a human-readable error string if opening or migrating SQLite storage fails.
+    pub async fn build_with_lifecycle(
+        config: ApiConfig,
+    ) -> Result<(Router, StartupTask, ShutdownTask), String> {
+        // Resolve domain dependencies (storage, inference engine, weights cache, and MCP manager).
         let storage = resolve_storage(&config).await?;
         let engine: Arc<dyn InferenceEngine> = config
             .engine
@@ -76,16 +93,41 @@ impl ApiServer {
         let tools = config
             .tools
             .unwrap_or_else(|| Arc::new(ToolRegistry::with_default_tools(Arc::clone(&sandbox))));
+        let mcp = config.mcp.unwrap_or_else(McpManager::new);
+        let stored_mcp = storage
+            .list_mcp_servers()
+            .await
+            .map_err(|err| err.to_string())?;
+        mcp.sync_configs(stored_mcp.iter().map(to_mcp_config).collect());
 
+        let shutdown_mcp = Arc::clone(&mcp);
         let state = Arc::new(AppState {
             engine,
             weights,
             storage,
             tools,
+            mcp,
             sandbox,
             listen_addr: config.listen_addr,
         });
         let restore_state = Arc::clone(&state);
+
+        // Wire loopback-only MCP management routes behind the fail-closed loopback guard.
+        let mcp_router = Router::new()
+            .route(
+                "/",
+                get(api::mcp_servers::get::handle).post(api::mcp_servers::post::handle),
+            )
+            .route(
+                "/{id}",
+                patch(api::mcp_servers::_id::patch::handle)
+                    .delete(api::mcp_servers::_id::delete::handle),
+            )
+            .route(
+                "/{id}/refresh",
+                post(api::mcp_servers::_id::refresh::post::handle),
+            )
+            .layer(middleware::from_fn(loopback::mcp_middleware));
 
         // Wire optional loopback-only OpenAI-compatible `/v1/*` routes behind the access guard.
         let v1_router = Router::new()
@@ -219,6 +261,7 @@ impl ApiServer {
                 "/api/conversations/{id}/regenerate",
                 post(api::conversations::_id::regenerate::post::handle),
             )
+            .nest("/api/mcp-servers", mcp_router)
             .nest("/v1", v1_router)
             .with_state(state);
 
@@ -229,7 +272,10 @@ impl ApiServer {
             restore_state.weights.resume_queued_downloads();
             restore_saved_weights(restore_state).await;
         });
-        Ok((router, restore))
+        let shutdown: ShutdownTask = Box::pin(async move {
+            shutdown_mcp.shutdown_all().await;
+        });
+        Ok((router, restore, shutdown))
     }
 }
 

@@ -45,7 +45,7 @@ impl Tool for PythonTool {
     }
 
     /// Returns [`PYTHON_TOOL_NAME`] (`"run_python"`).
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         PYTHON_TOOL_NAME
     }
 

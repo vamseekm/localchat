@@ -115,6 +115,9 @@ async function installSeededRoutes(page, baseUrl, fixtures) {
     if (pathname === '/api/prompt-presets' && method === 'GET') {
       return route.fulfill({ json: fixtures.promptPresets });
     }
+    if (pathname === '/api/mcp-servers' && method === 'GET') {
+      return route.fulfill({ json: fixtures.mcpServers ?? [] });
+    }
     if (pathname === '/api/settings/selection-tickets' && method === 'POST') {
       return route.fulfill({ json: nextTicket++ });
     }

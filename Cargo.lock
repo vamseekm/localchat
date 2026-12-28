@@ -4425,10 +4425,13 @@ dependencies = [
 name = "tools"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "futures",
+ "libc",
  "protocol",
  "research",
  "sandbox",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -4438,10 +4441,12 @@ name = "tools-tests"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "libc",
  "protocol",
  "research",
  "sandbox",
  "serde_json",
+ "tempfile",
  "tokio",
  "tools",
 ]

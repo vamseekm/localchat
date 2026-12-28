@@ -2,6 +2,11 @@ use std::collections::HashSet;
 
 use crate::{
     attachments::ATTACHMENT_MAX_FILES_PER_MESSAGE,
+    mcp::{
+        MCP_MAX_ARG_BYTES, MCP_MAX_ARGS, MCP_MAX_COMMAND_BYTES, MCP_MAX_CWD_BYTES,
+        MCP_MAX_ENV_VALUE_BYTES, MCP_MAX_ENV_VARS, MCP_MAX_TIMEOUT_SECS, MCP_MIN_TIMEOUT_SECS,
+        MCP_SERVER_NAME_MAX_CHARS, McpEnvPatch,
+    },
     openai::{
         OPENAI_MAX_STOP_SEQUENCES, OpenAiChatMessage, OpenAiChatRole, OpenAiStop, OpenAiTool,
         OpenAiToolChoice,
@@ -620,4 +625,267 @@ pub(crate) fn optional_openai_tool_choice(
             "forced function tool_choice is not supported; use \"auto\" or \"none\"",
         )),
     }
+}
+
+/// Validates an MCP server display name (non-blank, at most [`MCP_SERVER_NAME_MAX_CHARS`] chars,
+/// no control characters).
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is blank, too long, or contains control characters.
+pub(crate) fn mcp_server_name(value: &str, _context: &()) -> garde::Result {
+    if value.chars().any(char::is_control) {
+        return Err(garde::Error::new("must not contain control characters"));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(garde::Error::new("must not be empty"));
+    }
+    if trimmed.chars().count() > MCP_SERVER_NAME_MAX_CHARS {
+        return Err(garde::Error::new("must be at most 80 characters"));
+    }
+    Ok(())
+}
+
+/// Validates an optional MCP server display name when present.
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`mcp_server_name`] when `value` is `Some`.
+pub(crate) fn optional_mcp_server_name(value: &Option<String>, context: &()) -> garde::Result {
+    if let Some(name) = value {
+        mcp_server_name(name, context)?;
+    }
+    Ok(())
+}
+
+/// Validates an MCP server command executable (non-blank, at most [`MCP_MAX_COMMAND_BYTES`] bytes,
+/// no control or NUL characters).
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is blank, oversized, or contains control characters.
+pub(crate) fn mcp_command(value: &str, _context: &()) -> garde::Result {
+    if value.chars().any(char::is_control) {
+        return Err(garde::Error::new("must not contain control characters"));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(garde::Error::new("must not be empty"));
+    }
+    if trimmed.len() > MCP_MAX_COMMAND_BYTES {
+        return Err(garde::Error::new("command is too long"));
+    }
+    Ok(())
+}
+
+/// Validates an optional MCP server command when present.
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`mcp_command`] when `value` is `Some`.
+pub(crate) fn optional_mcp_command(value: &Option<String>, context: &()) -> garde::Result {
+    if let Some(command) = value {
+        mcp_command(command, context)?;
+    }
+    Ok(())
+}
+
+/// Validates MCP server command arguments (at most [`MCP_MAX_ARGS`] items, each at most
+/// [`MCP_MAX_ARG_BYTES`] bytes and free of NUL bytes).
+///
+/// # Errors
+/// Returns a [`garde::Error`] when the list exceeds the cap or any argument is oversized or
+/// contains a NUL byte.
+pub(crate) fn mcp_args(args: &[String], _context: &()) -> garde::Result {
+    if args.len() > MCP_MAX_ARGS {
+        return Err(garde::Error::new("at most 64 arguments are allowed"));
+    }
+    for arg in args {
+        if arg.len() > MCP_MAX_ARG_BYTES {
+            return Err(garde::Error::new("argument exceeds maximum length"));
+        }
+        if arg.contains('\0') {
+            return Err(garde::Error::new("argument must not contain NUL bytes"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an optional MCP server arguments list when present.
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`mcp_args`] when `args` is `Some`.
+pub(crate) fn optional_mcp_args(args: &Option<Vec<String>>, context: &()) -> garde::Result {
+    if let Some(args) = args {
+        mcp_args(args, context)?;
+    }
+    Ok(())
+}
+
+/// Validates an MCP working directory path (absolute path or `~`/`~/` home shorthand, no `..`
+/// traversal or control characters).
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is blank, oversized, contains control characters or
+/// `..` segments, or is relative.
+pub(crate) fn mcp_cwd(value: &str, _context: &()) -> garde::Result {
+    if value.len() > MCP_MAX_CWD_BYTES {
+        return Err(garde::Error::new("working directory path is too long"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(garde::Error::new("must not contain control characters"));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(garde::Error::new("must not be empty"));
+    }
+    let bytes = trimmed.as_bytes();
+    let is_unix_abs = trimmed.starts_with('/');
+    let is_home_rel = trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\");
+    let is_win_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    if !is_unix_abs && !is_home_rel && !is_win_abs {
+        return Err(garde::Error::new(
+            "must be an absolute path or start with ~/",
+        ));
+    }
+    if trimmed.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(garde::Error::new(
+            "must not contain parent directory (..) segments",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an optional MCP working directory path when present.
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`mcp_cwd`] when `value` is `Some`.
+pub(crate) fn optional_mcp_cwd(value: &Option<String>, context: &()) -> garde::Result {
+    if let Some(cwd) = value {
+        mcp_cwd(cwd, context)?;
+    }
+    Ok(())
+}
+
+/// Validates a tri-state MCP working directory path on `PATCH`, checking [`mcp_cwd`] only for
+/// `Some(Some(path))`.
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`mcp_cwd`] when `value` is `Some(Some(path))`.
+pub(crate) fn optional_double_mcp_cwd(
+    value: &Option<Option<String>>,
+    context: &(),
+) -> garde::Result {
+    if let Some(Some(cwd)) = value {
+        mcp_cwd(cwd, context)?;
+    }
+    Ok(())
+}
+
+/// Validates an MCP environment variable list for `POST` creation (all entries must supply a value).
+///
+/// # Errors
+/// Returns a [`garde::Error`] when the list exceeds [`MCP_MAX_ENV_VARS`], contains duplicate or
+/// non-POSIX keys, uses reserved `LOCALCHAT_*` keys, omits a value, or has an oversized/NUL value.
+pub(crate) fn mcp_create_env(entries: &[McpEnvPatch], _context: &()) -> garde::Result {
+    validate_mcp_env_list(entries, true)
+}
+
+/// Validates an optional MCP environment variable patch list for `PATCH` updates (`value: None`
+/// preserves an existing saved secret value).
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`validate_mcp_env_list`] when `entries` is `Some`.
+pub(crate) fn optional_mcp_patch_env(
+    entries: &Option<Vec<McpEnvPatch>>,
+    _context: &(),
+) -> garde::Result {
+    if let Some(entries) = entries {
+        validate_mcp_env_list(entries, false)?;
+    }
+    Ok(())
+}
+
+/// Shared validator for MCP environment variable lists on create (`require_value = true`) and
+/// patch (`require_value = false`).
+fn validate_mcp_env_list(entries: &[McpEnvPatch], require_value: bool) -> garde::Result {
+    if entries.len() > MCP_MAX_ENV_VARS {
+        return Err(garde::Error::new(
+            "at most 32 environment variables are allowed",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(entries.len());
+    for entry in entries {
+        let key = entry.key.as_str();
+        if !is_valid_posix_env_key(key) {
+            return Err(garde::Error::new(
+                "environment variable names must match [A-Za-z_][A-Za-z0-9_]*",
+            ));
+        }
+        let upper = key.to_ascii_uppercase();
+        if upper.starts_with("LOCALCHAT_") {
+            return Err(garde::Error::new(
+                "LOCALCHAT_* environment variables are reserved",
+            ));
+        }
+        if !seen.insert(upper) {
+            return Err(garde::Error::new("duplicate environment variable name"));
+        }
+        match &entry.value {
+            Some(val) => {
+                if val.len() > MCP_MAX_ENV_VALUE_BYTES {
+                    return Err(garde::Error::new(
+                        "environment variable value exceeds maximum length",
+                    ));
+                }
+                if val.contains('\0') {
+                    return Err(garde::Error::new(
+                        "environment variable value must not contain NUL bytes",
+                    ));
+                }
+            }
+            None if require_value => {
+                return Err(garde::Error::new(
+                    "environment variable value is required when creating a server",
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when `key` is a valid non-empty POSIX environment variable identifier
+/// (`^[A-Za-z_][A-Za-z0-9_]*$`).
+fn is_valid_posix_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Validates an MCP tool-call timeout within [`MCP_MIN_TIMEOUT_SECS`]..=[`MCP_MAX_TIMEOUT_SECS`].
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` falls outside `5..=300` seconds.
+pub(crate) fn mcp_timeout_secs(value: &u32, _context: &()) -> garde::Result {
+    if !(MCP_MIN_TIMEOUT_SECS..=MCP_MAX_TIMEOUT_SECS).contains(value) {
+        return Err(garde::Error::new("must be between 5 and 300 seconds"));
+    }
+    Ok(())
+}
+
+/// Validates an optional MCP tool-call timeout when present.
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`mcp_timeout_secs`] when `value` is `Some`.
+pub(crate) fn optional_mcp_timeout_secs(value: &Option<u32>, context: &()) -> garde::Result {
+    if let Some(secs) = value {
+        mcp_timeout_secs(secs, context)?;
+    }
+    Ok(())
 }

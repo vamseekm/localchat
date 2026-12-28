@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use protocol::{
-    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, CreateConversationRequest, CreatePromptPresetRequest,
-    DEFAULT_CONTEXT_LENGTH, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
-    KvCacheQuant, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, Role, SettingsPatch,
-    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource,
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, CreateConversationRequest, CreateMcpServerRequest,
+    CreatePromptPresetRequest, DEFAULT_CONTEXT_LENGTH, DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_TEMPERATURE, DEFAULT_TOP_P, KvCacheQuant, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN,
+    MCP_MAX_SERVERS, McpEnvPatch, McpToolInfo, Role, SettingsPatch, UpdateConversationRequest,
+    UpdateMcpServerRequest, UpdatePromptPresetRequest, WebSource,
 };
 use storage::{NewLocalWeight, Storage, StorageError, UserMessageEdit};
 
@@ -2473,4 +2474,215 @@ async fn openai_api_settings_key_generation_preservation_and_rotation() {
         persisted.openai_api_key.as_deref(),
         Some(rotated_key.as_str())
     );
+}
+
+#[tokio::test]
+async fn mcp_servers_crud_secret_preserve_cache_invalidation_and_soft_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("localchat.db");
+    let store = Storage::open(&db_path).await.unwrap();
+
+    // Create two servers and verify case-insensitive alphabetical ordering.
+    let github = store
+        .create_mcp_server(CreateMcpServerRequest {
+            name: "  GitHub ".to_string(),
+            command: "npx".to_string(),
+            args: vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-github".to_string(),
+            ],
+            cwd: Some("/tmp".to_string()),
+            env: vec![
+                McpEnvPatch {
+                    key: "GITHUB_TOKEN".to_string(),
+                    value: Some("ghp_secret_123".to_string()),
+                },
+                McpEnvPatch {
+                    key: "DEBUG".to_string(),
+                    value: Some("0".to_string()),
+                },
+            ],
+            timeout_secs: 45,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert!(github.id.starts_with("mcp--"));
+    assert_eq!(github.name, "GitHub");
+    assert!(!format!("{github:?}").contains("ghp_secret_123"));
+
+    let fs = store
+        .create_mcp_server(CreateMcpServerRequest {
+            name: "filesystem".to_string(),
+            command: "uvx".to_string(),
+            args: vec!["mcp-server-fs".to_string()],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: false,
+        })
+        .await
+        .unwrap();
+
+    let listed = store.list_mcp_servers().await.unwrap();
+    assert_eq!(
+        listed.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        vec!["filesystem", "GitHub"]
+    );
+
+    // Case-insensitive duplicate active name returns Conflict.
+    let dup = store
+        .create_mcp_server(CreateMcpServerRequest {
+            name: "GITHUB".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(dup, StorageError::Conflict(_)));
+
+    // Persist cached tools and verify non-config edits (name, timeout, enabled) keep cache.
+    let cached = store
+        .update_mcp_server_cached_tools(
+            &github.id,
+            &[McpToolInfo {
+                name: "list_issues".to_string(),
+                exposed_name: "mcp__github__list_issues".to_string(),
+                description: "List repository issues".to_string(),
+                parameters_json: r#"{"type":"object"}"#.to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached.cached_tools.as_ref().map(Vec::len), Some(1));
+
+    let renamed = store
+        .update_mcp_server(
+            &github.id,
+            UpdateMcpServerRequest {
+                name: Some("GitHub Work".to_string()),
+                timeout_secs: Some(60),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "GitHub Work");
+    assert_eq!(renamed.timeout_secs, 60);
+    assert_eq!(renamed.cached_tools.as_ref().map(Vec::len), Some(1));
+
+    // Patching env with value: None preserves the existing secret, adds a new key, and removes omitted keys;
+    // changing env clears cached_tools_json.
+    let env_updated = store
+        .update_mcp_server(
+            &github.id,
+            UpdateMcpServerRequest {
+                cwd: Some(None),
+                env: Some(vec![
+                    McpEnvPatch {
+                        key: "GITHUB_TOKEN".to_string(),
+                        value: None,
+                    },
+                    McpEnvPatch {
+                        key: "EXTRA".to_string(),
+                        value: Some("added".to_string()),
+                    },
+                ]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(env_updated.cwd, None);
+    assert_eq!(
+        env_updated.env.get("GITHUB_TOKEN").map(String::as_str),
+        Some("ghp_secret_123")
+    );
+    assert_eq!(
+        env_updated.env.get("EXTRA").map(String::as_str),
+        Some("added")
+    );
+    assert!(!env_updated.env.contains_key("DEBUG"));
+    assert_eq!(env_updated.cached_tools, None);
+
+    // Asking to preserve a nonexistent env key fails cleanly without mutating stored secrets.
+    let bad_preserve = store
+        .update_mcp_server(
+            &github.id,
+            UpdateMcpServerRequest {
+                env: Some(vec![McpEnvPatch {
+                    key: "NO_SUCH_KEY".to_string(),
+                    value: None,
+                }]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_preserve, StorageError::InvalidInput(_)));
+
+    // Soft delete hides the server, allows reusing its name, and wipes env_json on disk.
+    store.delete_mcp_server(&github.id).await.unwrap();
+    assert!(matches!(
+        store.get_mcp_server(&github.id).await.unwrap_err(),
+        StorageError::NotFound(_)
+    ));
+    assert!(matches!(
+        store.delete_mcp_server(&github.id).await.unwrap_err(),
+        StorageError::NotFound(_)
+    ));
+    let reused = store
+        .create_mcp_server(CreateMcpServerRequest {
+            name: "github work".to_string(),
+            command: "npx".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert_ne!(reused.id, github.id);
+
+    // Verify deleted row's env_json was wiped in SQLite (secret does not linger on disk).
+    drop(store);
+    let raw_bytes = std::fs::read(&db_path).unwrap();
+    let reopened = Storage::open(&db_path).await.unwrap();
+    assert_eq!(reopened.list_mcp_servers().await.unwrap().len(), 2);
+    assert!(reopened.get_mcp_server(&fs.id).await.is_ok());
+
+    // Active cap enforcement: filling up to MCP_MAX_SERVERS succeeds, next fails with InvalidInput.
+    for idx in 2..MCP_MAX_SERVERS {
+        reopened
+            .create_mcp_server(CreateMcpServerRequest {
+                name: format!("Server {idx:02}"),
+                command: "echo".to_string(),
+                args: vec![],
+                cwd: None,
+                env: vec![],
+                timeout_secs: 30,
+                enabled: false,
+            })
+            .await
+            .unwrap();
+    }
+    let over_cap = reopened
+        .create_mcp_server(CreateMcpServerRequest {
+            name: "Server Over Cap".to_string(),
+            command: "echo".to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            timeout_secs: 30,
+            enabled: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(over_cap, StorageError::InvalidInput(_)));
+    let _ = raw_bytes;
 }

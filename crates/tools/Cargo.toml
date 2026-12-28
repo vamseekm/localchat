@@ -7,9 +7,14 @@ description = "Reusable LLM tool registry and runners for localchat"
 repository.workspace = true
 
 [dependencies]
+dirs = "6"
 futures.workspace = true
 protocol = { path = "../protocol" }
 research = { path = "../research" }
 sandbox = { path = "../sandbox" }
+serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["rt", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

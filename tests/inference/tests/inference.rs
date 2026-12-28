@@ -441,7 +441,7 @@ fn chat_session_handles_chatml_fallback_multi_tool_extraction_and_sanitization()
     let history_with_run = vec![
         user_msg("Compute 6*7"),
         assistant_msg(
-            "<think>pass 1</think><python_run>{\"code\":\"6*7\",\"status\":\"completed\",\"stdout\":\"\",\"stderr\":\"\",\"result\":\"42\",\"duration_ms\":1,\"truncated\":false}</python_run>\n<think>pass 2</think>It is 42.",
+            "<think>pass 1</think><python_run>{\"code\":\"6*7\",\"status\":\"completed\",\"stdout\":\"\",\"stderr\":\"\",\"result\":\"42\",\"duration_ms\":1,\"truncated\":false}</python_run>\n<mcp_call>{\"server_name\":\"Notes\",\"tool_name\":\"read_note\",\"arguments_json\":\"{\\\"path\\\":\\\"a.md\\\"}\",\"status\":\"completed\",\"output\":\"alpha note\",\"duration_ms\":12,\"truncated\":false}</mcp_call>\n<think>pass 2</think>It is 42.",
         ),
         user_msg("Look up the rate and double it"),
     ];
@@ -462,7 +462,9 @@ fn chat_session_handles_chatml_fallback_multi_tool_extraction_and_sanitization()
     assert!(prompt.contains("\"name\":\"web_search\""));
     assert!(prompt.contains("\"name\":\"run_python\""));
     assert!(prompt.contains("result: 42"));
+    assert!(prompt.contains("[MCP Notes · read_note]\nalpha note"));
     assert!(!prompt.contains("<python_run>"));
+    assert!(!prompt.contains("<mcp_call>"));
     assert!(!prompt.contains("pass 1"));
     assert!(!prompt.contains("pass 2"));
 

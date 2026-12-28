@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   formatContextNotice,
+  formatMcpArguments,
+  formatMcpPreview,
   parseReply,
   parseReplySegments,
   readReply
@@ -161,4 +163,67 @@ test('delivers context usage frames and formats threshold and omission notices',
     formatContextNotice(contexts[1]),
     '4 earlier messages omitted · 7,516 / 8,192 tokens'
   );
+});
+
+test('parses mcp_call segments, hides partial tags, formats previews, and delivers tool_status', async () => {
+  const mcpRecord = {
+    server_name: 'Filesystem',
+    tool_name: 'read_file',
+    arguments_json: '{"path":"notes.md"}',
+    status: 'completed',
+    output: 'First line of notes\nSecond line',
+    duration_ms: 14,
+    truncated: false
+  };
+  const failedRecord = {
+    server_name: 'Slow',
+    tool_name: 'wait',
+    arguments_json: '{}',
+    status: 'timed_out',
+    output: '',
+    duration_ms: 30000,
+    truncated: false
+  };
+  const raw = `<think>Check file</think>\n<mcp_call>${JSON.stringify(mcpRecord)}</mcp_call>\n<mcp_call>${JSON.stringify(failedRecord)}</mcp_call>\nSummary done.`;
+  const parsed = parseReplySegments(raw);
+  assert.deepEqual(parsed.segments, [
+    { type: 'thinking', text: 'Check file', open: false },
+    { type: 'mcp', record: mcpRecord },
+    { type: 'mcp', record: failedRecord },
+    { type: 'answer', text: 'Summary done.' }
+  ]);
+  assert.equal(parsed.answerText, 'Summary done.');
+
+  // Partial streaming prefix and incomplete/malformed tags stay hidden from visible answer text.
+  assert.deepEqual(parseReplySegments('Answer<mcp_c').segments, [{ type: 'answer', text: 'Answer' }]);
+  assert.deepEqual(parseReplySegments('Answer<mcp_call>{"server_name":"Fs"').segments, [
+    { type: 'answer', text: 'Answer' }
+  ]);
+  assert.deepEqual(parseReplySegments('<mcp_call>{bad}</mcp_call>Clean').segments, [
+    { type: 'answer', text: 'Clean' }
+  ]);
+
+  assert.equal(formatMcpPreview(mcpRecord), 'First line of notes');
+  assert.equal(formatMcpPreview(failedRecord), 'Timed out');
+  assert.equal(formatMcpArguments('{"path":"notes.md"}'), '{\n  "path": "notes.md"\n}');
+  assert.equal(formatMcpArguments(''), '{}');
+
+  const wire = [
+    'data: {"type":"tool_status","data":{"server_name":"Filesystem","tool_name":"read_file"}}',
+    'data: {"type":"token","data":"Done."}',
+    'data: {"type":"done"}'
+  ].join('\n\n') + '\n\n';
+  /** @type {string[]} */
+  const tokens = [];
+  /** @type {unknown[]} */
+  const toolStatuses = [];
+  await readReply(
+    new Response(wire),
+    token => tokens.push(token),
+    undefined,
+    undefined,
+    status => toolStatuses.push(status)
+  );
+  assert.deepEqual(tokens, ['Done.']);
+  assert.deepEqual(toolStatuses, [{ server_name: 'Filesystem', tool_name: 'read_file' }]);
 });

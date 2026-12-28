@@ -39,6 +39,11 @@ impl StorageError {
     pub(crate) fn attachment_not_found(id: &str) -> Self {
         Self::NotFound(format!("attachment `{id}` was not found"))
     }
+
+    /// Builds the canonical [`StorageError::NotFound`] message for a missing MCP server `id`.
+    pub(crate) fn mcp_server_not_found(id: &str) -> Self {
+        Self::NotFound(format!("MCP server `{id}` was not found"))
+    }
 }
 
 impl fmt::Display for StorageError {

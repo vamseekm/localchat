@@ -325,7 +325,9 @@ pub struct SettingsPatch {
 
 /// Deserializes a JSON key that is present as either `null` (`Some(None)`) or a value
 /// (`Some(Some(value))`), allowing `#[serde(default)]` to map an absent key to `None`.
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: Deserializer<'de>,

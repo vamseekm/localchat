@@ -3,7 +3,7 @@
 use diesel::prelude::*;
 
 use crate::schema::{
-    attachments, conversations, local_weights, messages, prompt_presets, settings,
+    attachments, conversations, local_weights, mcp_servers, messages, prompt_presets, settings,
 };
 
 /// Database row for the singleton `settings` table (`id = 1`).
@@ -89,6 +89,41 @@ pub(crate) struct NewLocalWeightRow<'a> {
     pub(crate) updated_at: i64,
     pub(crate) mmproj_path: Option<&'a str>,
     pub(crate) mmproj_size_bytes: Option<i64>,
+}
+
+/// Database row for the `mcp_servers` table.
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = mcp_servers)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct McpServerRow {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) command: String,
+    pub(crate) args_json: String,
+    pub(crate) cwd: Option<String>,
+    pub(crate) env_json: String,
+    pub(crate) timeout_secs: i32,
+    pub(crate) enabled: bool,
+    pub(crate) cached_tools_json: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
+}
+
+/// Insertable payload for creating a new row in `mcp_servers`.
+#[derive(Debug, Insertable)]
+#[diesel(table_name = mcp_servers)]
+pub(crate) struct NewMcpServerRow<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) command: &'a str,
+    pub(crate) args_json: &'a str,
+    pub(crate) cwd: Option<&'a str>,
+    pub(crate) env_json: &'a str,
+    pub(crate) timeout_secs: i32,
+    pub(crate) enabled: bool,
+    pub(crate) cached_tools_json: Option<&'a str>,
+    pub(crate) created_at: i64,
+    pub(crate) updated_at: i64,
 }
 
 /// Database row for the `conversations` table.

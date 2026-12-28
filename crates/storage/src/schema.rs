@@ -53,6 +53,23 @@ diesel::table! {
 }
 
 diesel::table! {
+    mcp_servers (id) {
+        id -> Text,
+        name -> Text,
+        command -> Text,
+        args_json -> Text,
+        cwd -> Nullable<Text>,
+        env_json -> Text,
+        timeout_secs -> Integer,
+        enabled -> Bool,
+        cached_tools_json -> Nullable<Text>,
+        created_at -> BigInt,
+        updated_at -> BigInt,
+        deleted_at -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
     messages (id) {
         id -> BigInt,
         conversation_id -> Text,
@@ -111,6 +128,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     attachments,
     conversations,
     local_weights,
+    mcp_servers,
     messages,
     prompt_presets,
     settings

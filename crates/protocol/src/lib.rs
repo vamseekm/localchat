@@ -2,10 +2,12 @@
 //! `inference`, `research`, `tools`, `sandbox`) and its browser client.
 //!
 //! Exports JSON DTOs for attachments, chat, health, weights, research, settings, conversation,
-//! tools, sandbox, and OpenAI-compatible endpoints, plus the [`sse`] line-parsing module.
+//! tools, sandbox, local MCP servers, and OpenAI-compatible endpoints, plus the [`sse`]
+//! line-parsing module.
 
 mod attachments;
 mod chat;
+mod mcp;
 mod openai;
 mod research;
 mod sandbox;
@@ -27,6 +29,14 @@ pub use attachments::{
 pub use chat::{
     ChatMessage, ChatRequest, ContextUsage, EngineStatus, HealthResponse, Role, StreamEvent,
     WeightHealthResponse,
+};
+pub use mcp::{
+    CreateMcpServerRequest, MCP_CALL_CLOSE_TAG, MCP_CALL_OPEN_TAG, MCP_DEFAULT_TIMEOUT_SECS,
+    MCP_MAX_ACTIVE_TOOLS, MCP_MAX_ARG_BYTES, MCP_MAX_ARGS, MCP_MAX_COMMAND_BYTES,
+    MCP_MAX_CWD_BYTES, MCP_MAX_ENV_VALUE_BYTES, MCP_MAX_ENV_VARS, MCP_MAX_SERVERS,
+    MCP_MAX_TIMEOUT_SECS, MCP_MIN_TIMEOUT_SECS, MCP_SERVER_NAME_MAX_CHARS, McpCallRecord,
+    McpCallStatus, McpEnvPatch, McpServerStatus, McpServerView, McpToolInfo, ToolActivityStatus,
+    UpdateMcpServerRequest,
 };
 pub use openai::{
     OPENAI_MAX_STOP_SEQUENCES, OpenAiAssistantMessage, OpenAiChatChoice, OpenAiChatChunkChoice,

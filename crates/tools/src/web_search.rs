@@ -54,7 +54,7 @@ impl Tool for WebSearchTool {
     }
 
     /// Returns [`WEB_SEARCH_TOOL_NAME`] (`"web_search"`).
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         WEB_SEARCH_TOOL_NAME
     }
 

@@ -14,8 +14,8 @@ use protocol::{
     WEB_SEARCH_TOOL_NAME, WeightsResponse,
 };
 use sandbox::{SandboxFile, SandboxRunner};
-use storage::Storage;
-use tools::ToolRegistry;
+use storage::{Storage, StoredMcpServer};
+use tools::{McpManager, McpServerConfig, ToolRegistry};
 use weights::{WeightError, WeightStore};
 
 use crate::http_error::ApiError;
@@ -29,6 +29,7 @@ pub(crate) struct AppState {
     pub(crate) weights: Arc<WeightStore>,
     pub(crate) storage: Arc<Storage>,
     pub(crate) tools: Arc<ToolRegistry>,
+    pub(crate) mcp: Arc<McpManager>,
     pub(crate) sandbox: Arc<dyn SandboxRunner>,
     pub(crate) listen_addr: SocketAddr,
 }
@@ -175,10 +176,12 @@ impl AppState {
             enabled_tools.push(PYTHON_TOOL_NAME);
         }
         let engine = Arc::clone(&self.engine);
+        let extra_tools = self.mcp.active_tools();
         let inner: ChatEventStream = Box::pin(self.tools.run_chat(
             messages,
             params,
             &enabled_tools,
+            extra_tools,
             sandbox_files,
             move |msgs, p| engine.stream_chat(msgs, p),
         )?);
@@ -186,6 +189,24 @@ impl AppState {
             inner,
             guard: Some(guard),
         }))
+    }
+}
+
+/// Converts a persisted [`StoredMcpServer`] into the runtime [`McpServerConfig`] used by
+/// [`McpManager`].
+pub(crate) fn to_mcp_config(stored: &StoredMcpServer) -> McpServerConfig {
+    McpServerConfig {
+        id: stored.id.clone(),
+        name: stored.name.clone(),
+        command: stored.command.clone(),
+        args: stored.args.clone(),
+        cwd: stored.cwd.clone(),
+        env: stored.env.clone(),
+        timeout_secs: stored.timeout_secs,
+        enabled: stored.enabled,
+        cached_tools: stored.cached_tools.clone(),
+        created_at: stored.created_at,
+        updated_at: stored.updated_at,
     }
 }
 

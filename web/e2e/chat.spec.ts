@@ -271,12 +271,16 @@ test('Web toggle defaults on, persists changes, and reply renders cited sources'
   });
 
   await page.goto(`/chat/${chat.id}`);
-  const webBtn = page.getByRole('button', { name: 'Web', exact: true });
-  await expect(webBtn).toHaveAttribute('aria-pressed', 'true');
-  await webBtn.click();
-  await expect(webBtn).toHaveAttribute('aria-pressed', 'false');
-  await webBtn.click();
-  await expect(webBtn).toHaveAttribute('aria-pressed', 'true');
+  const toolsTrigger = page.getByRole('button', { name: 'Tools', exact: true });
+  await toolsTrigger.click();
+  const toolsMenu = page.getByRole('menu', { name: 'Tools' });
+  const webItem = toolsMenu.getByRole('menuitemcheckbox', { name: 'Web search' });
+  await expect(webItem).toHaveAttribute('aria-checked', 'true');
+  await webItem.click();
+  await expect(webItem).toHaveAttribute('aria-checked', 'false');
+  await webItem.click();
+  await expect(webItem).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('Escape');
 
   await page.getByRole('textbox', { name: 'Message' }).fill('What is Rust?');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
@@ -285,7 +289,11 @@ test('Web toggle defaults on, persists changes, and reply renders cited sources'
   await expect(sourceLink).toHaveAttribute('href', 'https://doc.rust-lang.org');
 
   await page.reload();
-  await expect(page.getByRole('button', { name: 'Web', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: 'Tools', exact: true }).click();
+  await expect(
+    page.getByRole('menu', { name: 'Tools' }).getByRole('menuitemcheckbox', { name: 'Web search' })
+  ).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('Escape');
   await expect(page.getByRole('link', { name: /Rust Docs/ })).toBeVisible();
 });
 

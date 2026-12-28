@@ -5,7 +5,7 @@ use std::sync::Arc;
 use inference::InferenceEngine;
 use sandbox::SandboxRunner;
 use storage::Storage;
-use tools::ToolRegistry;
+use tools::{McpManager, ToolRegistry};
 use weights::WeightStore;
 
 /// Storage backend selected for [`ApiConfig`].
@@ -24,6 +24,7 @@ pub struct ApiConfig {
     pub(crate) weights: Option<Arc<WeightStore>>,
     pub(crate) engine: Option<Arc<dyn InferenceEngine>>,
     pub(crate) tools: Option<Arc<ToolRegistry>>,
+    pub(crate) mcp: Option<Arc<McpManager>>,
     pub(crate) sandbox: Option<Arc<dyn SandboxRunner>>,
     pub(crate) storage_source: StorageSource,
     pub(crate) listen_addr: SocketAddr,
@@ -37,6 +38,7 @@ impl Default for ApiConfig {
             weights: None,
             engine: None,
             tools: None,
+            mcp: None,
             sandbox: None,
             storage_source: StorageSource::default(),
             listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
@@ -95,6 +97,12 @@ impl ApiConfig {
     /// [`ToolRegistry::with_default_tools`].
     pub fn with_tools(mut self, tools: Arc<ToolRegistry>) -> Self {
         self.tools = Some(tools);
+        self
+    }
+
+    /// Supplies a custom [`McpManager`] instead of constructing [`McpManager::new`].
+    pub fn with_mcp(mut self, mcp: Arc<McpManager>) -> Self {
+        self.mcp = Some(mcp);
         self
     }
 

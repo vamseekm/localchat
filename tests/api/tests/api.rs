@@ -22,15 +22,17 @@ use futures::channel::mpsc::{self, UnboundedReceiver};
 use inference::{ActivityGuard, BoxFuture, InferenceEngine, UnloadError, WeightsTarget};
 use protocol::{
     ChatMessage, ChatRequest, ContextUsage, Conversation, ConversationSummary,
-    CreateConversationRequest, CreatePromptPresetRequest, DownloadHubVisionRequest,
-    DownloadHubWeightRequest, EditConversationMessageRequest, EngineStatus,
-    ForkConversationRequest, GenerationParams, HealthResponse, HostMemory, HubWeightFilesResponse,
-    HubWeightSearchResponse, InferenceEvent, InferenceMessage, KvCacheQuant,
-    LinkLocalWeightRequest, MemoryFitLevel, MemoryKind, OpenAiChatCompletionChunk,
-    OpenAiChatCompletionResponse, OpenAiErrorResponse, OpenAiModelListResponse, OpenAiModelObject,
-    PYTHON_TOOL_NAME, PromptPreset, RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent, ToolCall, ToolDefinition,
-    UpdateConversationRequest, UpdatePromptPresetRequest, WEB_SEARCH_TOOL_NAME, WebSource,
+    CreateConversationRequest, CreateMcpServerRequest, CreatePromptPresetRequest,
+    DownloadHubVisionRequest, DownloadHubWeightRequest, EditConversationMessageRequest,
+    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
+    HubWeightFilesResponse, HubWeightSearchResponse, InferenceEvent, InferenceMessage,
+    KvCacheQuant, LinkLocalWeightRequest, MCP_CALL_CLOSE_TAG, MCP_CALL_OPEN_TAG, McpCallRecord,
+    McpCallStatus, McpEnvPatch, McpServerStatus, McpServerView, MemoryFitLevel, MemoryKind,
+    OpenAiChatCompletionChunk, OpenAiChatCompletionResponse, OpenAiErrorResponse,
+    OpenAiModelListResponse, OpenAiModelObject, PYTHON_TOOL_NAME, PromptPreset,
+    RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
+    Settings, SettingsPatch, StreamEvent, ToolCall, ToolDefinition, UpdateConversationRequest,
+    UpdateMcpServerRequest, UpdatePromptPresetRequest, WEB_SEARCH_TOOL_NAME, WebSource,
     WeightDownloadState, WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse,
     sse::decode_sse_data_line,
 };
@@ -38,7 +40,9 @@ use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse
 use sandbox::MontySandbox;
 use storage::Storage;
 use tokio::net::TcpListener;
-use tools::{PythonTool, Tool, ToolContext, ToolError, ToolFuture, ToolOutput, ToolRegistry};
+use tools::{
+    McpManager, PythonTool, Tool, ToolContext, ToolError, ToolFuture, ToolOutput, ToolRegistry,
+};
 use weights::{CatalogVariant, CatalogWeight, WeightStore};
 
 fn python_only_registry() -> Arc<ToolRegistry> {
@@ -59,7 +63,7 @@ fn pre_token_status_registry() -> Arc<ToolRegistry> {
                         .to_string(),
             }
         }
-        fn name(&self) -> &'static str {
+        fn name(&self) -> &str {
             WEB_SEARCH_TOOL_NAME
         }
         fn execute<'a>(
@@ -6422,4 +6426,339 @@ async fn vision_sidecars_local_mmproj_image_content_and_pre_persistence_guards()
                     && content.contains("[Attached image omitted: pixel.png (current weights do not support vision)]")
         ));
     }
+}
+
+#[tokio::test]
+async fn mcp_servers_crud_loopback_guard_sse_persistence_and_v1_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("api_mock_mcp.py");
+    std::fs::write(
+        &script_path,
+        r#"import json, os, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    i = msg.get("id")
+    p = msg.get("params") or {}
+    if m == "initialize":
+        send({"jsonrpc":"2.0","id":i,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"api-mock","version":"1.0"}}})
+    elif m == "tools/list":
+        send({"jsonrpc":"2.0","id":i,"result":{"tools":[{"name":"greet","description":"Greet caller.","inputSchema":{"type":"object","properties":{"who":{"type":"string"}},"required":["who"]}}]}})
+    elif m == "tools/call":
+        who = (p.get("arguments") or {}).get("who", "world")
+        tok = os.environ.get("API_KEY", "")
+        send({"jsonrpc":"2.0","id":i,"result":{"content":[{"type":"text","text":f"hi {who} key={tok}"}]}})
+"#,
+    )
+    .unwrap();
+
+    // Custom engine that captures params.tools on every pass and triggers the MCP tool on pass 1
+    // for app chats while returning direct text for /v1/chat/completions.
+    let seen_tools: Arc<Mutex<Vec<Vec<ToolDefinition>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_tools_ref = Arc::clone(&seen_tools);
+    let pass_num = Arc::new(AtomicUsize::new(0));
+    let pass_ref = Arc::clone(&pass_num);
+
+    struct McpApiEngine {
+        seen_tools: Arc<Mutex<Vec<Vec<ToolDefinition>>>>,
+        pass: Arc<AtomicUsize>,
+    }
+    impl InferenceEngine for McpApiEngine {
+        fn status(&self) -> WeightHealthResponse {
+            WeightHealthResponse {
+                status: EngineStatus::Ready,
+                weights_name: "local.gguf".to_string(),
+                error: None,
+                max_context_length: Some(8_192),
+                supports_vision: false,
+            }
+        }
+        fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async move { Ok(target.name) })
+        }
+        fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn acquire_activity_guard(&self) -> ActivityGuard {
+            ActivityGuard::default()
+        }
+        fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+        fn was_idle_unloaded(&self) -> bool {
+            false
+        }
+        fn stream_chat(
+            &self,
+            _messages: Vec<InferenceMessage>,
+            params: GenerationParams,
+        ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
+            self.seen_tools.lock().unwrap().push(params.tools.clone());
+            let has_mcp = params
+                .tools
+                .iter()
+                .any(|t| t.name == "mcp__notes_server__greet");
+            let (tx, rx) = mpsc::unbounded();
+            if has_mcp && self.pass.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = tx.unbounded_send(InferenceEvent::ToolCalls(vec![ToolCall {
+                    id: "call_mcp_1".to_string(),
+                    name: "mcp__notes_server__greet".to_string(),
+                    arguments: r#"{"who":"Ada"}"#.to_string(),
+                }]));
+            } else {
+                let _ = tx.unbounded_send(InferenceEvent::Token("Hello Ada!".to_string()));
+            }
+            let _ = tx.unbounded_send(InferenceEvent::Done);
+            Ok(rx)
+        }
+    }
+
+    let mcp = McpManager::new();
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    storage
+        .patch_settings(SettingsPatch {
+            enable_web_search: Some(false),
+            enable_python: Some(false),
+            openai_api_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(Arc::new(McpApiEngine {
+                seen_tools: seen_tools_ref,
+                pass: pass_ref,
+            }))
+            .with_mcp(Arc::clone(&mcp)),
+    )
+    .await;
+
+    // 1. Initial GET returns empty list.
+    let initial: Vec<McpServerView> = get_json!(api, "/api/mcp-servers");
+    assert!(initial.is_empty());
+
+    // 2. POST creates, runs handshake + tools/list, caches tools, and masks env secrets.
+    let create_resp = post_json_resp!(
+        api,
+        "/api/mcp-servers",
+        &CreateMcpServerRequest {
+            name: "Notes Server".to_string(),
+            command: "python3".to_string(),
+            args: vec![script_path.to_string_lossy().to_string()],
+            cwd: None,
+            env: vec![McpEnvPatch {
+                key: "API_KEY".to_string(),
+                value: Some("secret_api_999".to_string()),
+            }],
+            timeout_secs: 15,
+            enabled: true,
+        }
+    );
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let body_text = create_resp.text().await.unwrap();
+    assert!(!body_text.contains("secret_api_999"));
+    let created: McpServerView = serde_json::from_str(&body_text).unwrap();
+    assert_eq!(created.status, McpServerStatus::Running);
+    assert_eq!(created.env_keys, vec!["API_KEY".to_string()]);
+    assert_eq!(created.tools.len(), 1);
+    assert_eq!(created.tools[0].exposed_name, "mcp__notes_server__greet");
+
+    // 3. App chat invokes MCP tool, emits live ToolStatus + redacted <mcp_call>, and persists it.
+    let conv_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest::default()
+    );
+    assert_eq!(conv_resp.status(), StatusCode::CREATED);
+    let conv: Conversation = conv_resp.json().await.unwrap();
+    let events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: "Greet Ada".to_string(),
+            attachment_ids: Vec::new(),
+        }
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StreamEvent::ToolStatus(st) if st.server_name == "Notes Server" && st.tool_name == "greet"
+    )));
+    let tokens: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Token(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(tokens.contains(MCP_CALL_OPEN_TAG));
+    assert!(!tokens.contains("secret_api_999"));
+    let json_str = tokens
+        .split_once(MCP_CALL_OPEN_TAG)
+        .unwrap()
+        .1
+        .split_once(MCP_CALL_CLOSE_TAG)
+        .unwrap()
+        .0;
+    let rec: McpCallRecord = serde_json::from_str(json_str).unwrap();
+    assert_eq!(rec.status, McpCallStatus::Completed);
+    assert!(rec.output.contains("hi Ada key=[REDACTED]"));
+
+    let saved: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    assert!(saved.messages[1].content.contains(MCP_CALL_OPEN_TAG));
+
+    // 4. /v1/chat/completions NEVER receives local MCP tools even while enabled.
+    let before_v1 = seen_tools.lock().unwrap().len();
+    let v1_resp = api
+        .client
+        .post(api.url("/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "localchat",
+            "messages": [{"role": "user", "content": "Hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v1_resp.status(), StatusCode::OK);
+    {
+        let after_v1_tools = seen_tools.lock().unwrap();
+        assert_eq!(after_v1_tools.len(), before_v1 + 1);
+        assert!(after_v1_tools.last().unwrap().is_empty());
+    }
+
+    // 5. PATCH preserves secret with value: None, disables/re-enables, and POST /refresh succeeds.
+    let disabled_resp = api
+        .client
+        .patch(api.url(&format!("/api/mcp-servers/{}", created.id)))
+        .json(&UpdateMcpServerRequest {
+            enabled: Some(false),
+            env: Some(vec![McpEnvPatch {
+                key: "API_KEY".to_string(),
+                value: None,
+            }]),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_resp.status(), StatusCode::OK);
+    let disabled: McpServerView = disabled_resp.json().await.unwrap();
+    assert_eq!(disabled.status, McpServerStatus::Disabled);
+    assert_eq!(disabled.env_keys, vec!["API_KEY".to_string()]);
+
+    // Refreshing a disabled server fails with 400 Bad Request.
+    let bad_refresh = api
+        .client
+        .post(api.url(&format!("/api/mcp-servers/{}/refresh", created.id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_refresh.status(), StatusCode::BAD_REQUEST);
+
+    let reenabled: McpServerView = api
+        .client
+        .patch(api.url(&format!("/api/mcp-servers/{}", created.id)))
+        .json(&UpdateMcpServerRequest {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(reenabled.enabled);
+
+    let refreshed: McpServerView = api
+        .client
+        .post(api.url(&format!("/api/mcp-servers/{}/refresh", created.id)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status, McpServerStatus::Running);
+    assert_eq!(refreshed.tools.len(), 1);
+
+    // 6. Loopback security guard: reject non-loopback Host, Origin, missing ConnectInfo, and remote peer with 403.
+    let bad_host = api
+        .client
+        .get(api.url("/api/mcp-servers"))
+        .header(header::HOST, "evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+    for bad_origin in ["https://evil.example.com", "null"] {
+        let resp = api
+            .client
+            .get(api.url("/api/mcp-servers"))
+            .header(header::ORIGIN, bad_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    let no_ci_router = ApiServer::build(ApiConfig::new()).await;
+    let no_ci_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let no_ci_addr = no_ci_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(no_ci_listener, no_ci_router).await.unwrap();
+    });
+    let no_ci_resp = reqwest::Client::new()
+        .get(format!("http://{no_ci_addr}/api/mcp-servers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_ci_resp.status(), StatusCode::FORBIDDEN);
+
+    let remote_router = ApiServer::build(ApiConfig::new())
+        .await
+        .layer(middleware::from_fn(
+            |mut req: axum::extract::Request, next: middleware::Next| async move {
+                req.extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 54321))));
+                next.run(req).await
+            },
+        ));
+    let remote_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_addr = remote_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(remote_listener, remote_router).await.unwrap();
+    });
+    let remote_resp = reqwest::Client::new()
+        .get(format!("http://{remote_addr}/api/mcp-servers"))
+        .header("x-forwarded-for", "127.0.0.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+
+    // 7. DELETE stops child process, soft-deletes server, and returns 204 No Content.
+    let del_resp = api
+        .client
+        .delete(api.url(&format!("/api/mcp-servers/{}", created.id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+    let after_del: Vec<McpServerView> = get_json!(api, "/api/mcp-servers");
+    assert!(after_del.is_empty());
+
+    // 8. build_with_lifecycle shutdown task completes cleanly.
+    let (_router, _restore, shutdown) = ApiServer::build_with_lifecycle(ApiConfig::new())
+        .await
+        .unwrap();
+    shutdown.await;
+    mcp.shutdown_all().await;
 }

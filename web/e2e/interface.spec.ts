@@ -687,11 +687,15 @@ test('Chat supports Python toggle, collapsible Python runs, and manual Python Ru
 
   await page.goto('/chat/c1');
 
-  // Python toggle starts active and persists when clicked.
-  const pythonToggle = page.getByRole('button', { name: 'Python', exact: true });
-  await expect(pythonToggle).toHaveAttribute('aria-pressed', 'true');
+  // Python toggle starts active inside the Tools popover and persists when clicked.
+  await page.getByRole('button', { name: 'Tools', exact: true }).click();
+  const pythonToggle = page
+    .getByRole('menu', { name: 'Tools' })
+    .getByRole('menuitemcheckbox', { name: 'Python' });
+  await expect(pythonToggle).toHaveAttribute('aria-checked', 'true');
   await pythonToggle.click();
-  await expect(pythonToggle).toHaveAttribute('aria-pressed', 'false');
+  await expect(pythonToggle).toHaveAttribute('aria-checked', 'false');
+  await page.keyboard.press('Escape');
 
   // Automatic <python_run> disclosure starts collapsed with concise preview and expands cleanly.
   const pythonDisclosure = page.getByRole('button', { name: /Python\s+28640\.89/ });
@@ -1711,7 +1715,7 @@ test('Local file attachments support picker, drop, paste, previews, edit, sandbo
     }
   ]);
 
-  // 8. Narrow 390x844 layout: paperclip + Think + Web + Python + Prompt stay on ONE row with zero overflow.
+  // 8. Narrow 390x844 layout: paperclip + Think + Tools + Prompt stay on ONE row with zero overflow.
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.locator('.mobile-bar')).toBeVisible();
   await expect(attachBtn).toBeVisible();
@@ -1719,8 +1723,7 @@ test('Local file attachments support picker, drop, paste, previews, edit, sandbo
   const rowBoxes = await Promise.all([
     attachBtn.boundingBox(),
     page.getByRole('button', { name: 'Think', exact: true }).boundingBox(),
-    page.getByRole('button', { name: 'Web', exact: true }).boundingBox(),
-    page.getByRole('button', { name: 'Python', exact: true }).boundingBox(),
+    page.getByRole('button', { name: 'Tools', exact: true }).boundingBox(),
     page.locator('.prompt-trigger').boundingBox()
   ]);
   for (const box of rowBoxes) {
@@ -1804,12 +1807,13 @@ test('Settings Local API card follows Variation A across desktop and narrow view
   await page.setViewportSize({ width: 1280, height: 860 });
   await page.goto('/settings');
 
-  // 1. Card sits directly between Prompt presets and Storage and starts Off with only one toggle row.
+  // 1. Card sits directly between MCP servers and Storage and starts Off with only one toggle row.
   await expect(page.locator('.page > section h2, .page > form h2')).toHaveText([
     'Weights',
     'Context',
     'Generation',
     'Prompt presets',
+    'MCP servers',
     'Local API',
     'Storage'
   ]);
@@ -2352,6 +2356,313 @@ test('Chat Option 1 stages 56x56 image tiles, opens lightbox with focus restore,
   await expect(page.locator('.user')).toHaveCount(1);
 
   // 5. Narrow 390x844 layout stays clean with zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+});
+
+test('Settings MCP servers card, Chat Tools menu, and inline MCP call disclosures follow Option A across desktop and narrow views', async ({ page }) => {
+  type MockMcpServer = {
+    id: string;
+    name: string;
+    command: string;
+    args: string[];
+    cwd: string | null;
+    env_keys: string[];
+    timeout_secs: number;
+    enabled: boolean;
+    status: string;
+    tools: { name: string; exposed_name: string; description: string; parameters_json: string }[];
+    truncated_tools: number;
+    last_error: string | null;
+    created_at: number;
+    updated_at: number;
+  };
+
+  let servers: MockMcpServer[] = [
+    {
+      id: 'mcp--fs',
+      name: 'Filesystem',
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp'],
+      cwd: '/tmp',
+      env_keys: ['FS_TOKEN'],
+      timeout_secs: 30,
+      enabled: true,
+      status: 'running',
+      tools: [
+        {
+          name: 'read_file',
+          exposed_name: 'mcp__filesystem__read_file',
+          description: 'Read UTF-8 text from a local file.',
+          parameters_json: '{"type":"object","properties":{"path":{"type":"string"}}}'
+        },
+        {
+          name: 'list_directory',
+          exposed_name: 'mcp__filesystem__list_directory',
+          description: 'List files inside a folder.',
+          parameters_json: '{"type":"object","properties":{"path":{"type":"string"}}}'
+        }
+      ],
+      truncated_tools: 0,
+      last_error: null,
+      created_at: 1,
+      updated_at: 1
+    }
+  ];
+  const patchLog: { id: string; body: Record<string, unknown> }[] = [];
+  let refreshCount = 0;
+
+  const mcpCallOk = {
+    server_name: 'Filesystem',
+    tool_name: 'read_file',
+    arguments_json: '{"path":"notes.md"}',
+    status: 'completed',
+    output: 'Project roadmap Q1\nShipped local MCP support.',
+    duration_ms: 19,
+    truncated: false
+  };
+  const mcpCallErr = {
+    server_name: 'Filesystem',
+    tool_name: 'read_file',
+    arguments_json: '{"path":"missing.md"}',
+    status: 'failed',
+    output: 'ENOENT: no such file missing.md',
+    duration_ms: 8,
+    truncated: false
+  };
+  const chat = {
+    id: 'mcp-chat',
+    title: 'Check roadmap notes',
+    updated_at: Date.now(),
+    messages: [
+      { id: 1, role: 'user', content: 'Summarize notes.md' },
+      {
+        id: 2,
+        role: 'assistant',
+        content: [
+          `<mcp_call>${JSON.stringify(mcpCallOk)}</mcp_call>`,
+          `<mcp_call>${JSON.stringify(mcpCallErr)}</mcp_call>`,
+          'The roadmap confirms local MCP support shipped.'
+        ].join('\n')
+      }
+    ]
+  };
+  let settings = {
+    active_conversation_id: chat.id,
+    active_weight_id: null,
+    auto_load_last_weights: true,
+    idle_unload_minutes: null,
+    context_length: 8192,
+    max_output_tokens: 4096,
+    kv_cache_quant: 'f16',
+    enable_thinking: true,
+    enable_web_search: true,
+    enable_python: true,
+    openai_api_enabled: false,
+    openai_api_require_key: false,
+    temperature: 0.7,
+    top_p: 0.9,
+    system_prompt: null,
+    storage_path: '/tmp/localchat.db'
+  };
+
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/api/settings') {
+      if (req.method() === 'PATCH') settings = { ...settings, ...req.postDataJSON() };
+      return route.fulfill({ json: settings });
+    }
+    if (path === '/api/settings/selection-tickets') return route.fulfill({ json: 1 });
+    if (path === '/api/prompt-presets') return route.fulfill({ json: [] });
+    if (path === '/api/weights') return route.fulfill({ json: { weights: [] } });
+    if (path === '/api/weights/status') {
+      return route.fulfill({ json: { status: 'ready', weights_name: 'Qwen3 8B · Q4_K_M' } });
+    }
+    if (path === '/api/conversations') return route.fulfill({ json: [chat] });
+    if (path === `/api/conversations/${chat.id}`) return route.fulfill({ json: chat });
+    if (path === '/api/mcp-servers' && req.method() === 'GET') {
+      return route.fulfill({ json: servers });
+    }
+    if (path === '/api/mcp-servers' && req.method() === 'POST') {
+      const body = req.postDataJSON();
+      const created: MockMcpServer = {
+        id: 'mcp--created',
+        name: body.name,
+        command: body.command,
+        args: body.args ?? [],
+        cwd: body.cwd ?? null,
+        env_keys: (body.env ?? []).map((e: { key: string }) => e.key),
+        timeout_secs: body.timeout_secs ?? 30,
+        enabled: body.enabled ?? true,
+        status: 'running',
+        tools: [
+          {
+            name: 'query',
+            exposed_name: 'mcp__sqlite__query',
+            description: 'Run a read-only SQL query.',
+            parameters_json: '{"type":"object"}'
+          }
+        ],
+        truncated_tools: 0,
+        last_error: null,
+        created_at: 2,
+        updated_at: 2
+      };
+      servers = [...servers, created];
+      return route.fulfill({ status: 201, json: created });
+    }
+    const refreshMatch = path.match(/^\/api\/mcp-servers\/([^/]+)\/refresh$/);
+    if (refreshMatch && req.method() === 'POST') {
+      refreshCount += 1;
+      const target = servers.find(s => s.id === refreshMatch[1])!;
+      return route.fulfill({ json: target });
+    }
+    const idMatch = path.match(/^\/api\/mcp-servers\/([^/]+)$/);
+    if (idMatch && req.method() === 'PATCH') {
+      const id = idMatch[1];
+      const body = req.postDataJSON();
+      patchLog.push({ id, body });
+      servers = servers.map(s => {
+        if (s.id !== id) return s;
+        const nextEnabled = typeof body.enabled === 'boolean' ? body.enabled : s.enabled;
+        const nextEnvKeys = Array.isArray(body.env)
+          ? body.env.map((e: { key: string }) => e.key)
+          : s.env_keys;
+        return {
+          ...s,
+          name: body.name ?? s.name,
+          command: body.command ?? s.command,
+          args: body.args ?? s.args,
+          cwd: body.cwd === undefined ? s.cwd : body.cwd,
+          env_keys: nextEnvKeys,
+          timeout_secs: body.timeout_secs ?? s.timeout_secs,
+          enabled: nextEnabled,
+          status: nextEnabled ? 'running' : 'disabled'
+        };
+      });
+      return route.fulfill({ json: servers.find(s => s.id === id) });
+    }
+    if (idMatch && req.method() === 'DELETE') {
+      servers = servers.filter(s => s.id !== idMatch[1]);
+      return route.fulfill({ status: 204, body: '' });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  // 1. Settings desktop: MCP servers card sits between Prompt presets and Local API.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/settings');
+  await expect(page.locator('.page > section h2, .page > form h2')).toHaveText([
+    'Weights',
+    'Context',
+    'Generation',
+    'Prompt presets',
+    'MCP servers',
+    'Local API',
+    'Storage'
+  ]);
+
+  const mcpCard = page.getByRole('region', { name: 'MCP servers' });
+  await expect(mcpCard).toContainText('Filesystem');
+  await expect(mcpCard).toContainText('npx · 2 tools');
+
+  // Toggle enabled switch immediately without disturbing an unsaved Generation edit.
+  await page.getByRole('button', { name: 'Increase Temperature' }).click();
+  await expect(page.getByRole('status', { name: 'Temperature' })).toHaveText('0.80');
+  const fsSwitch = mcpCard.getByRole('switch', { name: 'Enable Filesystem' });
+  await expect(fsSwitch).toHaveAttribute('aria-checked', 'true');
+  await fsSwitch.click();
+  await expect(fsSwitch).toHaveAttribute('aria-checked', 'false');
+  await fsSwitch.click();
+  await expect(fsSwitch).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByRole('status', { name: 'Temperature' })).toHaveText('0.80');
+
+  // Expand existing server: verify masked secret preserved on save and Discovered tools count matches rows.
+  await mcpCard.getByRole('button', { name: /Filesystem/ }).first().click();
+  await expect(mcpCard.getByRole('list', { name: 'Discovered tools' }).getByRole('listitem')).toHaveCount(2);
+  await mcpCard.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect.poll(() => refreshCount).toBe(1);
+  await mcpCard.getByRole('group', { name: 'Timeout' }).getByRole('button', { name: '60s', exact: true }).click();
+  await mcpCard.getByRole('button', { name: 'Save', exact: true }).click();
+  expect(patchLog.at(-1)).toEqual({
+    id: 'mcp--fs',
+    body: {
+      name: 'Filesystem',
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp'],
+      cwd: '/tmp',
+      env: [{ key: 'FS_TOKEN' }],
+      timeout_secs: 60
+    }
+  });
+
+  // Add server by pasting standard mcpServers JSON snippet into Command -> auto-fills all fields.
+  await mcpCard.getByRole('button', { name: '+ Add server' }).click();
+  const cmdInput = mcpCard.getByRole('textbox', { name: 'Command' });
+  const snippet = JSON.stringify({
+    mcpServers: {
+      SQLite: {
+        command: 'uvx',
+        args: ['mcp-server-sqlite', '--db-path', '/tmp/data.db'],
+        env: { DB_KEY: 'secret-val' }
+      }
+    }
+  });
+  await cmdInput.evaluate((el, text) => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+  }, snippet);
+  await expect(mcpCard.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('SQLite');
+  await expect(cmdInput).toHaveValue('uvx');
+  await expect(mcpCard.getByRole('textbox', { name: 'Arguments' })).toHaveValue('mcp-server-sqlite --db-path /tmp/data.db');
+  await mcpCard.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(mcpCard).toContainText('SQLite');
+
+  // Narrow Settings (390px): expanded editor has zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mcpCard.getByRole('button', { name: /Filesystem/ }).first().click();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+
+  // 2. Chat desktop: unified Tools menu lists built-ins + MCP servers + Manage link, and replies
+  // render collapsed/expandable <mcp_call> disclosures.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`/chat/${chat.id}`);
+
+  const toolsTrigger = page.getByRole('button', { name: 'Tools', exact: true });
+  await toolsTrigger.click();
+  const toolsMenu = page.getByRole('menu', { name: 'Tools' });
+  await expect(toolsMenu).toBeVisible();
+  await expect(toolsMenu.getByRole('menuitemcheckbox', { name: 'Web search' })).toHaveAttribute('aria-checked', 'true');
+  await expect(toolsMenu.getByRole('menuitemcheckbox', { name: 'Python' })).toHaveAttribute('aria-checked', 'true');
+  const fsItem = toolsMenu.getByRole('menuitemcheckbox', { name: /Filesystem/ });
+  await expect(fsItem).toContainText('2 tools');
+  await expect(fsItem).toHaveAttribute('aria-checked', 'true');
+  await fsItem.click();
+  await expect(fsItem).toHaveAttribute('aria-checked', 'false');
+  await expect(toolsMenu.getByRole('link', { name: 'Manage MCP servers' })).toHaveAttribute('href', '/settings#mcp');
+
+  // Opening Prompt closes Tools; Escape closes Prompt and returns focus to composer.
+  await page.locator('.prompt-trigger').click();
+  await expect(toolsMenu).toHaveCount(0);
+  await expect(page.getByRole('menu', { name: 'Conversation prompt' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+
+  // Collapsed <mcp_call> disclosures expand to pretty Arguments + Output (plain & [role="alert"]).
+  const okDisclosure = page.getByRole('button', { name: /Filesystem · read_file\s+Project roadmap Q1/ });
+  await expect(okDisclosure).toHaveAttribute('aria-expanded', 'false');
+  await okDisclosure.click();
+  await expect(okDisclosure).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.auto-body pre code')).toContainText('"path": "notes.md"');
+  await expect(page.locator('.auto-body .mcp-output-plain').first()).toContainText('Shipped local MCP support.');
+
+  const errDisclosure = page.getByRole('button', { name: /Filesystem · read_file\s+ENOENT/ });
+  await errDisclosure.click();
+  await expect(page.locator('.auto-body [role="alert"]')).toContainText('ENOENT: no such file missing.md');
+
+  // Narrow Chat (390px): zero horizontal overflow.
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
 });

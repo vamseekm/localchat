@@ -1,11 +1,26 @@
-// Browser reader for the localchat conversation stream, thinking tags, and Python run records.
+// Browser reader for the localchat conversation stream, thinking tags, Python runs, and MCP calls.
 const openTag = '<think>';
 const closeTag = '</think>';
 const pythonOpenTag = '<python_run>';
 const pythonCloseTag = '</python_run>';
+const mcpOpenTag = '<mcp_call>';
+const mcpCloseTag = '</mcp_call>';
 
 /**
  * @typedef {import('./sandbox.js').PythonRunRecord} PythonRunRecord
+ * @typedef {{
+ *   server_name: string;
+ *   tool_name: string;
+ *   arguments_json: string;
+ *   status: 'completed' | 'failed' | 'timed_out' | string;
+ *   output: string;
+ *   duration_ms: number;
+ *   truncated: boolean;
+ * }} McpCallRecord
+ * @typedef {{
+ *   server_name: string;
+ *   tool_name: string;
+ * }} ToolActivityStatus
  * @typedef {{
  *   prompt_tokens: number;
  *   output_tokens: number;
@@ -16,6 +31,7 @@ const pythonCloseTag = '</python_run>';
  * }} ContextUsage
  * @typedef {{ type: 'thinking'; text: string; open: boolean }
  *   | { type: 'python'; record: PythonRunRecord }
+ *   | { type: 'mcp'; record: McpCallRecord }
  *   | { type: 'answer'; text: string }} ReplySegment
  */
 
@@ -78,6 +94,61 @@ function parsePythonRecord(json) {
   }
 }
 
+/** Validate and parse one serialized McpCallRecord JSON payload.
+ * @param {string} json
+ * @returns {McpCallRecord | null} */
+function parseMcpRecord(json) {
+  try {
+    const value = JSON.parse(json);
+    if (!value || typeof value !== 'object') return null;
+    if (
+      typeof value.server_name !== 'string' ||
+      typeof value.tool_name !== 'string' ||
+      typeof value.status !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      server_name: value.server_name,
+      tool_name: value.tool_name,
+      arguments_json: typeof value.arguments_json === 'string' ? value.arguments_json : '{}',
+      status: value.status,
+      output: typeof value.output === 'string' ? value.output : '',
+      duration_ms: typeof value.duration_ms === 'number' ? value.duration_ms : 0,
+      truncated: Boolean(value.truncated)
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Format a single-line preview for a collapsed `<mcp_call>` disclosure row.
+ * @param {McpCallRecord} record
+ * @returns {string} */
+export function formatMcpPreview(record) {
+  const firstLine = record.output
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .find(Boolean);
+  if (firstLine) return firstLine;
+  if (record.status === 'timed_out') return 'Timed out';
+  if (record.status === 'failed') return 'Failed';
+  return '(no output)';
+}
+
+/** Pretty-print JSON arguments for an expanded `<mcp_call>` card, falling back to raw text.
+ * @param {string} argumentsJson
+ * @returns {string} */
+export function formatMcpArguments(argumentsJson) {
+  const trimmed = argumentsJson.trim();
+  if (!trimmed) return '{}';
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return trimmed;
+  }
+}
+
 /** Append visible answer text, merging adjacent answer segments cleanly.
  * @param {ReplySegment[]} segments
  * @param {string} text */
@@ -93,7 +164,7 @@ function pushAnswer(segments, text) {
   }
 }
 
-/** Split an assistant reply into ordered thinking, automatic Python run, and Markdown segments.
+/** Split an assistant reply into ordered thinking, Python run, MCP call, and Markdown segments.
  * @param {string} raw
  * @returns {{ segments: ReplySegment[]; answerText: string }} */
 export function parseReplySegments(raw) {
@@ -104,10 +175,12 @@ export function parseReplySegments(raw) {
   // Handle prompt-injected thinking where the model emits `</think>` without an opening `<think>`.
   const firstOpen = raw.indexOf(openTag);
   const firstPython = raw.indexOf(pythonOpenTag);
+  const firstMcp = raw.indexOf(mcpOpenTag);
   const firstClose = raw.indexOf(closeTag);
   const earliestOpen = Math.min(
     firstOpen < 0 ? Number.POSITIVE_INFINITY : firstOpen,
-    firstPython < 0 ? Number.POSITIVE_INFINITY : firstPython
+    firstPython < 0 ? Number.POSITIVE_INFINITY : firstPython,
+    firstMcp < 0 ? Number.POSITIVE_INFINITY : firstMcp
   );
   if (firstClose >= 0 && firstClose < earliestOpen) {
     const thought = raw.slice(0, firstClose).trim();
@@ -119,12 +192,16 @@ export function parseReplySegments(raw) {
   while (cursor < raw.length) {
     const nextThink = raw.indexOf(openTag, cursor);
     const nextPython = raw.indexOf(pythonOpenTag, cursor);
-    const hasThink = nextThink >= 0;
-    const hasPython = nextPython >= 0;
+    const nextMcp = raw.indexOf(mcpOpenTag, cursor);
+    const candidates = [
+      { kind: 'think', idx: nextThink },
+      { kind: 'python', idx: nextPython },
+      { kind: 'mcp', idx: nextMcp }
+    ].filter(c => c.idx >= 0);
 
-    if (!hasThink && !hasPython) {
+    if (candidates.length === 0) {
       const rest = raw.slice(cursor);
-      const { kept, matchedTag } = stripTrailingTagPrefix(rest, [openTag, pythonOpenTag]);
+      const { kept, matchedTag } = stripTrailingTagPrefix(rest, [openTag, pythonOpenTag, mcpOpenTag]);
       const cleaned = kept.replace(/^[\r\n]+/, '');
       if (cleaned.trim()) pushAnswer(segments, cleaned);
       if (matchedTag === openTag && !cleaned.trim()) {
@@ -133,12 +210,13 @@ export function parseReplySegments(raw) {
       break;
     }
 
-    const pickThink = hasThink && (!hasPython || nextThink < nextPython);
-    const tagStart = pickThink ? nextThink : nextPython;
+    candidates.sort((a, b) => a.idx - b.idx);
+    const picked = candidates[0];
+    const tagStart = picked.idx;
     const before = raw.slice(cursor, tagStart).replace(/[\r\n]+$/, '');
     if (before.trim()) pushAnswer(segments, before);
 
-    if (pickThink) {
+    if (picked.kind === 'think') {
       const bodyStart = tagStart + openTag.length;
       const closeIdx = raw.indexOf(closeTag, bodyStart);
       if (closeIdx < 0) {
@@ -150,13 +228,21 @@ export function parseReplySegments(raw) {
       if (thought) segments.push({ type: 'thinking', text: thought, open: false });
       cursor = closeIdx + closeTag.length;
       while (cursor < raw.length && (raw[cursor] === '\r' || raw[cursor] === '\n')) cursor++;
-    } else {
+    } else if (picked.kind === 'python') {
       const bodyStart = tagStart + pythonOpenTag.length;
       const closeIdx = raw.indexOf(pythonCloseTag, bodyStart);
       if (closeIdx < 0) break;
       const record = parsePythonRecord(raw.slice(bodyStart, closeIdx));
       if (record) segments.push({ type: 'python', record });
       cursor = closeIdx + pythonCloseTag.length;
+      while (cursor < raw.length && (raw[cursor] === '\r' || raw[cursor] === '\n')) cursor++;
+    } else {
+      const bodyStart = tagStart + mcpOpenTag.length;
+      const closeIdx = raw.indexOf(mcpCloseTag, bodyStart);
+      if (closeIdx < 0) break;
+      const record = parseMcpRecord(raw.slice(bodyStart, closeIdx));
+      if (record) segments.push({ type: 'mcp', record });
+      cursor = closeIdx + mcpCloseTag.length;
       while (cursor < raw.length && (raw[cursor] === '\r' || raw[cursor] === '\n')) cursor++;
     }
   }
@@ -191,12 +277,13 @@ export function parseReply(raw) {
   return { thinking: '', answer: open ? '' : raw, open };
 }
 
-/** Deliver token, research, and context events until done. Reject malformed or interrupted replies.
+/** Deliver token, research, tool-status, and context events until done. Reject malformed or interrupted replies.
  * @param {Response} response
  * @param {(token: string) => void} append
  * @param {(event: { type: 'status', status: { phase: string, detail: string } } | { type: 'sources', sources: { title: string, url: string, snippet?: string }[] }) => void} [onResearch]
- * @param {(usage: ContextUsage) => void} [onContext] */
-export async function readReply(response, append, onResearch, onContext) {
+ * @param {(usage: ContextUsage) => void} [onContext]
+ * @param {(status: ToolActivityStatus) => void} [onToolStatus] */
+export async function readReply(response, append, onResearch, onContext, onToolStatus) {
   if (!response.ok) throw new Error(await response.text() || response.statusText);
   if (!response.body) throw new Error('Missing reply stream.');
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -215,6 +302,15 @@ export async function readReply(response, append, onResearch, onContext) {
         if (event.type === 'error') throw new Error(event.data);
         if (event.type === 'research_status' && event.data && typeof event.data.phase === 'string') {
           onResearch?.({ type: 'status', status: event.data });
+          continue;
+        }
+        if (
+          event.type === 'tool_status' &&
+          event.data &&
+          typeof event.data.server_name === 'string' &&
+          typeof event.data.tool_name === 'string'
+        ) {
+          onToolStatus?.(event.data);
           continue;
         }
         if (event.type === 'sources' && Array.isArray(event.data)) {
