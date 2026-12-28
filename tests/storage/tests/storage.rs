@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use protocol::{
-    CreateConversationRequest, CreatePromptPresetRequest, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, Role,
-    SettingsPatch, UpdateConversationRequest, UpdatePromptPresetRequest, WebSource,
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, CreateConversationRequest, CreatePromptPresetRequest,
+    DEFAULT_CONTEXT_LENGTH, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+    KvCacheQuant, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, Role, SettingsPatch,
+    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource,
 };
 use storage::{NewLocalWeight, Storage, StorageError, UserMessageEdit};
 
@@ -23,6 +25,9 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
         assert!((initial.top_p - DEFAULT_TOP_P).abs() < 1e-6);
         assert!(initial.enable_thinking);
         assert!(initial.enable_python);
+        assert_eq!(initial.context_length, DEFAULT_CONTEXT_LENGTH);
+        assert_eq!(initial.max_output_tokens, DEFAULT_MAX_OUTPUT_TOKENS);
+        assert_eq!(initial.kv_cache_quant, KvCacheQuant::F16);
         assert_eq!(initial.conversation_count, 0);
         assert_eq!(initial.message_count, 0);
         assert_eq!(initial.storage_path, db_path.display().to_string());
@@ -37,6 +42,9 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
                 top_p: Some(0.85),
                 enable_thinking: Some(false),
                 enable_python: Some(false),
+                context_length: Some(32_768),
+                max_output_tokens: Some(Some(2_048)),
+                kv_cache_quant: Some(KvCacheQuant::Q8_0),
                 ..Default::default()
             })
             .await
@@ -52,6 +60,9 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
         assert!((updated.top_p - 0.85).abs() < 1e-6);
         assert!(!updated.enable_thinking);
         assert!(!updated.enable_python);
+        assert_eq!(updated.context_length, 32_768);
+        assert_eq!(updated.max_output_tokens, Some(2_048));
+        assert_eq!(updated.kv_cache_quant, KvCacheQuant::Q8_0);
 
         // Partial patch preserves omitted fields and clears explicit null fields.
         let cleared = store
@@ -70,44 +81,50 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
         assert_eq!(cleared.idle_unload_minutes, Some(15));
         assert!(!cleared.enable_thinking);
         assert!(!cleared.enable_python);
+        assert_eq!(cleared.context_length, 32_768);
+        assert_eq!(cleared.max_output_tokens, Some(2_048));
+        assert_eq!(cleared.kv_cache_quant, KvCacheQuant::Q8_0);
 
         // Invalid ranges are rejected without mutating saved state.
-        assert!(matches!(
-            store
-                .patch_settings(SettingsPatch {
-                    idle_unload_minutes: Some(Some(0)),
-                    ..Default::default()
-                })
-                .await,
-            Err(StorageError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            store
-                .patch_settings(SettingsPatch {
-                    idle_unload_minutes: Some(Some(1441)),
-                    ..Default::default()
-                })
-                .await,
-            Err(StorageError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            store
-                .patch_settings(SettingsPatch {
-                    temperature: Some(2.5),
-                    ..Default::default()
-                })
-                .await,
-            Err(StorageError::InvalidInput(_))
-        ));
-        assert!(matches!(
-            store
-                .patch_settings(SettingsPatch {
-                    top_p: Some(0.0),
-                    ..Default::default()
-                })
-                .await,
-            Err(StorageError::InvalidInput(_))
-        ));
+        for bad_patch in [
+            SettingsPatch {
+                idle_unload_minutes: Some(Some(0)),
+                ..Default::default()
+            },
+            SettingsPatch {
+                idle_unload_minutes: Some(Some(1441)),
+                ..Default::default()
+            },
+            SettingsPatch {
+                context_length: Some(CONTEXT_LENGTH_MIN - 1),
+                ..Default::default()
+            },
+            SettingsPatch {
+                context_length: Some(CONTEXT_LENGTH_MAX + 1),
+                ..Default::default()
+            },
+            SettingsPatch {
+                max_output_tokens: Some(Some(MAX_OUTPUT_TOKENS_MIN - 1)),
+                ..Default::default()
+            },
+            SettingsPatch {
+                max_output_tokens: Some(Some(MAX_OUTPUT_TOKENS_MAX + 1)),
+                ..Default::default()
+            },
+            SettingsPatch {
+                temperature: Some(2.5),
+                ..Default::default()
+            },
+            SettingsPatch {
+                top_p: Some(0.0),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                store.patch_settings(bad_patch).await,
+                Err(StorageError::InvalidInput(_))
+            ));
+        }
     }
 
     // Reopening from disk preserves settings cleanly.
@@ -124,18 +141,31 @@ async fn settings_defaults_patch_validation_and_reload_preserve_state() {
     assert!((persisted.top_p - 0.85).abs() < 1e-6);
     assert!(!persisted.enable_thinking);
     assert!(!persisted.enable_python);
+    assert_eq!(persisted.context_length, 32_768);
+    assert_eq!(persisted.max_output_tokens, Some(2_048));
+    assert_eq!(persisted.kv_cache_quant, KvCacheQuant::Q8_0);
 
-    // Clearing idle_unload_minutes to None persists cleanly across reopen.
+    // Clearing idle_unload_minutes and max_output_tokens (Max) to None persists cleanly across reopen.
     let disabled_idle = reopened
         .patch_settings(SettingsPatch {
             auto_load_last_weights: Some(true),
             idle_unload_minutes: Some(None),
+            max_output_tokens: Some(None),
+            kv_cache_quant: Some(KvCacheQuant::Q4_0),
             ..Default::default()
         })
         .await
         .unwrap();
     assert_eq!(disabled_idle.idle_unload_minutes, None);
+    assert_eq!(disabled_idle.max_output_tokens, None);
+    assert_eq!(disabled_idle.kv_cache_quant, KvCacheQuant::Q4_0);
     assert!(disabled_idle.auto_load_last_weights);
+
+    drop(reopened);
+    let reopened = Storage::open(&db_path).await.unwrap();
+    let max_output_persisted = reopened.get_settings().await.unwrap();
+    assert_eq!(max_output_persisted.max_output_tokens, None);
+    assert_eq!(max_output_persisted.kv_cache_quant, KvCacheQuant::Q4_0);
 
     // Manual unload clears active_weight_id without changing auto_load_last_weights.
     reopened.set_active_weight_id(None).await.unwrap();

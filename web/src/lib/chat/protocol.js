@@ -6,10 +6,36 @@ const pythonCloseTag = '</python_run>';
 
 /**
  * @typedef {import('./sandbox.js').PythonRunRecord} PythonRunRecord
+ * @typedef {{
+ *   prompt_tokens: number;
+ *   output_tokens: number;
+ *   context_limit: number;
+ *   weights_context_limit: number;
+ *   omitted_messages: number;
+ *   hit_output_limit: boolean;
+ * }} ContextUsage
  * @typedef {{ type: 'thinking'; text: string; open: boolean }
  *   | { type: 'python'; record: PythonRunRecord }
  *   | { type: 'answer'; text: string }} ReplySegment
  */
+
+const tokenFormat = new Intl.NumberFormat('en-US');
+
+/** Format a context usage notice above the composer when usage reaches 75% or messages are omitted.
+ * Returns `null` during normal turns below 75% with zero omitted messages.
+ * @param {ContextUsage | null | undefined} usage
+ * @returns {string | null} */
+export function formatContextNotice(usage) {
+  if (!usage || usage.context_limit <= 0) return null;
+  const used = Math.max(0, usage.prompt_tokens) + Math.max(0, usage.output_tokens);
+  const limit = usage.context_limit;
+  const omitted = Math.max(0, Math.floor(usage.omitted_messages));
+  if (omitted === 0 && used * 4 < limit * 3) return null;
+  const counts = `${tokenFormat.format(used)} / ${tokenFormat.format(limit)} tokens`;
+  if (omitted === 0) return counts;
+  const unit = omitted === 1 ? 'message' : 'messages';
+  return `${tokenFormat.format(omitted)} earlier ${unit} omitted · ${counts}`;
+}
 
 /** Remove a partial trailing prefix of any known tag while streaming.
  * @param {string} text
@@ -165,11 +191,12 @@ export function parseReply(raw) {
   return { thinking: '', answer: open ? '' : raw, open };
 }
 
-/** Deliver token and optional research events until done. Reject malformed or interrupted replies.
+/** Deliver token, research, and context events until done. Reject malformed or interrupted replies.
  * @param {Response} response
  * @param {(token: string) => void} append
- * @param {(event: { type: 'status', status: { phase: string, detail: string } } | { type: 'sources', sources: { title: string, url: string, snippet?: string }[] }) => void} [onResearch] */
-export async function readReply(response, append, onResearch) {
+ * @param {(event: { type: 'status', status: { phase: string, detail: string } } | { type: 'sources', sources: { title: string, url: string, snippet?: string }[] }) => void} [onResearch]
+ * @param {(usage: ContextUsage) => void} [onContext] */
+export async function readReply(response, append, onResearch, onContext) {
   if (!response.ok) throw new Error(await response.text() || response.statusText);
   if (!response.body) throw new Error('Missing reply stream.');
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -192,6 +219,19 @@ export async function readReply(response, append, onResearch) {
         }
         if (event.type === 'sources' && Array.isArray(event.data)) {
           onResearch?.({ type: 'sources', sources: event.data });
+          continue;
+        }
+        if (
+          event.type === 'context' &&
+          event.data &&
+          typeof event.data.prompt_tokens === 'number' &&
+          typeof event.data.output_tokens === 'number' &&
+          typeof event.data.context_limit === 'number' &&
+          typeof event.data.weights_context_limit === 'number' &&
+          typeof event.data.omitted_messages === 'number' &&
+          typeof event.data.hit_output_limit === 'boolean'
+        ) {
+          onContext?.(event.data);
           continue;
         }
         if (event.type !== 'token' || typeof event.data !== 'string') throw new Error('Invalid stream event.');

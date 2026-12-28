@@ -2883,3 +2883,67 @@ async fn linked_local_weights_snapshot_live_resolve_guard_mutations_and_never_de
     assert!(shard1.is_file(), "unlink must never delete user shard 1");
     assert!(shard2.is_file(), "unlink must never delete user shard 2");
 }
+
+#[test]
+fn memory_fit_scales_with_configured_context_length_and_kv_cache_quant() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let cache_dir = tempfile::tempdir().unwrap();
+    let catalog = vec![CatalogWeight {
+        id: "demo-16b".to_string(),
+        name: "Demo 16B".to_string(),
+        format: WeightsFormat::Gguf,
+        parameters: "16.0B".to_string(),
+        license: "Apache 2.0".to_string(),
+        variants: vec![CatalogVariant {
+            id: "demo-16b-q4".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            repo: "demo/Demo-16B-GGUF".to_string(),
+            files: vec!["Demo-16B-Q4_K_M.gguf".to_string()],
+            size_bytes: 10 * GIB,
+        }],
+    }];
+    let host = HostMemory {
+        kind: MemoryKind::Unified,
+        total_ram_bytes: 36 * GIB,
+        gpu_memory_bytes: Some(27 * GIB),
+        usable_bytes: 27 * GIB,
+    };
+    let store =
+        WeightStore::new(cache_dir.path().to_path_buf(), catalog).with_host_memory(Some(host));
+
+    let base_f16 = find_variant(&store.snapshot(""), "demo-16b-q4")
+        .unwrap()
+        .fit
+        .unwrap();
+
+    store.set_context_config(32_768, protocol::KvCacheQuant::F16);
+    let ctx32k_f16 = find_variant(&store.snapshot(""), "demo-16b-q4")
+        .unwrap()
+        .fit
+        .unwrap();
+    assert_eq!(ctx32k_f16.weights_bytes, base_f16.weights_bytes);
+    assert_eq!(
+        ctx32k_f16.estimated_bytes,
+        ctx32k_f16.weights_bytes + ctx32k_f16.kv_overhead_bytes
+    );
+    assert!(
+        ctx32k_f16.kv_overhead_bytes > base_f16.kv_overhead_bytes * 2,
+        "32K FP16 KV overhead ({}) should grow well above 8K ({})",
+        ctx32k_f16.kv_overhead_bytes,
+        base_f16.kv_overhead_bytes
+    );
+
+    store.set_context_config(32_768, protocol::KvCacheQuant::Q8_0);
+    let ctx32k_q8 = find_variant(&store.snapshot(""), "demo-16b-q4")
+        .unwrap()
+        .fit
+        .unwrap();
+    assert!(ctx32k_q8.kv_overhead_bytes < ctx32k_f16.kv_overhead_bytes);
+
+    store.set_context_config(32_768, protocol::KvCacheQuant::Q4_0);
+    let ctx32k_q4 = find_variant(&store.snapshot(""), "demo-16b-q4")
+        .unwrap()
+        .fit
+        .unwrap();
+    assert!(ctx32k_q4.kv_overhead_bytes < ctx32k_q8.kv_overhead_bytes);
+}

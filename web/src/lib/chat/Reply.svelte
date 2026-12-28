@@ -2,6 +2,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { copyText } from '$lib/shared/clipboard';
+  import { formatTokens } from '$lib/settings/editor.js';
   import { parseReplySegments } from './protocol.js';
   import { parseMarkdown, type InlineRun } from './markdown.js';
   import {
@@ -28,7 +29,9 @@
     onRegenerate,
     canFork = false,
     forkDisabled = false,
-    onFork
+    onFork,
+    hitOutputLimit = false,
+    outputTokens = 0
   }: {
     content: string;
     live: boolean;
@@ -40,6 +43,8 @@
     canFork?: boolean;
     forkDisabled?: boolean;
     onFork?: () => void;
+    hitOutputLimit?: boolean;
+    outputTokens?: number;
   } = $props();
   let parsed = $derived(parseReplySegments(content));
   let safeSources = $derived(
@@ -363,7 +368,7 @@
     </div>
   {/if}
 
-  {#if !live && (parsed.answerText || canRegenerate || canFork)}
+  {#if !live && (parsed.answerText || canRegenerate || canFork || (hitOutputLimit && outputTokens > 0))}
     <div class="reply-actions">
       {#if parsed.answerText}
         <button type="button" class="copy-btn" aria-label="Copy reply" onclick={() => copy('reply', parsed.answerText)}>
@@ -394,6 +399,9 @@
           {@render forkIcon()}
           Fork
         </button>
+      {/if}
+      {#if hitOutputLimit && outputTokens > 0}
+        <span class="output-limit-note">Reached {formatTokens(outputTokens)}-token output limit</span>
       {/if}
     </div>
   {/if}
@@ -660,8 +668,16 @@
   .reply-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 4px;
     margin-top: -2px;
+  }
+  .output-limit-note {
+    margin-left: auto;
+    padding-left: 8px;
+    font-size: var(--text-meta);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
   .copy-btn {
     display: inline-flex;

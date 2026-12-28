@@ -3,7 +3,11 @@
 use diesel::prelude::*;
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use garde::Validate;
-use protocol::{IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, Settings, SettingsPatch};
+use protocol::{
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, DEFAULT_CONTEXT_LENGTH, IDLE_UNLOAD_MINUTES_MAX,
+    IDLE_UNLOAD_MINUTES_MIN, KvCacheQuant, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, Settings,
+    SettingsPatch,
+};
 
 use crate::{
     db::{AsyncSqliteConn, SETTINGS_ROW_ID, normalize_optional_text, now_millis},
@@ -42,8 +46,9 @@ impl Storage {
     ///
     /// # Errors
     /// Returns [`StorageError::InvalidInput`] if `temperature` is outside `0.0..=2.0`, `top_p` is
-    /// outside `(0.0, 1.0]`, `idle_unload_minutes` is outside `1..=1440`, or the conversation or
-    /// ticket is invalid. Returns [`StorageError::SelectionChanged`] if a newer selection has
+    /// outside `(0.0, 1.0]`, `idle_unload_minutes` is outside `1..=1440`, `context_length` is
+    /// outside `512..=262144`, `max_output_tokens` is outside `128..=65536`, or the conversation
+    /// or ticket is invalid. Returns [`StorageError::SelectionChanged`] if a newer selection has
     /// already been saved, or [`StorageError::Internal`] if updating SQLite fails.
     pub async fn patch_settings(&self, patch: SettingsPatch) -> Result<Settings, StorageError> {
         // Enforce declarative garde rules before opening a SQLite transaction.
@@ -82,10 +87,22 @@ impl Storage {
                 enable_thinking: patch.enable_thinking.unwrap_or(current.enable_thinking),
                 enable_web_search: patch.enable_web_search.unwrap_or(current.enable_web_search),
                 enable_python: patch.enable_python.unwrap_or(current.enable_python),
-                idle_unload_minutes: apply_nullable_minutes_patch(
+                idle_unload_minutes: apply_nullable_u32_patch(
                     patch.idle_unload_minutes,
                     current.idle_unload_minutes,
                 ),
+                context_length: patch
+                    .context_length
+                    .and_then(|v| i32::try_from(v).ok())
+                    .unwrap_or(current.context_length),
+                max_output_tokens: apply_nullable_u32_patch(
+                    patch.max_output_tokens,
+                    current.max_output_tokens,
+                ),
+                kv_cache_quant: patch
+                    .kv_cache_quant
+                    .map(|q| q.as_str().to_string())
+                    .unwrap_or(current.kv_cache_quant),
             };
 
             // Reject unknown or soft-deleted conversation IDs cleanly as 400 InvalidInput.
@@ -248,6 +265,17 @@ async fn read_settings(
         enable_thinking: row.enable_thinking,
         enable_web_search: row.enable_web_search,
         enable_python: row.enable_python,
+        context_length: u32::try_from(row.context_length)
+            .map(|tokens| tokens.clamp(CONTEXT_LENGTH_MIN, CONTEXT_LENGTH_MAX))
+            .unwrap_or(DEFAULT_CONTEXT_LENGTH),
+        max_output_tokens: row
+            .max_output_tokens
+            .and_then(|tokens| u32::try_from(tokens).ok())
+            .map(|tokens| tokens.clamp(MAX_OUTPUT_TOKENS_MIN, MAX_OUTPUT_TOKENS_MAX)),
+        kv_cache_quant: row
+            .kv_cache_quant
+            .parse::<KvCacheQuant>()
+            .unwrap_or_default(),
         storage_path: storage_path.to_string(),
         conversation_count: u64::try_from(conversation_count).unwrap_or(0),
         message_count: u64::try_from(message_count).unwrap_or(0),
@@ -262,10 +290,10 @@ fn apply_nullable_patch(patch: Option<Option<String>>, current: Option<String>) 
     }
 }
 
-/// Applies a tri-state nullable minute patch, keeping `current` when omitted or clearing on `None`.
-fn apply_nullable_minutes_patch(patch: Option<Option<u32>>, current: Option<i32>) -> Option<i32> {
+/// Applies a tri-state nullable `u32` patch, keeping `current` when omitted or clearing on `None`.
+fn apply_nullable_u32_patch(patch: Option<Option<u32>>, current: Option<i32>) -> Option<i32> {
     match patch {
-        Some(Some(minutes)) => i32::try_from(minutes).ok(),
+        Some(Some(value)) => i32::try_from(value).ok(),
         Some(None) => None,
         None => current,
     }

@@ -5,20 +5,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use protocol::{
-    ChatMessage, GenerationParams, StreamEvent, THINK_CLOSE_TAG, THINK_OPEN_TAG,
-    TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, WeightHealthResponse,
+    CONTEXT_LENGTH_MIN, ChatMessage, GenerationParams, KvCacheQuant, StreamEvent, THINK_CLOSE_TAG,
+    THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, WeightHealthResponse,
 };
 
 use crate::{
-    ActivityGuard, BoxFuture, ChatSession, InferenceEngine, UnloadError, WeightsLifecycle,
-    WeightsTarget, state::validate_target, utf8::Utf8StreamDecoder,
+    ActivityGuard, BoxFuture, ChatSession, ContextWindow, InferenceEngine, UnloadError,
+    WeightsLifecycle, WeightsTarget, state::validate_target, utf8::Utf8StreamDecoder,
 };
 
 /// Initializes and returns the process-wide `llama.cpp` backend singleton with verbose C logs muted.
@@ -40,6 +40,7 @@ fn global_llama_backend() -> Result<&'static LlamaBackend> {
 
 struct LoadedWeights {
     name: String,
+    max_context_length: u32,
     weights: LlamaModel,
 }
 
@@ -71,7 +72,8 @@ impl InferenceEngine for LlamaCppEngine {
     /// # Panics
     /// Panics if the internal engine state mutex is poisoned.
     fn status(&self) -> WeightHealthResponse {
-        self.lifecycle.status(|loaded| &loaded.name)
+        self.lifecycle
+            .status(|loaded| (&loaded.name, Some(loaded.max_context_length)))
     }
 
     /// Serializes weights switches, releases any previously loaded GGUF weights, and loads the
@@ -100,8 +102,10 @@ impl InferenceEngine for LlamaCppEngine {
                             .with_context(|| {
                                 format!("failed to load GGUF weights `{}`", path.display())
                             })?;
+                        let max_context_length = weights.n_ctx_train().max(CONTEXT_LENGTH_MIN);
                         Ok(LoadedWeights {
                             name: name_for_load,
+                            max_context_length,
                             weights,
                         })
                     },
@@ -191,23 +195,23 @@ impl InferenceEngine for LlamaCppEngine {
     }
 }
 
-/// Runs prompt prefill and autoregressive token sampling for `messages`, pushing UTF-8-safe
-/// [`StreamEvent::Token`] chunks to `tx`.
+/// Runs prompt windowing, prefill, and autoregressive token sampling for `messages`, pushing
+/// [`StreamEvent::Context`] and UTF-8-safe [`StreamEvent::Token`] frames to `tx`.
 ///
 /// Returns `Ok(true)` when generation finished normally (caller emits [`StreamEvent::Done`] after
 /// releasing the context and activity lease) or `Ok(false)` if `tx` was closed early by the caller.
 ///
 /// # Errors
 /// Returns an error if backend initialization fails, chat template initialization fails, the
-/// prompt tokenizes to zero tokens or exceeds the configured context window, context creation
-/// fails, or batch decoding fails.
+/// prompt tokenizes to zero tokens or exceeds the configured context window even after sliding
+/// earlier turns out, context creation fails, or batch decoding fails.
 fn run_generation(
     weights: &LlamaModel,
     messages: &[ChatMessage],
     params: &GenerationParams,
     tx: &UnboundedSender<StreamEvent>,
 ) -> Result<bool> {
-    // Initialize the model-agnostic `llama.cpp` chat template and streaming parser session.
+    // Prepare vocabulary metadata and resolve the active context window against n_ctx_train.
     let backend = global_llama_backend()?;
     let vocab = weights.vocab();
     let embedded_template = weights.chat_template(None).ok();
@@ -216,25 +220,37 @@ fn run_generation(
         .and_then(|tmpl| tmpl.to_str().ok());
     let bos_text = special_token_text(&vocab, vocab.bos());
     let eos_text = special_token_text(&vocab, vocab.eos());
-    let mut session = ChatSession::new(
-        template_str,
-        bos_text.as_deref(),
-        eos_text.as_deref(),
-        messages,
-        params.system_prompt.as_deref(),
-        params.enable_thinking,
-        params.enable_python,
-    )?;
+    let window = ContextWindow::resolve(
+        params.context_length,
+        weights.n_ctx_train(),
+        params.max_output_tokens,
+    );
 
-    // Tokenize the rendered prompt without duplicating BOS when the template already emitted it.
-    let prompt = session.prompt();
-    let add_special = bos_text
-        .as_deref()
-        .is_none_or(|bos| bos.is_empty() || !prompt.starts_with(bos));
-    let prompt_tokens = vocab.tokenize(prompt.as_bytes(), add_special, true);
-    if prompt_tokens.is_empty() {
-        anyhow::bail!("prompt produced zero tokens");
-    }
+    // Fit the conversation into the prompt budget, dropping oldest complete user turns if needed.
+    let selection = window.select_window(messages, |slice| {
+        let session = ChatSession::new(
+            template_str,
+            bos_text.as_deref(),
+            eos_text.as_deref(),
+            slice,
+            params.system_prompt.as_deref(),
+            params.enable_thinking,
+            params.enable_python,
+        )?;
+        let prompt = session.prompt();
+        let add_special = bos_text
+            .as_deref()
+            .is_none_or(|bos| bos.is_empty() || !prompt.starts_with(bos));
+        let tokens = vocab.tokenize(prompt.as_bytes(), add_special, true);
+        if tokens.is_empty() {
+            anyhow::bail!("prompt produced zero tokens");
+        }
+        let token_count = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+        Ok(((session, tokens), token_count))
+    })?;
+    let (mut session, prompt_tokens) = selection.rendered;
+    let prompt_token_count = selection.prompt_tokens;
+    let omitted_messages = selection.omitted_messages;
 
     // Collect control token texts that must be preserved verbatim during detokenization so the
     // streaming parser and Python tool loop see structural boundaries.
@@ -255,27 +271,39 @@ fn run_generation(
         .map(ToString::to_string)
         .collect();
 
-    // Size the inference context window to fit the prompt plus headroom without exceeding n_ctx_train.
-    let train_ctx = weights.n_ctx_train().max(512);
-    let target_ctx = train_ctx.min(4096).max(
-        (prompt_tokens.len() as u32)
-            .saturating_add(512)
-            .min(train_ctx),
-    );
-    if prompt_tokens.len() >= target_ctx as usize {
-        anyhow::bail!(
-            "prompt ({} tokens) exceeds context window ({target_ctx} tokens)",
-            prompt_tokens.len()
-        );
-    }
+    // Allocate the llama.cpp context on demand with Flash Attention auto and configured KV quant,
+    // retrying once with FP16 KV cache if the loaded architecture rejects quantized K/V tensors.
+    let alloc_ctx = window.allocation_ctx(prompt_token_count, params.max_output_tokens);
+    let n_batch = ContextWindow::batch_size(alloc_ctx);
+    let make_ctx_params = |kv: KvCacheType| {
+        LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(alloc_ctx))
+            .with_n_batch(n_batch)
+            .with_type_k(kv)
+            .with_type_v(kv)
+            .with_flash_attention_policy(llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_AUTO)
+    };
+    let requested_kv = to_llama_kv_type(params.kv_cache_quant);
+    let mut ctx = match weights.new_context(backend, make_ctx_params(requested_kv)) {
+        Ok(ctx) => ctx,
+        Err(_) if params.kv_cache_quant != KvCacheQuant::F16 => weights
+            .new_context(backend, make_ctx_params(KvCacheType::F16))
+            .context("failed to create inference context")?,
+        Err(err) => return Err(err).context("failed to create inference context"),
+    };
 
-    let n_batch: u32 = 512;
-    let ctx_params = LlamaContextParams::default()
-        .with_n_ctx(NonZeroU32::new(target_ctx))
-        .with_n_batch(n_batch);
-    let mut ctx = weights
-        .new_context(backend, ctx_params)
-        .context("failed to create inference context")?;
+    // Publish initial prompt token usage and omission count before prefill/token streaming.
+    if tx
+        .unbounded_send(StreamEvent::Context(window.usage(
+            prompt_token_count,
+            0,
+            omitted_messages,
+            false,
+        )))
+        .is_err()
+    {
+        return Ok(false);
+    }
 
     let mut batch = LlamaBatch::new(n_batch as usize, 1);
 
@@ -319,13 +347,16 @@ fn run_generation(
     }
     let mut sampler = LlamaSampler::chain_simple(samplers);
 
-    // Sample and stream parsed UTF-8 chunks until end-of-generation, stop string, context limit,
-    // or client cancellation.
+    // Sample and stream parsed UTF-8 chunks until end-of-generation, stop string, configured
+    // output limit, allocated context limit, or client cancellation.
     let mut utf8 = Utf8StreamDecoder::default();
     let mut raw_tail = String::new();
     let max_stop_len = additional_stops.iter().map(String::len).max().unwrap_or(0);
     let mut last_idx = batch.n_tokens() - 1;
-    let max_pos = target_ctx as i32;
+    let max_pos = alloc_ctx as i32;
+    let output_cap = params.max_output_tokens.unwrap_or(u32::MAX);
+    let mut generated_tokens: u32 = 0;
+    let mut hit_output_limit = false;
 
     while pos < max_pos {
         if tx.is_closed() {
@@ -365,6 +396,15 @@ fn run_generation(
             }
         }
 
+        generated_tokens = generated_tokens.saturating_add(1);
+        if params.max_output_tokens.is_some() && generated_tokens >= output_cap {
+            hit_output_limit = true;
+            break;
+        }
+        if pos + 1 >= max_pos {
+            break;
+        }
+
         batch.clear();
         batch
             .add(token, pos, &[0], true)
@@ -375,7 +415,7 @@ fn run_generation(
         last_idx = 0;
     }
 
-    // Flush any remaining buffered UTF-8 bytes and finalize the chat parser before returning.
+    // Flush any remaining buffered UTF-8 bytes, finalize the chat parser, and emit final usage.
     if let Some(tail) = utf8.finish()
         && !tail.is_empty()
         && let Some(emitted) = session.feed_formatted(&tail, -1)?
@@ -388,7 +428,23 @@ fn run_generation(
     {
         return Ok(false);
     }
-    Ok(true)
+    Ok(tx
+        .unbounded_send(StreamEvent::Context(window.usage(
+            prompt_token_count,
+            generated_tokens,
+            omitted_messages,
+            hit_output_limit,
+        )))
+        .is_ok())
+}
+
+/// Maps a protocol [`KvCacheQuant`] option into its `llama.cpp` [`KvCacheType`].
+fn to_llama_kv_type(quant: KvCacheQuant) -> KvCacheType {
+    match quant {
+        KvCacheQuant::F16 => KvCacheType::F16,
+        KvCacheQuant::Q8_0 => KvCacheType::Q8_0,
+        KvCacheQuant::Q4_0 => KvCacheType::Q4_0,
+    }
 }
 
 /// Decodes a single special vocabulary token to its UTF-8 piece when valid (`token.0 >= 0`).

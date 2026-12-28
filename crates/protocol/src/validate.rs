@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use crate::{
     sandbox::{SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS, SANDBOX_MIN_TIMEOUT_MS},
     storage::{
-        IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, PROMPT_PRESET_NAME_MAX_CHARS,
+        CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN,
+        MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, PROMPT_PRESET_NAME_MAX_CHARS,
         TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN,
     },
 };
@@ -231,6 +232,37 @@ pub(crate) fn optional_idle_unload_minutes(
         && !(IDLE_UNLOAD_MINUTES_MIN..=IDLE_UNLOAD_MINUTES_MAX).contains(minutes)
     {
         return Err(garde::Error::new("must be between 1 and 1440 minutes"));
+    }
+    Ok(())
+}
+
+/// Validates an optional `context_length` override, requiring a value in
+/// [`CONTEXT_LENGTH_MIN`]..=[`CONTEXT_LENGTH_MAX`] when present.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `Some(tokens)` falls outside `512..=262144`.
+pub(crate) fn optional_context_length(value: &Option<u32>, _context: &()) -> garde::Result {
+    if let Some(tokens) = value
+        && !(CONTEXT_LENGTH_MIN..=CONTEXT_LENGTH_MAX).contains(tokens)
+    {
+        return Err(garde::Error::new("must be between 512 and 262144 tokens"));
+    }
+    Ok(())
+}
+
+/// Validates an optional `max_output_tokens` override, requiring a value in
+/// [`MAX_OUTPUT_TOKENS_MIN`]..=[`MAX_OUTPUT_TOKENS_MAX`] when set to `Some(Some(tokens))`.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `Some(Some(tokens))` falls outside `128..=65536`.
+pub(crate) fn optional_max_output_tokens(
+    value: &Option<Option<u32>>,
+    _context: &(),
+) -> garde::Result {
+    if let Some(Some(tokens)) = value
+        && !(MAX_OUTPUT_TOKENS_MIN..=MAX_OUTPUT_TOKENS_MAX).contains(tokens)
+    {
+        return Err(garde::Error::new("must be between 128 and 65536 tokens"));
     }
     Ok(())
 }

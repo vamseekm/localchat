@@ -68,6 +68,9 @@ diesel::table! {
         enable_web_search -> Bool,
         enable_python -> Bool,
         idle_unload_minutes -> Nullable<Integer>,
+        context_length -> Integer,
+        max_output_tokens -> Nullable<Integer>,
+        kv_cache_quant -> Text,
     }
 }
 

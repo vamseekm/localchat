@@ -1,3 +1,5 @@
+use std::str::FromStr;
+
 use garde::Validate;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -14,6 +16,24 @@ pub const IDLE_UNLOAD_MINUTES_MIN: u32 = 1;
 
 /// Maximum allowed idle auto-unload timeout in minutes (`1440`, inclusive, 24 hours).
 pub const IDLE_UNLOAD_MINUTES_MAX: u32 = 1440;
+
+/// Minimum allowed context length in tokens (`512`, inclusive).
+pub const CONTEXT_LENGTH_MIN: u32 = 512;
+
+/// Maximum allowed context length in tokens (`262144`, inclusive).
+pub const CONTEXT_LENGTH_MAX: u32 = 262_144;
+
+/// Default context length in tokens applied when no custom value is saved (`8192`).
+pub const DEFAULT_CONTEXT_LENGTH: u32 = 8_192;
+
+/// Minimum allowed maximum output token cap (`128`, inclusive).
+pub const MAX_OUTPUT_TOKENS_MIN: u32 = 128;
+
+/// Maximum allowed maximum output token cap (`65536`, inclusive).
+pub const MAX_OUTPUT_TOKENS_MAX: u32 = 65_536;
+
+/// Default maximum output tokens cap applied when no custom value is saved (`Some(4096)`).
+pub const DEFAULT_MAX_OUTPUT_TOKENS: Option<u32> = Some(4_096);
 
 /// Minimum allowed sampling temperature (`0.0`, inclusive).
 pub const TEMPERATURE_MIN: f32 = 0.0;
@@ -42,6 +62,54 @@ pub const DEFAULT_ENABLE_WEB_SEARCH: bool = true;
 /// Default embedded Python auto-run mode applied to local inference when no custom value is saved.
 pub const DEFAULT_ENABLE_PYTHON: bool = true;
 
+/// KV cache quantization format used by the local inference engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCacheQuant {
+    #[default]
+    F16,
+    #[serde(rename = "q8_0")]
+    Q8_0,
+    #[serde(rename = "q4_0")]
+    Q4_0,
+}
+
+impl KvCacheQuant {
+    /// Returns the canonical wire and storage string (`"f16"`, `"q8_0"`, or `"q4_0"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+        }
+    }
+}
+
+impl FromStr for KvCacheQuant {
+    type Err = String;
+
+    /// Parses `"f16"`, `"q8_0"`, or `"q4_0"` (case-insensitive) into a [`KvCacheQuant`].
+    ///
+    /// # Errors
+    /// Returns an error message when `value` is not a supported KV cache quantization format.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "f16" => Ok(Self::F16),
+            "q8_0" => Ok(Self::Q8_0),
+            "q4_0" => Ok(Self::Q4_0),
+            other => Err(format!("unknown kv cache quantization `{other}`")),
+        }
+    }
+}
+
+fn default_context_length() -> u32 {
+    DEFAULT_CONTEXT_LENGTH
+}
+
+fn default_max_output_tokens() -> Option<u32> {
+    DEFAULT_MAX_OUTPUT_TOKENS
+}
+
 fn default_enable_thinking() -> bool {
     DEFAULT_ENABLE_THINKING
 }
@@ -64,11 +132,18 @@ pub struct GenerationParams {
     pub enable_thinking: bool,
     #[serde(default = "default_enable_python")]
     pub enable_python: bool,
+    #[serde(default = "default_context_length")]
+    pub context_length: u32,
+    #[serde(default = "default_max_output_tokens")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub kv_cache_quant: KvCacheQuant,
 }
 
 impl Default for GenerationParams {
     /// Returns default local generation parameters (`temperature = 0.7`, `top_p = 0.9`,
-    /// `enable_thinking = true`, `enable_python = true`, no system prompt).
+    /// `enable_thinking = true`, `enable_python = true`, `context_length = 8192`,
+    /// `max_output_tokens = Some(4096)`, `kv_cache_quant = F16`, no system prompt).
     fn default() -> Self {
         Self {
             temperature: DEFAULT_TEMPERATURE,
@@ -76,6 +151,9 @@ impl Default for GenerationParams {
             system_prompt: None,
             enable_thinking: DEFAULT_ENABLE_THINKING,
             enable_python: DEFAULT_ENABLE_PYTHON,
+            context_length: DEFAULT_CONTEXT_LENGTH,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            kv_cache_quant: KvCacheQuant::default(),
         }
     }
 }
@@ -98,6 +176,12 @@ pub struct Settings {
     pub enable_web_search: bool,
     #[serde(default = "default_enable_python")]
     pub enable_python: bool,
+    #[serde(default = "default_context_length")]
+    pub context_length: u32,
+    #[serde(default = "default_max_output_tokens")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub kv_cache_quant: KvCacheQuant,
     pub storage_path: String,
     pub conversation_count: u64,
     pub message_count: u64,
@@ -112,6 +196,9 @@ impl Settings {
             system_prompt: self.system_prompt.clone(),
             enable_thinking: self.enable_thinking,
             enable_python: self.enable_python,
+            context_length: self.context_length,
+            max_output_tokens: self.max_output_tokens,
+            kv_cache_quant: self.kv_cache_quant,
         }
     }
 }
@@ -172,6 +259,19 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub enable_python: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_context_length))]
+    pub context_length: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    #[garde(custom(validate::optional_max_output_tokens))]
+    pub max_output_tokens: Option<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub kv_cache_quant: Option<KvCacheQuant>,
 }
 
 /// Deserializes a JSON key that is present as either `null` (`Some(None)`) or a value

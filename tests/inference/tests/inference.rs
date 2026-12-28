@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use inference::{
-    ChatSession, InferenceEngine, LlamaCppEngine, UnloadError, WeightsLifecycle, WeightsTarget,
+    ChatSession, ContextWindow, InferenceEngine, LlamaCppEngine, UnloadError, WeightsLifecycle,
+    WeightsTarget,
 };
 use protocol::{
-    ChatMessage, EngineStatus, GenerationParams, ParsedMessage, PythonToolCall, Role, StreamEvent,
-    WeightsFormat,
+    ChatMessage, ContextUsage, EngineStatus, GenerationParams, KvCacheQuant, ParsedMessage,
+    PythonToolCall, Role, StreamEvent, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG,
+    TOOL_RESPONSE_CLOSE_TAG, TOOL_RESPONSE_OPEN_TAG, WeightsFormat,
 };
 
 fn gguf_target(name: &str, path: impl Into<PathBuf>) -> WeightsTarget {
@@ -32,7 +34,7 @@ async fn collect_stream(
     loop {
         match events.next().await.expect("stream ended before Done") {
             StreamEvent::Token(text) => reply.push_str(&text),
-            StreamEvent::ResearchStatus(_) | StreamEvent::Sources(_) => {}
+            StreamEvent::ResearchStatus(_) | StreamEvent::Sources(_) | StreamEvent::Context(_) => {}
             StreamEvent::Done => break,
             StreamEvent::Error(error) => panic!("{error}"),
         }
@@ -941,6 +943,7 @@ async fn llama_cpp_engine_unload_clears_failed_and_respects_activity_guard() {
 async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
     struct TrackedWeights {
         name: String,
+        max_ctx: u32,
         drops: Arc<AtomicUsize>,
     }
     impl Drop for TrackedWeights {
@@ -960,6 +963,7 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
                 move || {
                     Ok(TrackedWeights {
                         name: label.to_string(),
+                        max_ctx: 32_768,
                         drops,
                     })
                 },
@@ -971,7 +975,9 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
 
     // 1. Load, reject unload while ActivityGuard or ready lease is held, then unload and drop T.
     load_one(Arc::clone(&lifecycle), "Model A").await;
-    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+    let ready_status = lifecycle.status(|w| (&w.name, Some(w.max_ctx)));
+    assert_eq!(ready_status.status, EngineStatus::Ready);
+    assert_eq!(ready_status.max_context_length, Some(32_768));
     assert_eq!(drops.load(Ordering::SeqCst), 0);
 
     let guard = lifecycle.acquire_activity_guard();
@@ -985,7 +991,9 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
     drop(ready_guard);
 
     assert_eq!(lifecycle.unload().await, Ok(()));
-    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Unloaded);
+    let unloaded_status = lifecycle.status(|w| (&w.name, Some(w.max_ctx)));
+    assert_eq!(unloaded_status.status, EngineStatus::Unloaded);
+    assert_eq!(unloaded_status.max_context_length, None);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert!(!lifecycle.was_idle_unloaded());
 
@@ -1004,6 +1012,7 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
                     let _ = release_rx.recv();
                     Ok(TrackedWeights {
                         name: "Slow Model".to_string(),
+                        max_ctx: 16_384,
                         drops: drops_for_load,
                     })
                 },
@@ -1012,21 +1021,32 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
             .unwrap()
     });
     started_rx.await.unwrap();
+    assert_eq!(
+        lifecycle
+            .status(|w| (&w.name, Some(w.max_ctx)))
+            .max_context_length,
+        None
+    );
     assert_eq!(lifecycle.unload().await, Err(UnloadError::Loading));
     release_tx.send(()).unwrap();
     load_task.await.unwrap();
-    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+    let loaded_slow = lifecycle.status(|w| (&w.name, Some(w.max_ctx)));
+    assert_eq!(loaded_slow.status, EngineStatus::Ready);
+    assert_eq!(loaded_slow.max_context_length, Some(16_384));
 
     // 3. Idle timer respects ActivityGuard, fires after drop, drops T, and flags was_idle_unloaded.
     lifecycle.set_idle_unload(Some(Duration::from_millis(60)));
     let active = lifecycle.acquire_activity_guard();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+    assert_eq!(
+        lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status,
+        EngineStatus::Ready
+    );
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     drop(active);
 
     tokio::time::timeout(Duration::from_millis(500), async {
-        while lifecycle.status(|w| &w.name).status != EngineStatus::Unloaded
+        while lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status != EngineStatus::Unloaded
             || drops.load(Ordering::SeqCst) < 2
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1047,10 +1067,13 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
     tokio::time::sleep(Duration::from_millis(35)).await;
     lifecycle.set_idle_unload(Some(Duration::from_millis(140)));
     tokio::time::sleep(Duration::from_millis(65)).await;
-    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+    assert_eq!(
+        lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status,
+        EngineStatus::Ready
+    );
 
     tokio::time::timeout(Duration::from_millis(500), async {
-        while lifecycle.status(|w| &w.name).status != EngineStatus::Unloaded
+        while lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status != EngineStatus::Unloaded
             || drops.load(Ordering::SeqCst) < 3
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1066,8 +1089,149 @@ async fn weights_lifecycle_manual_unload_busy_loading_and_idle_reaper() {
     lifecycle.set_idle_unload(Some(Duration::from_millis(60)));
     lifecycle.set_idle_unload(None);
     tokio::time::sleep(Duration::from_millis(110)).await;
-    assert_eq!(lifecycle.status(|w| &w.name).status, EngineStatus::Ready);
+    assert_eq!(
+        lifecycle.status(|w| (&w.name, Some(w.max_ctx))).status,
+        EngineStatus::Ready
+    );
     assert!(!lifecycle.was_idle_unloaded());
+}
+
+#[test]
+fn context_window_budgets_trims_preserves_python_tools_and_sizes_allocations() {
+    // 1. Resolution clamps to weights' n_ctx_train and reserves output headroom safely.
+    let clamped = ContextWindow::resolve(65_536, 16_384, Some(4_096));
+    assert_eq!(clamped.context_limit, 16_384);
+    assert_eq!(clamped.weights_context_limit, 16_384);
+    assert_eq!(clamped.reserved_output, 4_096);
+    assert_eq!(clamped.prompt_budget, 12_288);
+
+    let max_out = ContextWindow::resolve(8_192, 32_768, None);
+    assert_eq!(max_out.context_limit, 8_192);
+    assert_eq!(max_out.weights_context_limit, 32_768);
+    assert_eq!(max_out.reserved_output, 2_048);
+    assert_eq!(max_out.prompt_budget, 6_144);
+
+    let tiny_max = ContextWindow::resolve(512, 512, None);
+    assert_eq!(tiny_max.context_limit, 512);
+    assert_eq!(tiny_max.reserved_output, 128);
+    assert_eq!(tiny_max.prompt_budget, 384);
+
+    // 2. Allocation grows in 256-token steps for finite caps and uses full limit for Max.
+    assert_eq!(max_out.allocation_ctx(200, Some(512)), 768);
+    assert_eq!(max_out.allocation_ctx(100, Some(128)), 512);
+    assert_eq!(max_out.allocation_ctx(7_000, Some(4_096)), 8_192);
+    assert_eq!(max_out.allocation_ctx(200, None), 8_192);
+    assert_eq!(ContextWindow::batch_size(256), 256);
+    assert_eq!(ContextWindow::batch_size(8_192), 512);
+
+    // 3. Sliding-window selection drops the fewest leading complete user turns via binary search.
+    let window = ContextWindow::resolve(1_024, 32_768, Some(512));
+    assert_eq!(window.prompt_budget, 512);
+    let msg = |role: Role, tokens: usize| ChatMessage {
+        role,
+        content: "x".repeat(tokens),
+    };
+    let count_slice = |slice: &[ChatMessage]| -> anyhow::Result<(usize, u32)> {
+        let total: u32 = slice.iter().map(|m| m.content.len() as u32).sum();
+        Ok((slice.len(), total))
+    };
+
+    let short = vec![
+        msg(Role::User, 100),
+        msg(Role::Assistant, 100),
+        msg(Role::User, 100),
+    ];
+    let fast = window.select_window(&short, count_slice).unwrap();
+    assert_eq!(fast.omitted_messages, 0);
+    assert_eq!(fast.prompt_tokens, 300);
+
+    let multi = vec![
+        msg(Role::User, 200),
+        msg(Role::Assistant, 200),
+        msg(Role::User, 150),
+        msg(Role::Assistant, 150),
+        msg(Role::User, 150),
+    ];
+    let trimmed = window.select_window(&multi, count_slice).unwrap();
+    assert_eq!(trimmed.omitted_messages, 2);
+    assert_eq!(trimmed.rendered, 3);
+    assert_eq!(trimmed.prompt_tokens, 450);
+
+    // 4. Active Python <tool_call> + <tool_response> chain stays atomic with its triggering user turn.
+    let with_tool = vec![
+        msg(Role::User, 250),
+        msg(Role::Assistant, 250),
+        msg(Role::User, 120),
+        ChatMessage {
+            role: Role::Assistant,
+            content: format!(
+                "{TOOL_CALL_OPEN_TAG}{{\"name\":\"run_python\",\"arguments\":{{\"code\":\"print(1)\"}}}}{TOOL_CALL_CLOSE_TAG}"
+            ),
+        },
+        ChatMessage {
+            role: Role::User,
+            content: format!("{TOOL_RESPONSE_OPEN_TAG}\n1\n{TOOL_RESPONSE_CLOSE_TAG}"),
+        },
+    ];
+    let tool_sel = window.select_window(&with_tool, count_slice).unwrap();
+    assert_eq!(tool_sel.omitted_messages, 2);
+    assert_eq!(tool_sel.rendered, 3);
+
+    // 5. Extreme single-turn overflow succeeds when >= 128 output tokens remain, else reports exact counts.
+    let tight_single = vec![
+        msg(Role::User, 200),
+        msg(Role::Assistant, 200),
+        msg(Role::User, 800),
+    ];
+    let allowed = window.select_window(&tight_single, count_slice).unwrap();
+    assert_eq!(allowed.omitted_messages, 2);
+    assert_eq!(allowed.prompt_tokens, 800);
+
+    let too_big = vec![msg(Role::User, 950)];
+    let err = window
+        .select_window(&too_big, count_slice)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("950"),
+        "expected prompt token count in `{err}`"
+    );
+    assert!(err.contains("1024"), "expected context limit in `{err}`");
+    assert!(err.contains("32768"), "expected weights limit in `{err}`");
+    assert!(
+        err.contains("Settings"),
+        "expected Settings hint in `{err}`"
+    );
+
+    let at_ceiling = ContextWindow::resolve(1_024, 1_024, Some(512));
+    let ceiling_err = at_ceiling
+        .select_window(&too_big, count_slice)
+        .unwrap_err()
+        .to_string();
+    assert!(ceiling_err.contains("950"));
+    assert!(!ceiling_err.contains("Increase Context length in Settings"));
+
+    // 6. Stateless assistant-only messages fall back to trimming leading messages cleanly.
+    let stateless = vec![
+        msg(Role::Assistant, 300),
+        msg(Role::Assistant, 300),
+        msg(Role::Assistant, 200),
+    ];
+    let stateless_sel = window.select_window(&stateless, count_slice).unwrap();
+    assert_eq!(stateless_sel.omitted_messages, 1);
+    assert_eq!(stateless_sel.prompt_tokens, 500);
+
+    assert_eq!(
+        window.usage(450, 128, 2, true),
+        ContextUsage {
+            prompt_tokens: 450,
+            output_tokens: 128,
+            context_limit: 1_024,
+            weights_context_limit: 32_768,
+            omitted_messages: 2,
+            hit_output_limit: true,
+        }
+    );
 }
 
 /// Verifies live GGUF load -> unload -> reload cycle releases weights cleanly and resumes chat.
@@ -1132,4 +1296,104 @@ async fn live_gguf_load_unload_and_reload() {
     )
     .await;
     assert!(!second.trim().is_empty());
+}
+
+/// Verifies live GGUF max_context_length reporting, ContextUsage streaming, output-token capping,
+/// quantized KV cache support, and graceful sliding-window trimming on a small configured window.
+#[tokio::test]
+#[ignore = "requires LOCALCHAT_TEST_QWEN35_GGUF pointing to a local GGUF file"]
+async fn live_gguf_context_settings_kv_quant_and_sliding_window() {
+    let engine = LlamaCppEngine::new();
+    let path = std::env::var_os("LOCALCHAT_TEST_QWEN35_GGUF").unwrap();
+    engine
+        .load_weights(gguf_target("Qwen3.5", &path))
+        .await
+        .unwrap();
+    let status = engine.status();
+    assert_eq!(status.status, EngineStatus::Ready);
+    assert!(status.max_context_length.unwrap_or(0) >= 512);
+
+    // 1. Output-token cap with Q8_0 KV cache emits initial + final ContextUsage events.
+    let mut events = engine
+        .stream_chat(
+            vec![ChatMessage {
+                role: Role::User,
+                content: "Count slowly from 1 to 200 separated by commas.".to_string(),
+            }],
+            GenerationParams {
+                temperature: 0.0,
+                enable_thinking: false,
+                enable_python: false,
+                context_length: 2_048,
+                max_output_tokens: Some(128),
+                kv_cache_quant: KvCacheQuant::Q8_0,
+                ..GenerationParams::default()
+            },
+        )
+        .unwrap();
+    let mut contexts = Vec::new();
+    while let Some(ev) = events.next().await {
+        match ev {
+            StreamEvent::Context(usage) => contexts.push(usage),
+            StreamEvent::Done => break,
+            StreamEvent::Error(err) => panic!("unexpected live generation error: {err}"),
+            _ => {}
+        }
+    }
+    assert!(contexts.len() >= 2);
+    assert_eq!(contexts[0].output_tokens, 0);
+    let final_usage = *contexts.last().unwrap();
+    assert!(final_usage.output_tokens <= 128);
+    assert_eq!(final_usage.context_limit, 2_048);
+
+    // 2. Long multi-turn history under a tight 512-token window trims cleanly with Q4_0 KV cache.
+    let filler = "alpha beta gamma delta ".repeat(25);
+    let long_history = vec![
+        ChatMessage {
+            role: Role::User,
+            content: filler.clone(),
+        },
+        ChatMessage {
+            role: Role::Assistant,
+            content: filler.clone(),
+        },
+        ChatMessage {
+            role: Role::User,
+            content: filler.clone(),
+        },
+        ChatMessage {
+            role: Role::Assistant,
+            content: filler,
+        },
+        ChatMessage {
+            role: Role::User,
+            content: "Reply with OK.".to_string(),
+        },
+    ];
+    let mut trimmed_events = engine
+        .stream_chat(
+            long_history,
+            GenerationParams {
+                temperature: 0.0,
+                enable_thinking: false,
+                enable_python: false,
+                context_length: 512,
+                max_output_tokens: Some(128),
+                kv_cache_quant: KvCacheQuant::Q4_0,
+                ..GenerationParams::default()
+            },
+        )
+        .unwrap();
+    let mut trimmed_usage = None;
+    while let Some(ev) = trimmed_events.next().await {
+        match ev {
+            StreamEvent::Context(usage) => trimmed_usage = Some(usage),
+            StreamEvent::Done => break,
+            StreamEvent::Error(err) => panic!("expected graceful trim, got error: {err}"),
+            _ => {}
+        }
+    }
+    let usage = trimmed_usage.expect("expected ContextUsage event");
+    assert!(usage.omitted_messages >= 2);
+    assert!(usage.prompt_tokens + usage.output_tokens <= 512);
 }

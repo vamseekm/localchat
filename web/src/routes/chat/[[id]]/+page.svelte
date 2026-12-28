@@ -8,7 +8,7 @@
     closeNarrowDrawer,
     type ShellSlots
   } from '$lib/shared/shell';
-  import { readReply } from '$lib/chat/protocol.js';
+  import { formatContextNotice, readReply, type ContextUsage } from '$lib/chat/protocol.js';
   import {
     conversationPromptBody,
     ordered,
@@ -24,7 +24,14 @@
   type Summary = { id: string; title: string; updated_at: number };
   type WebSource = { title: string; url: string; snippet?: string };
   type ResearchStatus = { phase: string; detail: string };
-  type Message = { id?: number; role: 'user' | 'assistant'; content: string; sources?: WebSource[] };
+  type Message = {
+    id?: number;
+    role: 'user' | 'assistant';
+    content: string;
+    sources?: WebSource[];
+    hitOutputLimit?: boolean;
+    outputTokens?: number;
+  };
   type Conversation = Summary & {
     prompt_preset_id?: string | null;
     system_prompt?: string | null;
@@ -59,6 +66,7 @@
   let webSearch = $state(true);
   let savingWebSearch = $state(false);
   let researchStatus = $state<ResearchStatus | null>(null);
+  let contextUsage = $state<ContextUsage | null>(null);
   let autoRun = $state(true);
   let savingAuto = $state(false);
   let awayFromBottom = $state(false);
@@ -120,6 +128,7 @@
   let emptyCanvas = $derived(
     !messages.length && phase !== 'loading' && phase !== 'failed' && !error && !healthError
   );
+  let contextNotice = $derived(formatContextNotice(contextUsage));
   let promptDisplay = $derived(
     resolvePromptDisplay(
       { prompt_preset_id: promptPresetId, system_prompt: customSystemPrompt },
@@ -228,6 +237,7 @@
     savingThink = false;
     savingWebSearch = false;
     researchStatus = null;
+    contextUsage = null;
     savingAuto = false;
     savingPrompt = false;
     unloading = false;
@@ -647,6 +657,12 @@
         }
         const follow = !thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 60;
         if (follow) void scrollDown();
+      },
+      usage => {
+        if (replySignal.aborted || sessionSignal.aborted) return;
+        contextUsage = usage;
+        messages[targetIndex].hitOutputLimit = usage.hit_output_limit;
+        messages[targetIndex].outputTokens = usage.output_tokens;
       }
     );
   }
@@ -757,6 +773,7 @@
     const { signal } = session;
     const reply = new AbortController();
     const previous = messages[lastIndex];
+    const previousContextUsage = contextUsage;
     let replaced = false;
     let completed = false;
     stream = reply;
@@ -793,6 +810,7 @@
           if (!messages[lastIndex]?.content.trim()) {
             // Preserve the previous reply when stopped or errored before the first token.
             messages[lastIndex] = previous;
+            contextUsage = previousContextUsage;
           } else {
             try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
             if (!signal.aborted && (completed || reply.signal.aborted)) {
@@ -827,6 +845,7 @@
     const { signal } = session;
     const reply = new AbortController();
     const previousMessages = messages.slice();
+    const previousContextUsage = contextUsage;
     const previousLastId = previousMessages.at(-1)?.id;
     let replaced = false;
     let completed = false;
@@ -875,6 +894,7 @@
           if (!hadTokens) {
             // Preserve prior messages and reopen the inline editor with the draft on pre-token stop or error.
             messages = previousMessages;
+            contextUsage = previousContextUsage;
             editingIndex = targetIndex;
             editDraft = editedText;
             reopenEditor = true;
@@ -1425,6 +1445,8 @@
                 canFork={message.id !== undefined}
                 forkDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt}
                 onFork={() => void forkFrom(message)}
+                hitOutputLimit={Boolean(message.hitOutputLimit)}
+                outputTokens={message.outputTokens ?? 0}
               />
             </div>
           {/if}
@@ -1440,6 +1462,15 @@
               <path d="M8 3.5v9M4 8.5l4 4 4-4" />
             </svg>
           </button>
+        {/if}
+        {#if contextNotice}
+          <div class="context-strip" role="status">
+            <span class="context-strip-text">
+              <i class="warn"></i>
+              <span>{contextNotice}</span>
+            </span>
+            <a class="context-adjust" href="/settings#context">Adjust</a>
+          </div>
         {/if}
         {@render composerBlock()}
       </div>
@@ -1748,6 +1779,41 @@
   }
   .jump:hover { background: var(--selected); }
 
+  .context-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 0 6px 8px;
+    font-size: var(--text-meta);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .context-strip-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+  }
+  .context-strip-text span {
+    overflow-wrap: anywhere;
+    line-height: 1.4;
+  }
+  .context-adjust {
+    flex: none;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    color: var(--muted);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+  }
+  .context-adjust:hover { background: var(--elevated); color: var(--text); }
+
   .composer {
     position: relative;
     display: flex;
@@ -1978,6 +2044,7 @@
 
   i { display: inline-block; background: var(--muted); width: 6px; height: 6px; border-radius: var(--round-radius); flex: none; }
   i.live { background: var(--live); }
+  i.warn { background: var(--warn); }
 
   @media (width < 760px) {
     .centered-stage { padding: 14px; }

@@ -135,6 +135,9 @@ async fn next_hybrid_event(mut state: HybridLoopState) -> Option<(StreamEvent, H
             Some(StreamEvent::Sources(sources)) => {
                 state.pending.push_back(StreamEvent::Sources(sources));
             }
+            Some(StreamEvent::Context(usage)) => {
+                state.pending.push_back(StreamEvent::Context(usage));
+            }
             Some(StreamEvent::Done) | None => {
                 flush_remainder(&mut state);
                 state.pending.push_back(StreamEvent::Done);

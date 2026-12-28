@@ -2,19 +2,22 @@ use std::str::FromStr;
 
 use garde::Validate;
 use protocol::{
-    ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    CreatePromptPresetRequest, DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING,
-    DEFAULT_ENABLE_WEB_SEARCH, DownloadHubWeightRequest, EditConversationMessageRequest,
-    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
-    HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
-    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
-    IDLE_UNLOAD_MINUTES_MIN, LinkLocalWeightRequest, LinkedLocalWeight, MemoryFit, MemoryFitLevel,
-    MemoryKind, PROMPT_PRESET_NAME_MAX_CHARS, ParsedMessage, PromptPreset, RegenerateReplyRequest,
-    ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest, Settings, SettingsPatch,
-    StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG,
-    TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, UpdatePromptPresetRequest, WebSource,
-    WeightDownloadState, WeightHealthResponse, WeightRecord, WeightSource, WeightVariant,
-    WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, ChatMessage, ChatRequest, ContextUsage, Conversation,
+    ConversationSummary, CreateConversationRequest, CreatePromptPresetRequest,
+    DEFAULT_CONTEXT_LENGTH, DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING,
+    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DownloadHubWeightRequest,
+    EditConversationMessageRequest, EngineStatus, ForkConversationRequest, GenerationParams,
+    HealthResponse, HostMemory, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
+    HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
+    HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, KvCacheQuant,
+    LinkLocalWeightRequest, LinkedLocalWeight, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN,
+    MemoryFit, MemoryFitLevel, MemoryKind, PROMPT_PRESET_NAME_MAX_CHARS, ParsedMessage,
+    PromptPreset, RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
+    TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
+    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource, WeightDownloadState,
+    WeightHealthResponse, WeightRecord, WeightSource, WeightVariant, WeightsFormat,
+    WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -29,10 +32,26 @@ fn health_and_weight_health_responses_round_trip_json() {
         status: EngineStatus::Ready,
         weights_name: "local-weights.gguf".to_string(),
         error: None,
+        max_context_length: Some(32_768),
     };
     let encoded = serde_json::to_string(&ready).unwrap();
+    assert!(encoded.contains(r#""max_context_length":32768"#));
     let decoded: WeightHealthResponse = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded, ready);
+
+    let unloaded = WeightHealthResponse {
+        status: EngineStatus::Unloaded,
+        weights_name: "No weights loaded".to_string(),
+        error: None,
+        max_context_length: None,
+    };
+    let encoded_unloaded = serde_json::to_string(&unloaded).unwrap();
+    assert!(!encoded_unloaded.contains("max_context_length"));
+    let legacy: WeightHealthResponse = serde_json::from_str(
+        r#"{"status":"unloaded","weights_name":"No weights loaded","error":null}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy, unloaded);
 }
 
 #[test]
@@ -67,6 +86,14 @@ fn stream_event_sse_decodes_frames_and_ignores_blanks() {
             url: "https://doc.rust-lang.org".to_string(),
             snippet: Some("Official documentation".to_string()),
         }]),
+        StreamEvent::Context(ContextUsage {
+            prompt_tokens: 6_420,
+            output_tokens: 1_096,
+            context_limit: 8_192,
+            weights_context_limit: 32_768,
+            omitted_messages: 4,
+            hit_output_limit: true,
+        }),
         StreamEvent::Done,
         StreamEvent::Error("runner offline".to_string()),
     ] {
@@ -210,6 +237,43 @@ fn settings_patch_distinguishes_omitted_null_and_present_values() {
     let set_idle: SettingsPatch = serde_json::from_str(r#"{"idle_unload_minutes": 15}"#).unwrap();
     assert_eq!(set_idle.idle_unload_minutes, Some(Some(15)));
     assert!(set_idle.validate().is_ok());
+
+    assert_eq!(patch.context_length, None);
+    assert_eq!(patch.max_output_tokens, None);
+    assert_eq!(patch.kv_cache_quant, None);
+
+    let clear_output: SettingsPatch = serde_json::from_str(
+        r#"{"max_output_tokens": null, "context_length": 32768, "kv_cache_quant": "q8_0"}"#,
+    )
+    .unwrap();
+    assert_eq!(clear_output.context_length, Some(32_768));
+    assert_eq!(clear_output.max_output_tokens, Some(None));
+    assert_eq!(clear_output.kv_cache_quant, Some(KvCacheQuant::Q8_0));
+    assert!(clear_output.validate().is_ok());
+
+    let set_output: SettingsPatch =
+        serde_json::from_str(r#"{"max_output_tokens": 2048, "kv_cache_quant": "q4_0"}"#).unwrap();
+    assert_eq!(set_output.max_output_tokens, Some(Some(2_048)));
+    assert_eq!(set_output.kv_cache_quant, Some(KvCacheQuant::Q4_0));
+    assert!(set_output.validate().is_ok());
+
+    for (variant, wire) in [
+        (KvCacheQuant::F16, "f16"),
+        (KvCacheQuant::Q8_0, "q8_0"),
+        (KvCacheQuant::Q4_0, "q4_0"),
+    ] {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(
+            serde_json::to_string(&variant).unwrap(),
+            format!("\"{wire}\"")
+        );
+        assert_eq!(KvCacheQuant::from_str(wire).unwrap(), variant);
+        assert_eq!(
+            KvCacheQuant::from_str(&wire.to_uppercase()).unwrap(),
+            variant
+        );
+    }
+    assert!(KvCacheQuant::from_str("q2_k").is_err());
 }
 
 #[test]
@@ -225,17 +289,38 @@ fn settings_and_conversations_round_trip_json() {
         enable_thinking: false,
         enable_web_search: true,
         enable_python: false,
+        context_length: 32_768,
+        max_output_tokens: Some(2_048),
+        kv_cache_quant: KvCacheQuant::Q8_0,
         storage_path: "/tmp/localchat.db".to_string(),
         conversation_count: 1,
         message_count: 2,
     };
     const { assert!(IDLE_UNLOAD_MINUTES_MIN == 1) };
     const { assert!(IDLE_UNLOAD_MINUTES_MAX == 1440) };
+    const { assert!(CONTEXT_LENGTH_MIN == 512) };
+    const { assert!(CONTEXT_LENGTH_MAX == 262_144) };
+    const { assert!(DEFAULT_CONTEXT_LENGTH == 8_192) };
+    const { assert!(MAX_OUTPUT_TOKENS_MIN == 128) };
+    const { assert!(MAX_OUTPUT_TOKENS_MAX == 65_536) };
+    const { assert!(matches!(DEFAULT_MAX_OUTPUT_TOKENS, Some(4_096))) };
     const { assert!(DEFAULT_ENABLE_THINKING) };
     const { assert!(DEFAULT_ENABLE_WEB_SEARCH) };
     const { assert!(protocol::DEFAULT_ENABLE_PYTHON) };
     assert!(GenerationParams::default().enable_thinking);
     assert!(GenerationParams::default().enable_python);
+    assert_eq!(
+        GenerationParams::default().context_length,
+        DEFAULT_CONTEXT_LENGTH
+    );
+    assert_eq!(
+        GenerationParams::default().max_output_tokens,
+        DEFAULT_MAX_OUTPUT_TOKENS
+    );
+    assert_eq!(
+        GenerationParams::default().kv_cache_quant,
+        KvCacheQuant::F16
+    );
     assert_eq!(
         settings.generation_params(),
         GenerationParams {
@@ -244,6 +329,9 @@ fn settings_and_conversations_round_trip_json() {
             system_prompt: Some("Be concise.".to_string()),
             enable_thinking: false,
             enable_python: false,
+            context_length: 32_768,
+            max_output_tokens: Some(2_048),
+            kv_cache_quant: KvCacheQuant::Q8_0,
         }
     );
     let encoded_settings = serde_json::to_string(&settings).unwrap();
@@ -670,6 +758,52 @@ fn garde_validates_all_inbound_io_request_payloads() {
         .validate()
         .is_err()
     );
+    assert!(
+        SettingsPatch {
+            context_length: Some(CONTEXT_LENGTH_MIN),
+            max_output_tokens: Some(Some(MAX_OUTPUT_TOKENS_MIN)),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        SettingsPatch {
+            context_length: Some(CONTEXT_LENGTH_MAX),
+            max_output_tokens: Some(Some(MAX_OUTPUT_TOKENS_MAX)),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        SettingsPatch {
+            max_output_tokens: Some(None),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    for invalid in [
+        SettingsPatch {
+            context_length: Some(CONTEXT_LENGTH_MIN - 1),
+            ..Default::default()
+        },
+        SettingsPatch {
+            context_length: Some(CONTEXT_LENGTH_MAX + 1),
+            ..Default::default()
+        },
+        SettingsPatch {
+            max_output_tokens: Some(Some(MAX_OUTPUT_TOKENS_MIN - 1)),
+            ..Default::default()
+        },
+        SettingsPatch {
+            max_output_tokens: Some(Some(MAX_OUTPUT_TOKENS_MAX + 1)),
+            ..Default::default()
+        },
+    ] {
+        assert!(invalid.validate().is_err());
+    }
 }
 
 #[test]

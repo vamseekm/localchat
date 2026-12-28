@@ -130,28 +130,34 @@ impl<T: Send + Sync + 'static> WeightsLifecycle<T> {
         }
     }
 
-    /// Returns the current [`WeightHealthResponse`] using `name_of` to extract the loaded display
-    /// name.
+    /// Returns the current [`WeightHealthResponse`] using `describe` to extract the loaded display
+    /// name and optional trained context-length ceiling.
     ///
     /// # Panics
     /// Panics if the internal state mutex is poisoned.
-    pub fn status(&self, name_of: impl FnOnce(&T) -> &str) -> WeightHealthResponse {
+    pub fn status(&self, describe: impl FnOnce(&T) -> (&str, Option<u32>)) -> WeightHealthResponse {
         match &self.core.lock().state {
             LifecycleState::Unloaded => WeightHealthResponse {
                 status: EngineStatus::Unloaded,
                 weights_name: "No weights loaded".to_string(),
                 error: Some("Download weights on the Weights page to run locally.".to_string()),
+                max_context_length: None,
             },
             LifecycleState::Loading { weights_name } => WeightHealthResponse {
                 status: EngineStatus::Loading,
                 weights_name: weights_name.clone(),
                 error: Some("Loading weights...".to_string()),
+                max_context_length: None,
             },
-            LifecycleState::Ready(loaded) => WeightHealthResponse {
-                status: EngineStatus::Ready,
-                weights_name: name_of(loaded).to_string(),
-                error: None,
-            },
+            LifecycleState::Ready(loaded) => {
+                let (weights_name, max_context_length) = describe(loaded);
+                WeightHealthResponse {
+                    status: EngineStatus::Ready,
+                    weights_name: weights_name.to_string(),
+                    error: None,
+                    max_context_length,
+                }
+            }
             LifecycleState::Failed {
                 weights_name,
                 error,
@@ -159,6 +165,7 @@ impl<T: Send + Sync + 'static> WeightsLifecycle<T> {
                 status: EngineStatus::Failed,
                 weights_name: weights_name.clone(),
                 error: Some(error.clone()),
+                max_context_length: None,
             },
         }
     }

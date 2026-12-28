@@ -3,10 +3,12 @@
 //! Probes static host memory topology once at [`crate::WeightStore`] startup (Apple Silicon /
 //! discrete Metal on macOS, sysfs DRM + dynamic NVML on Linux, dynamic DXGI on Windows, with
 //! `sysinfo` system RAM fallback everywhere) so high-frequency download polls incur zero syscalls.
-//! Estimates full load footprint (`weights + runtime overhead + FP16 KV cache`) against the safe
-//! usable memory budget.
+//! Estimates full load footprint (`weights + runtime overhead + KV cache`) against the safe usable
+//! memory budget using the configured context length and KV cache quantization.
 
-use protocol::{HostMemory, MemoryFit, MemoryFitLevel, MemoryKind};
+use protocol::{
+    CONTEXT_LENGTH_MIN, HostMemory, KvCacheQuant, MemoryFit, MemoryFitLevel, MemoryKind,
+};
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 const MIB: u64 = 1024 * 1024;
@@ -33,6 +35,8 @@ pub(crate) fn estimate_fit(
     quantization: &str,
     parameters: Option<&str>,
     context_length: Option<u64>,
+    configured_context_length: u32,
+    kv_cache_quant: KvCacheQuant,
 ) -> Option<MemoryFit> {
     if size_bytes == 0 {
         return None;
@@ -42,16 +46,19 @@ pub(crate) fn estimate_fit(
     let extra_runtime = (size_bytes / 25).min(MAX_EXTRA_RUNTIME_OVERHEAD_BYTES);
     let runtime_overhead_bytes = BASE_RUNTIME_OVERHEAD_BYTES.saturating_add(extra_runtime);
 
-    // 2. Estimate FP16 KV cache footprint at an 8K practical working window (clamped by context).
+    // 2. Estimate KV cache footprint scaled by configured context length (clamped to weights'
+    //    trained context ceiling when known) and KV cache quantization factor.
     let params_b = parameters
         .and_then(parse_parameters_billions)
         .unwrap_or_else(|| infer_parameters_billions(size_bytes, quantization));
+    let target_ctx = u64::from(configured_context_length.max(CONTEXT_LENGTH_MIN));
     let working_ctx = context_length
         .filter(|&ctx| ctx > 0)
-        .unwrap_or(DEFAULT_FIT_CONTEXT_TOKENS)
-        .min(DEFAULT_FIT_CONTEXT_TOKENS);
+        .map_or(target_ctx, |weights_ctx| target_ctx.min(weights_ctx));
     let ctx_scale = working_ctx as f64 / DEFAULT_FIT_CONTEXT_TOKENS as f64;
-    let kv_cache_bytes = (KV_CACHE_BYTES_AT_1B_8K * params_b.sqrt() * ctx_scale).round() as u64;
+    let kv_factor = kv_quant_memory_factor(kv_cache_quant);
+    let kv_cache_bytes =
+        (KV_CACHE_BYTES_AT_1B_8K * params_b.sqrt() * ctx_scale * kv_factor).round() as u64;
 
     let kv_overhead_bytes = runtime_overhead_bytes.saturating_add(kv_cache_bytes);
     let estimated_bytes = size_bytes.saturating_add(kv_overhead_bytes);
@@ -66,6 +73,15 @@ pub(crate) fn estimate_fit(
         kv_overhead_bytes,
         budget_bytes,
     })
+}
+
+/// Returns the approximate KV-cache byte scaling factor relative to FP16 for `quant`.
+fn kv_quant_memory_factor(quant: KvCacheQuant) -> f64 {
+    match quant {
+        KvCacheQuant::F16 => 1.0,
+        KvCacheQuant::Q8_0 => 0.53,
+        KvCacheQuant::Q4_0 => 0.28,
+    }
 }
 
 /// Computes safe usable system RAM after reserving `clamp(20% of total RAM, 2 GiB, 8 GiB)` for the

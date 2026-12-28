@@ -2,7 +2,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parseReply, parseReplySegments, readReply } from '../../src/lib/chat/protocol.js';
+import {
+  formatContextNotice,
+  parseReply,
+  parseReplySegments,
+  readReply
+} from '../../src/lib/chat/protocol.js';
 
 test('thinking and answer match the Rust protocol examples', () => {
   const rust = readFileSync(new URL('../../../tests/protocol/tests/protocol.rs', import.meta.url), 'utf8');
@@ -93,4 +98,67 @@ test('hides partial streaming tags and skips malformed python_run blocks', () =>
     { type: 'thinking', text: 'Plan', open: false },
     { type: 'answer', text: 'Final' }
   ]);
+});
+
+test('delivers context usage frames and formats threshold and omission notices', async () => {
+  const wire = [
+    'data: {"type":"context","data":{"prompt_tokens":6420,"output_tokens":0,"context_limit":8192,"weights_context_limit":32768,"omitted_messages":0,"hit_output_limit":false}}',
+    'data: {"type":"token","data":"Long reply"}',
+    'data: {"type":"context","data":{"prompt_tokens":6420,"output_tokens":1096,"context_limit":8192,"weights_context_limit":32768,"omitted_messages":4,"hit_output_limit":true}}',
+    'data: {"type":"done"}'
+  ].join('\n\n') + '\n\n';
+
+  /** @type {string[]} */
+  const tokens = [];
+  /** @type {import('../../src/lib/chat/protocol.js').ContextUsage[]} */
+  const contexts = [];
+  await readReply(
+    new Response(wire),
+    token => tokens.push(token),
+    undefined,
+    usage => contexts.push(usage)
+  );
+  assert.deepEqual(tokens, ['Long reply']);
+  assert.equal(contexts.length, 2);
+  assert.equal(contexts[0].output_tokens, 0);
+  assert.equal(contexts[1].hit_output_limit, true);
+
+  assert.equal(formatContextNotice(null), null);
+  assert.equal(
+    formatContextNotice({
+      prompt_tokens: 6143,
+      output_tokens: 0,
+      context_limit: 8192,
+      weights_context_limit: 32768,
+      omitted_messages: 0,
+      hit_output_limit: false
+    }),
+    null
+  );
+  assert.equal(
+    formatContextNotice({
+      prompt_tokens: 6144,
+      output_tokens: 0,
+      context_limit: 8192,
+      weights_context_limit: 32768,
+      omitted_messages: 0,
+      hit_output_limit: false
+    }),
+    '6,144 / 8,192 tokens'
+  );
+  assert.equal(
+    formatContextNotice({
+      prompt_tokens: 4000,
+      output_tokens: 500,
+      context_limit: 8192,
+      weights_context_limit: 32768,
+      omitted_messages: 1,
+      hit_output_limit: false
+    }),
+    '1 earlier message omitted · 4,500 / 8,192 tokens'
+  );
+  assert.equal(
+    formatContextNotice(contexts[1]),
+    '4 earlier messages omitted · 7,516 / 8,192 tokens'
+  );
 });

@@ -86,6 +86,19 @@ pub struct WeightHealthResponse {
     pub status: EngineStatus,
     pub weights_name: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_length: Option<u32>,
+}
+
+/// Token accounting and context-window state emitted during chat generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub prompt_tokens: u32,
+    pub output_tokens: u32,
+    pub context_limit: u32,
+    pub weights_context_limit: u32,
+    pub omitted_messages: u32,
+    pub hit_output_limit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +107,7 @@ pub enum StreamEvent {
     Token(String),
     ResearchStatus(ResearchStatus),
     Sources(Vec<WebSource>),
+    Context(ContextUsage),
     Done,
     Error(String),
 }

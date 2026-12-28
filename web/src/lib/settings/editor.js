@@ -3,6 +3,9 @@ export const PROMPT_PRESET_NAME_MAX = 80;
 export const defaults = {
   auto_load_last_weights: true,
   idle_unload_minutes: /** @type {number | null} */ (null),
+  context_length: 8192,
+  max_output_tokens: /** @type {number | null} */ (4096),
+  kv_cache_quant: /** @type {'f16' | 'q8_0' | 'q4_0'} */ ('f16'),
   enable_thinking: true,
   enable_web_search: true,
   enable_python: true,
@@ -18,6 +21,38 @@ export const idleUnloadOptions = /** @type {const} */ ([
   { label: '30m', value: 30 },
   { label: '1h', value: 60 }
 ]);
+
+export const contextLengthOptions = /** @type {const} */ ([
+  { label: '4K', value: 4096 },
+  { label: '8K', value: 8192 },
+  { label: '16K', value: 16384 },
+  { label: '32K', value: 32768 },
+  { label: '64K', value: 65536 },
+  { label: '128K', value: 131072 }
+]);
+
+export const maxOutputOptions = /** @type {const} */ ([
+  { label: '512', value: 512 },
+  { label: '1K', value: 1024 },
+  { label: '2K', value: 2048 },
+  { label: '4K', value: 4096 },
+  { label: '8K', value: 8192 },
+  { label: 'Max', value: null }
+]);
+
+export const kvCacheOptions = /** @type {const} */ ([
+  { label: 'FP16', value: 'f16' },
+  { label: 'Q8_0', value: 'q8_0' },
+  { label: 'Q4_0', value: 'q4_0' }
+]);
+
+const tokenNumberFormat = new Intl.NumberFormat('en-US');
+
+/** Format an exact integer token count with thousands separators.
+ * @param {number} tokens */
+export function formatTokens(tokens) {
+  return tokenNumberFormat.format(Math.max(0, Math.round(tokens)));
+}
 
 /** @param {'temperature' | 'top_p'} field
  * @param {number} value

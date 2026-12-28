@@ -18,12 +18,12 @@ use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use inference::{ActivityGuard, BoxFuture, InferenceEngine, UnloadError, WeightsTarget};
 use protocol::{
-    ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
-    CreatePromptPresetRequest, DownloadHubWeightRequest, EditConversationMessageRequest,
-    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
-    HubWeightFilesResponse, HubWeightSearchResponse, LinkLocalWeightRequest, MemoryFitLevel,
-    MemoryKind, PromptPreset, RegenerateReplyRequest, ResearchPhase, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
+    ChatMessage, ChatRequest, ContextUsage, Conversation, ConversationSummary,
+    CreateConversationRequest, CreatePromptPresetRequest, DownloadHubWeightRequest,
+    EditConversationMessageRequest, EngineStatus, ForkConversationRequest, GenerationParams,
+    HealthResponse, HostMemory, HubWeightFilesResponse, HubWeightSearchResponse, KvCacheQuant,
+    LinkLocalWeightRequest, MemoryFitLevel, MemoryKind, PromptPreset, RegenerateReplyRequest,
+    ResearchPhase, Role, SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
     UpdateConversationRequest, UpdatePromptPresetRequest, WebSource, WeightDownloadState,
     WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
@@ -294,6 +294,7 @@ impl MockEngine {
             status: EngineStatus::Ready,
             weights_name: name.to_string(),
             error: None,
+            max_context_length: Some(32_768),
         })
     }
 
@@ -302,6 +303,7 @@ impl MockEngine {
             status: EngineStatus::Unloaded,
             weights_name: "No weights loaded".to_string(),
             error: Some("Download weights on the Weights page to run locally.".to_string()),
+            max_context_length: None,
         })
     }
 
@@ -322,6 +324,7 @@ impl MockEngine {
             status: EngineStatus::Unloaded,
             weights_name: "No weights loaded".to_string(),
             error: Some("Download weights on the Weights page to run locally.".to_string()),
+            max_context_length: None,
         };
         self.idle_unloaded.store(true, Ordering::SeqCst);
     }
@@ -348,6 +351,7 @@ impl InferenceEngine for MockEngine {
                 status: EngineStatus::Ready,
                 weights_name: name.clone(),
                 error: None,
+                max_context_length: Some(32_768),
             };
             self.idle_unloaded.store(false, Ordering::SeqCst);
             Ok(name)
@@ -367,6 +371,7 @@ impl InferenceEngine for MockEngine {
                 status: EngineStatus::Unloaded,
                 weights_name: "No weights loaded".to_string(),
                 error: Some("Download weights on the Weights page to run locally.".to_string()),
+                max_context_length: None,
             };
             self.idle_unloaded.store(false, Ordering::SeqCst);
             Ok(())
@@ -448,6 +453,7 @@ async fn health_endpoint_reports_server_ok_and_weights_status_reflects_engine() 
             status: EngineStatus::Ready,
             weights_name: "local-weights.gguf".to_string(),
             error: None,
+            max_context_length: Some(32_768),
         }
     );
 
@@ -455,6 +461,7 @@ async fn health_endpoint_reports_server_ok_and_weights_status_reflects_engine() 
         status: EngineStatus::Loading,
         weights_name: "local-weights.gguf".to_string(),
         error: Some("Loading weights...".to_string()),
+        max_context_length: None,
     }));
     let loading_api = TestApi::spawn(ApiConfig::new().with_engine(loading_engine)).await;
     let loading_res: WeightHealthResponse = get_json!(loading_api, "/api/weights/status");
@@ -1040,6 +1047,7 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
         status: EngineStatus::Loading,
         weights_name: "Broken Test (GGUF) · Q4_K_M".to_string(),
         error: Some("Loading weights...".to_string()),
+        max_context_length: None,
     }));
     let loading_api = TestApi::spawn(
         ApiConfig::new()
@@ -1063,6 +1071,7 @@ async fn failed_weight_load_is_not_active_and_can_be_deleted() {
         status: EngineStatus::Failed,
         weights_name: "Broken Test (GGUF) · Q4_K_M".to_string(),
         error: Some("failed to load GGUF weights".to_string()),
+        max_context_length: None,
     }));
     let failed_api = TestApi::spawn(
         ApiConfig::new()
@@ -1388,6 +1397,7 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
                 status: EngineStatus::Ready,
                 weights_name: "Test Weights".to_string(),
                 error: None,
+                max_context_length: Some(32_768),
             }
         }
         fn load_weights(&self, _target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
@@ -1488,6 +1498,7 @@ impl InferenceEngine for ScriptedToolEngine {
             status: EngineStatus::Ready,
             weights_name: "Scripted Tool Engine".to_string(),
             error: None,
+            max_context_length: Some(32_768),
         }
     }
 
@@ -2099,6 +2110,7 @@ async fn weights_unload_returns_conflict_while_streaming_or_loading() {
         status: EngineStatus::Loading,
         weights_name: "Loading Test".to_string(),
         error: Some("Loading weights...".to_string()),
+        max_context_length: None,
     }));
     let loading_api = TestApi::spawn(ApiConfig::new().with_engine(loading_engine)).await;
     let conflict = loading_api.post("/api/weights/unload").await;
@@ -2318,6 +2330,7 @@ impl InferenceEngine for CapturingEngine {
             status: EngineStatus::Ready,
             weights_name: self.weights_name.lock().unwrap().clone(),
             error: None,
+            max_context_length: Some(32_768),
         }
     }
 
@@ -2364,6 +2377,7 @@ impl InferenceEngine for PreTokenStatusEngine {
             status: EngineStatus::Ready,
             weights_name: "Research Weights".to_string(),
             error: None,
+            max_context_length: Some(32_768),
         }
     }
 
@@ -2428,6 +2442,7 @@ impl InferenceEngine for GatedEngine {
             status: EngineStatus::Ready,
             weights_name: "Gated Weights".to_string(),
             error: None,
+            max_context_length: Some(32_768),
         }
     }
 
@@ -4454,4 +4469,217 @@ async fn local_gguf_linking_load_unlink_startup_hydration_and_missing_recovery()
         .await
         .unwrap();
     assert_eq!(final_settings.active_weight_id, None);
+}
+
+#[tokio::test]
+async fn context_settings_sync_weights_fit_forward_params_and_persist_streams_with_context_events()
+{
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    struct ContextEventEngine {
+        seen_params: Arc<Mutex<Vec<GenerationParams>>>,
+        passes: Mutex<usize>,
+    }
+
+    impl InferenceEngine for ContextEventEngine {
+        fn status(&self) -> WeightHealthResponse {
+            WeightHealthResponse {
+                status: EngineStatus::Ready,
+                weights_name: "Context Test Weights".to_string(),
+                error: None,
+                max_context_length: Some(16_384),
+            }
+        }
+
+        fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async move { Ok(target.name) })
+        }
+
+        fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn acquire_activity_guard(&self) -> ActivityGuard {
+            ActivityGuard::default()
+        }
+
+        fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+
+        fn was_idle_unloaded(&self) -> bool {
+            false
+        }
+
+        fn stream_chat(
+            &self,
+            _messages: Vec<ChatMessage>,
+            params: GenerationParams,
+        ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+            self.seen_params.lock().unwrap().push(params.clone());
+            let mut pass = self.passes.lock().unwrap();
+            let current = *pass;
+            *pass += 1;
+
+            let (tx, rx) = mpsc::unbounded();
+            let _ = tx.unbounded_send(StreamEvent::Context(ContextUsage {
+                prompt_tokens: 6_420,
+                output_tokens: 0,
+                context_limit: params.context_length.min(16_384),
+                weights_context_limit: 16_384,
+                omitted_messages: 4,
+                hit_output_limit: false,
+            }));
+            if current == 0 && params.enable_python {
+                let _ = tx.unbounded_send(StreamEvent::Token(
+                    "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"print(2 + 2)\"}}</tool_call>"
+                        .to_string(),
+                ));
+            } else {
+                let _ = tx.unbounded_send(StreamEvent::Token("Trimmed reply".to_string()));
+                let _ = tx.unbounded_send(StreamEvent::Context(ContextUsage {
+                    prompt_tokens: 6_420,
+                    output_tokens: 512,
+                    context_limit: params.context_length.min(16_384),
+                    weights_context_limit: 16_384,
+                    omitted_messages: 4,
+                    hit_output_limit: true,
+                }));
+            }
+            let _ = tx.unbounded_send(StreamEvent::Done);
+            Ok(rx)
+        }
+    }
+
+    let weights_dir = tempfile::tempdir().unwrap();
+    let catalog = vec![CatalogWeight {
+        id: "demo-16b".to_string(),
+        name: "Demo 16B".to_string(),
+        format: WeightsFormat::Gguf,
+        parameters: "16.0B".to_string(),
+        license: "Apache 2.0".to_string(),
+        variants: vec![CatalogVariant {
+            id: "demo-16b-q4".to_string(),
+            quantization: "Q4_K_M".to_string(),
+            repo: "demo/Demo-16B-GGUF".to_string(),
+            files: vec!["Demo-16B-Q4_K_M.gguf".to_string()],
+            size_bytes: 10 * GIB,
+        }],
+    }];
+    let host = HostMemory {
+        kind: MemoryKind::Unified,
+        total_ram_bytes: 36 * GIB,
+        gpu_memory_bytes: Some(27 * GIB),
+        usable_bytes: 27 * GIB,
+    };
+    let weights_store = Arc::new(
+        WeightStore::new(weights_dir.path().to_path_buf(), catalog).with_host_memory(Some(host)),
+    );
+    let seen_params = Arc::new(Mutex::new(Vec::new()));
+    let engine = Arc::new(ContextEventEngine {
+        seen_params: Arc::clone(&seen_params),
+        passes: Mutex::new(0),
+    });
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_weights(weights_store)
+            .with_engine(engine),
+    )
+    .await;
+
+    // 1. Weights status exposes trained ceiling and baseline memory fit uses 8K F16.
+    let status: WeightHealthResponse = get_json!(api, "/api/weights/status");
+    assert_eq!(status.max_context_length, Some(16_384));
+    let base_weights: WeightsResponse = get_json!(api, "/api/weights");
+    let base_kv = base_weights.weights[0].variants[0]
+        .fit
+        .unwrap()
+        .kv_overhead_bytes;
+
+    // 2. Patching context_length and kv_cache_quant updates memory fit and rejects out-of-range input.
+    let invalid = patch_json_resp!(
+        api,
+        "/api/settings",
+        &serde_json::json!({ "context_length": 256 })
+    );
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let updated: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &serde_json::json!({
+            "context_length": 32768,
+            "max_output_tokens": 512,
+            "kv_cache_quant": "f16",
+            "enable_web_search": false
+        })
+    );
+    assert_eq!(updated.context_length, 32_768);
+    assert_eq!(updated.max_output_tokens, Some(512));
+    assert_eq!(updated.kv_cache_quant, KvCacheQuant::F16);
+
+    let grown_weights: WeightsResponse = get_json!(api, "/api/weights");
+    let grown_kv = grown_weights.weights[0].variants[0]
+        .fit
+        .unwrap()
+        .kv_overhead_bytes;
+    assert!(grown_kv > base_kv * 2);
+
+    let quantized: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &serde_json::json!({
+            "max_output_tokens": null,
+            "kv_cache_quant": "q4_0"
+        })
+    );
+    assert_eq!(quantized.max_output_tokens, None);
+    assert_eq!(quantized.kv_cache_quant, KvCacheQuant::Q4_0);
+    let q4_weights: WeightsResponse = get_json!(api, "/api/weights");
+    let q4_kv = q4_weights.weights[0].variants[0]
+        .fit
+        .unwrap()
+        .kv_overhead_bytes;
+    assert!(q4_kv < grown_kv);
+
+    // 3. PersistingStream + Python tool loop forward Context events without cutting off persistence.
+    let conv: Conversation = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest::default()
+    )
+    .json()
+    .await
+    .unwrap();
+    let events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: "Compute 2+2 and reply.".to_string(),
+        }
+    );
+
+    let contexts: Vec<ContextUsage> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            StreamEvent::Context(usage) => Some(*usage),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        contexts.len() >= 3,
+        "expected Context events across tool passes, got {contexts:?}"
+    );
+    assert!(contexts.last().unwrap().hit_output_limit);
+    assert_eq!(contexts.last().unwrap().output_tokens, 512);
+    assert!(matches!(events.last(), Some(StreamEvent::Done)));
+
+    let recorded = seen_params.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].context_length, 32_768);
+    assert_eq!(recorded[0].max_output_tokens, None);
+    assert_eq!(recorded[0].kv_cache_quant, KvCacheQuant::Q4_0);
+
+    let reloaded: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    assert_eq!(reloaded.messages.len(), 2);
+    assert!(reloaded.messages[1].content.contains("Trimmed reply"));
+    assert!(reloaded.messages[1].content.contains("<python_run>"));
 }

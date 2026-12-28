@@ -7,7 +7,7 @@ description = "Async embedded SQLite storage for localchat"
 repository.workspace = true
 
 [dependencies]
-diesel = { version = "2.4", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
+diesel = { version = "2.4", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35", "32-column-tables"] }
 diesel-async = { version = "0.10", default-features = false, features = ["sqlite"] }
 diesel_migrations = { version = "2.4", default-features = false, features = ["sqlite"] }
 dirs = "6"

@@ -230,7 +230,10 @@ impl Stream for PersistingStream {
                 }
                 Poll::Ready(Some(Ok(to_axum_event(&StreamEvent::Sources(sources)))))
             }
-            Poll::Ready(Some(terminal)) => {
+            Poll::Ready(Some(StreamEvent::Context(usage))) => {
+                Poll::Ready(Some(Ok(to_axum_event(&StreamEvent::Context(usage)))))
+            }
+            Poll::Ready(Some(terminal @ (StreamEvent::Done | StreamEvent::Error(_)))) => {
                 // Drop the upstream GuardedStream immediately so the turn ActivityGuard releases
                 // before the terminal SSE frame reaches the client.
                 this.rx = None;

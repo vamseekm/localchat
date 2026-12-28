@@ -8,9 +8,10 @@ use std::sync::{
 use garde::Validate;
 use hf_hub::HFClient;
 use protocol::{
-    DownloadHubWeightRequest, HostMemory, HubAuxiliaryFile, HubWeightFilesResponse,
-    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, LinkedLocalWeight,
-    WeightDownloadState, WeightRecord, WeightSource, WeightVariant, WeightsFormat, WeightsResponse,
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, DEFAULT_CONTEXT_LENGTH, DownloadHubWeightRequest,
+    HostMemory, HubAuxiliaryFile, HubWeightFilesResponse, HubWeightSearchResponse, HubWeightSort,
+    HubWeightVariant, KvCacheQuant, LinkedLocalWeight, WeightDownloadState, WeightRecord,
+    WeightSource, WeightVariant, WeightsFormat, WeightsResponse,
 };
 use tokio::task::AbortHandle;
 use xet_runtime::core::XetRuntime;
@@ -43,6 +44,7 @@ pub struct WeightStore {
     endpoint: Option<String>,
     hf_home: Option<PathBuf>,
     host_memory: Option<HostMemory>,
+    context_config: Mutex<(u32, KvCacheQuant)>,
     catalog: Vec<CatalogWeight>,
     dynamic: Mutex<HashMap<String, VariantEntry>>,
     linked: Mutex<HashMap<String, LinkedLocalWeight>>,
@@ -73,6 +75,7 @@ impl WeightStore {
             endpoint: None,
             hf_home: None,
             host_memory: probe_host_memory(),
+            context_config: Mutex::new((DEFAULT_CONTEXT_LENGTH, KvCacheQuant::default())),
             catalog,
             dynamic: Mutex::new(HashMap::new()),
             linked: Mutex::new(HashMap::new()),
@@ -114,6 +117,16 @@ impl WeightStore {
     pub fn with_host_memory(mut self, host_memory: Option<HostMemory>) -> Self {
         self.host_memory = host_memory;
         self
+    }
+
+    /// Updates the configured context length and KV cache quantization used by memory-fit
+    /// estimation in [`Self::snapshot`] and [`Self::list_hub_variants`].
+    ///
+    /// # Panics
+    /// Panics if the internal context configuration mutex is poisoned.
+    pub fn set_context_config(&self, context_length: u32, kv_cache_quant: KvCacheQuant) {
+        let clamped = context_length.clamp(CONTEXT_LENGTH_MIN, CONTEXT_LENGTH_MAX);
+        *self.lock_context_config() = (clamped, kv_cache_quant);
     }
 
     /// Validates and inspects a user-supplied local `.gguf` file or split-shard set stored outside
@@ -237,6 +250,7 @@ impl WeightStore {
         let mut auxiliary_files: Vec<HubAuxiliaryFile> = Vec::new();
         let card_params = card.as_ref().and_then(|c| c.parameters.as_deref());
         let card_ctx = card.as_ref().and_then(|c| c.context_length);
+        let (configured_ctx, kv_quant) = *self.lock_context_config();
         {
             let coord = self.lock_coordinator();
             for (repo, partition) in per_repo {
@@ -264,6 +278,8 @@ impl WeightStore {
                             &variant.quantization,
                             card_params,
                             card_ctx,
+                            configured_ctx,
+                            kv_quant,
                         )
                     });
                     variants.push(HubWeightVariant {
@@ -382,6 +398,7 @@ impl WeightStore {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
+        let (configured_ctx, kv_quant) = *self.lock_context_config();
         let coord = self.lock_coordinator();
         let build_variant =
             |variant: &CatalogVariant, active_label: &str, parameters: Option<&str>| {
@@ -403,6 +420,8 @@ impl WeightStore {
                         &variant.quantization,
                         parameters,
                         None,
+                        configured_ctx,
+                        kv_quant,
                     )
                 });
                 WeightVariant {
@@ -468,7 +487,15 @@ impl WeightStore {
             let (download, fit) = match live_local_size(&entry) {
                 Some(live_size) => {
                     let fit = self.host_memory.as_ref().and_then(|host| {
-                        estimate_fit(host, live_size, &entry.quantization, None, None)
+                        estimate_fit(
+                            host,
+                            live_size,
+                            &entry.quantization,
+                            None,
+                            None,
+                            configured_ctx,
+                            kv_quant,
+                        )
                     });
                     (
                         WeightDownloadState::Downloaded {
@@ -750,6 +777,13 @@ impl WeightStore {
         self.linked
             .lock()
             .expect("linked local weights lock poisoned")
+    }
+
+    /// Locks the configured `(context_length, kv_cache_quant)` memory-fit tuple (panics if poisoned).
+    fn lock_context_config(&self) -> MutexGuard<'_, (u32, KvCacheQuant)> {
+        self.context_config
+            .lock()
+            .expect("context config lock poisoned")
     }
 
     /// Builds an [`HFClient`] pinned to `self.cache_dir` and any configured custom Hub endpoint.

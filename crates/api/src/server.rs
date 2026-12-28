@@ -57,6 +57,14 @@ impl ApiServer {
             .await
             .map_err(|err| err.to_string())?;
         weights.load_linked_weights(linked_weights);
+        let initial_settings = storage
+            .get_settings()
+            .await
+            .map_err(|err| err.to_string())?;
+        weights.set_context_config(
+            initial_settings.context_length,
+            initial_settings.kv_cache_quant,
+        );
         let tools = config
             .tools
             .unwrap_or_else(|| Arc::new(ToolRegistry::with_default_web_research()));

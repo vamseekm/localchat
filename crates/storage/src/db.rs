@@ -10,8 +10,9 @@ use diesel_async::RunQueryDsl;
 use diesel_async::sync_connection_wrapper::SyncConnectionWrapper;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use protocol::{
-    DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_TEMPERATURE,
-    DEFAULT_TOP_P,
+    DEFAULT_CONTEXT_LENGTH, DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_THINKING,
+    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+    KvCacheQuant,
 };
 
 use crate::{error::StorageError, models::SettingsRow, schema::settings};
@@ -93,6 +94,9 @@ pub(crate) async fn open_and_initialize(db_url: String) -> Result<AsyncSqliteCon
         enable_web_search: DEFAULT_ENABLE_WEB_SEARCH,
         enable_python: DEFAULT_ENABLE_PYTHON,
         idle_unload_minutes: None,
+        context_length: DEFAULT_CONTEXT_LENGTH as i32,
+        max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS.map(|v| v as i32),
+        kv_cache_quant: KvCacheQuant::default().as_str().to_string(),
     };
     diesel::insert_into(settings::table)
         .values(&defaults)

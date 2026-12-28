@@ -24,6 +24,9 @@ pub(crate) struct SettingsRow {
     pub(crate) enable_web_search: bool,
     pub(crate) enable_python: bool,
     pub(crate) idle_unload_minutes: Option<i32>,
+    pub(crate) context_length: i32,
+    pub(crate) max_output_tokens: Option<i32>,
+    pub(crate) kv_cache_quant: String,
 }
 
 /// Database row for the `prompt_presets` table.

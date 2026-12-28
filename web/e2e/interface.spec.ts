@@ -45,6 +45,9 @@ async function mockApp(page: Page) {
     active_weight_id: 'qwen3-8b:q4' as string | null,
     auto_load_last_weights: true,
     idle_unload_minutes: null as number | null,
+    context_length: 8192,
+    max_output_tokens: 4096 as number | null,
+    kv_cache_quant: 'f16' as 'f16' | 'q8_0' | 'q4_0',
     enable_thinking: true,
     enable_web_search: true,
     enable_python: true,
@@ -162,7 +165,7 @@ async function mockApp(page: Page) {
         });
       }
       const weightsName = activeId === 'qwen3-14b:q8' ? 'Qwen3 14B · Q8_0' : 'Qwen3 8B · Q4_K_M';
-      return route.fulfill({ json: { status: 'ready', weights_name: weightsName } });
+      return route.fulfill({ json: { status: 'ready', weights_name: weightsName, max_context_length: 32768 } });
     }
     if (path === '/api/weights') return route.fulfill({ json: { host_memory: hostMemory, weights: makeWeights() } });
     if (path === '/api/weights/unload' && req.method() === 'POST') {
@@ -1282,4 +1285,156 @@ test('Option 1 local GGUF linking bar, Unlink vs Delete, Missing state, and narr
   // 6. Settings Last active shows Missing for a missing linked local weight.
   await page.goto('/settings');
   await expect(page.getByText('Llama 3.1 8B · Q6_K · Local · Missing')).toBeVisible();
+});
+
+test('Settings Context card saves immediately with active ceiling and Chat shows quiet context notice only at threshold', async ({ page }) => {
+  let settings = {
+    active_conversation_id: 'c1',
+    active_weight_id: 'qwen3-8b:q4',
+    auto_load_last_weights: true,
+    idle_unload_minutes: null as number | null,
+    context_length: 8192,
+    max_output_tokens: 4096 as number | null,
+    kv_cache_quant: 'f16' as 'f16' | 'q8_0' | 'q4_0',
+    enable_thinking: true,
+    enable_web_search: true,
+    enable_python: true,
+    temperature: 0.7,
+    top_p: 0.9,
+    system_prompt: 'Answer concisely.' as string | null,
+    storage_path: '/tmp/localchat.db'
+  };
+  const patches: Record<string, unknown>[] = [];
+  let streamTurn = 0;
+  const now = Date.now();
+  const conversations = [
+    { id: 'c1', title: 'Long planning thread', updated_at: now },
+    { id: 'c2', title: 'Fresh chat', updated_at: now - 10_000 }
+  ];
+  const messagesById: Record<string, { id: number; role: 'user' | 'assistant'; content: string }[]> = {
+    c1: [
+      { id: 1, role: 'user', content: 'Initial question' },
+      { id: 2, role: 'assistant', content: 'Initial answer' }
+    ],
+    c2: []
+  };
+
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (path === '/api/settings') {
+      if (req.method() === 'PATCH') {
+        const patch = req.postDataJSON();
+        patches.push(patch);
+        settings = { ...settings, ...patch };
+      }
+      return route.fulfill({ json: settings });
+    }
+    if (path === '/api/settings/selection-tickets') return route.fulfill({ json: 1 });
+    if (path === '/api/prompt-presets') return route.fulfill({ json: [] });
+    if (path === '/api/weights') return route.fulfill({ json: { weights: [] } });
+    if (path === '/api/weights/status') {
+      return route.fulfill({
+        json: { status: 'ready', weights_name: 'Qwen3 8B · Q4_K_M', max_context_length: 16384 }
+      });
+    }
+    if (path === '/api/conversations') return route.fulfill({ json: conversations });
+    if (path === '/api/conversations/c1') {
+      return route.fulfill({ json: { ...conversations[0], messages: messagesById.c1 } });
+    }
+    if (path === '/api/conversations/c2') {
+      return route.fulfill({ json: { ...conversations[1], messages: messagesById.c2 } });
+    }
+    if (path === '/api/conversations/c1/messages' && req.method() === 'POST') {
+      const body = req.postDataJSON() as { content: string };
+      streamTurn += 1;
+      const baseId = 10 * streamTurn;
+      messagesById.c1 = [
+        ...messagesById.c1,
+        { id: baseId, role: 'user', content: body.content },
+        { id: baseId + 1, role: 'assistant', content: streamTurn === 1 ? 'Short reply' : 'Trimmed reply' }
+      ];
+      const frames =
+        streamTurn === 1
+          ? [
+              'data: {"type":"context","data":{"prompt_tokens":1200,"output_tokens":0,"context_limit":8192,"weights_context_limit":16384,"omitted_messages":0,"hit_output_limit":false}}',
+              'data: {"type":"token","data":"Short reply"}',
+              'data: {"type":"context","data":{"prompt_tokens":1200,"output_tokens":80,"context_limit":8192,"weights_context_limit":16384,"omitted_messages":0,"hit_output_limit":false}}',
+              'data: {"type":"done"}'
+            ]
+          : [
+              'data: {"type":"context","data":{"prompt_tokens":7004,"output_tokens":0,"context_limit":8192,"weights_context_limit":16384,"omitted_messages":4,"hit_output_limit":false}}',
+              'data: {"type":"token","data":"Trimmed reply"}',
+              'data: {"type":"context","data":{"prompt_tokens":7004,"output_tokens":512,"context_limit":8192,"weights_context_limit":16384,"omitted_messages":4,"hit_output_limit":true}}',
+              'data: {"type":"done"}'
+            ];
+      return route.fulfill({ contentType: 'text/event-stream', body: frames.join('\n\n') + '\n\n' });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  // 1. Settings Context card saves immediately without losing unsaved Generation edits, and shows Active ceiling only when configured > weights ceiling.
+  await page.goto('/settings');
+  const contextCard = page.locator('section#context');
+  await expect(contextCard).toBeVisible();
+  await expect(contextCard.getByText('Active ceiling')).toHaveCount(0);
+
+  const systemPrompt = page.getByLabel('System prompt');
+  await systemPrompt.fill('Unsaved draft prompt');
+  await expect(page.locator('span[role="status"]')).toHaveText('Unsaved');
+
+  const ctxGroup = contextCard.getByRole('group', { name: 'Context length' });
+  await ctxGroup.getByRole('button', { name: '32K', exact: true }).click();
+  await expect(ctxGroup.getByRole('button', { name: '32K', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(contextCard.getByText('Active ceiling')).toBeVisible();
+  await expect(contextCard.getByText('16,384 tokens')).toBeVisible();
+  await expect(systemPrompt).toHaveValue('Unsaved draft prompt');
+  await expect(page.locator('span[role="status"]')).toHaveText('Unsaved');
+
+  const outGroup = contextCard.getByRole('group', { name: 'Max output' });
+  await outGroup.getByRole('button', { name: 'Max', exact: true }).click();
+  await expect(outGroup.getByRole('button', { name: 'Max', exact: true })).toHaveAttribute('aria-pressed', 'true');
+
+  const kvGroup = contextCard.getByRole('group', { name: 'KV cache' });
+  await kvGroup.getByRole('button', { name: 'Q8_0', exact: true }).click();
+  await expect(kvGroup.getByRole('button', { name: 'Q8_0', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  expect(patches).toEqual([
+    { context_length: 32768 },
+    { max_output_tokens: null },
+    { kv_cache_quant: 'q8_0' }
+  ]);
+
+  await ctxGroup.getByRole('button', { name: '8K', exact: true }).click();
+  await expect(contextCard.getByText('Active ceiling')).toHaveCount(0);
+
+  // 2. Chat shows zero extra UI below 75% usage, then shows quiet strip + output limit note when trimmed/capped.
+  await page.goto('/chat/c1');
+  const box = page.getByRole('textbox', { name: 'Message' });
+  await box.fill('Normal short turn');
+  await box.press('Enter');
+  await expect(page.getByText('Short reply')).toBeVisible();
+  await expect(page.locator('.context-strip')).toHaveCount(0);
+  await expect(page.locator('.output-limit-note')).toHaveCount(0);
+
+  await box.fill('Long overflow turn');
+  await box.press('Enter');
+  await expect(page.getByText('Trimmed reply')).toBeVisible();
+  await expect(page.locator('.context-strip')).toContainText('4 earlier messages omitted · 7,516 / 8,192 tokens');
+  await expect(page.locator('.output-limit-note')).toHaveText('Reached 512-token output limit');
+
+  // Narrow viewport keeps both context strip and reply footer clean with zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('.context-strip')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+
+  // Clicking Adjust navigates directly to /settings#context.
+  await page.locator('.context-adjust').click();
+  await expect(page).toHaveURL(/\/settings#context$/);
+  await expect(page.locator('section#context')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+
+  // Switching to another conversation clears the context strip.
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await page.goto('/chat/c2');
+  await expect(page.locator('.context-strip')).toHaveCount(0);
 });

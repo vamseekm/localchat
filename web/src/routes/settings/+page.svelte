@@ -1,12 +1,16 @@
-<!-- Settings manages weights lifecycle defaults, generation defaults, prompt presets, and read-only storage info. -->
+<!-- Settings manages weights lifecycle defaults, context defaults, generation defaults, prompt presets, and read-only storage info. -->
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import { requestJson } from '$lib/shared/api.js';
   import { copyText } from '$lib/shared/clipboard';
   import {
     PROMPT_PRESET_NAME_MAX,
+    contextLengthOptions,
     defaults,
+    formatTokens,
     idleUnloadOptions,
+    kvCacheOptions,
+    maxOutputOptions,
     ordered,
     promptExcerpt,
     sortPromptPresets,
@@ -15,9 +19,15 @@
   import type { PromptPreset, Settings } from '$lib/settings/types';
 
   type Toggle = 'auto_load_last_weights' | 'enable_thinking' | 'enable_web_search' | 'enable_python';
+  type ChoiceField = 'idle_unload_minutes' | 'context_length' | 'max_output_tokens' | 'kv_cache_quant';
   type Weight = {
     name: string;
     variants: { id: string; quantization: string; source?: 'hub' | 'local'; download: { state: string } }[];
+  };
+  type WeightStatus = {
+    status: string;
+    weights_name: string;
+    max_context_length?: number;
   };
   const NEW_PRESET_ID = '__new__';
   const ranges = [
@@ -28,6 +38,7 @@
   let draft = $state({ ...defaults });
   let stored = $state<Settings>();
   let catalog = $state<Weight[]>([]);
+  let weightStatus = $state<WeightStatus>();
   let status = $state<'loading' | 'failed' | 'clean' | 'saving' | 'saved' | 'dirty'>('loading');
   let revision = 0;
   let error = $state('');
@@ -67,10 +78,21 @@
     return id;
   });
 
+  let activeCeiling = $derived.by(() => {
+    if (weightStatus?.status !== 'ready') return '';
+    const ceiling = weightStatus.max_context_length;
+    if (typeof ceiling !== 'number' || ceiling <= 0 || ceiling >= draft.context_length) return '';
+    return `${formatTokens(ceiling)} tokens`;
+  });
+
   function fields(s: Settings) {
     return {
       auto_load_last_weights: s.auto_load_last_weights,
       idle_unload_minutes: s.idle_unload_minutes ?? null,
+      context_length: s.context_length ?? defaults.context_length,
+      max_output_tokens:
+        s.max_output_tokens === undefined ? defaults.max_output_tokens : s.max_output_tokens,
+      kv_cache_quant: s.kv_cache_quant ?? defaults.kv_cache_quant,
       enable_thinking: s.enable_thinking,
       enable_web_search: Boolean(s.enable_web_search),
       enable_python: s.enable_python ?? defaults.enable_python,
@@ -210,6 +232,9 @@
     requestJson<{ weights: Weight[] }>('/api/weights', { signal: controller.signal })
       .then(response => { catalog = response?.weights ?? []; })
       .catch(() => {}); // Use the saved ID when the catalog is unavailable.
+    requestJson<WeightStatus>('/api/weights/status', { signal: controller.signal })
+      .then(response => { weightStatus = response; })
+      .catch(() => {}); // Omit active ceiling when weights status is unavailable.
     return () => controller.abort();
   });
 
@@ -247,15 +272,15 @@
     }
   }
 
-  /** Persist an immediate idle auto-unload choice without disturbing unsaved Generation edits. */
-  function saveIdleUnload(minutes: number | null) {
-    if (busy || !stored || draft.idle_unload_minutes === minutes) return;
-    draft.idle_unload_minutes = minutes;
-    void persistImmediate(
-      { idle_unload_minutes: minutes },
-      saved => { draft.idle_unload_minutes = saved.idle_unload_minutes ?? null; },
-      prev => { draft.idle_unload_minutes = prev.idle_unload_minutes ?? null; }
-    );
+  /** Persist one immediate preset choice without disturbing unsaved Generation edits. */
+  function saveChoice<K extends ChoiceField>(field: K, value: (typeof defaults)[K]) {
+    if (busy || !stored || draft[field] === value) return;
+    draft[field] = value;
+    const sync = (source: Settings) => {
+      const next = source[field];
+      draft[field] = (next === undefined ? defaults[field] : next) as (typeof defaults)[K];
+    };
+    void persistImmediate({ [field]: value }, sync, sync);
   }
 
   /** Persist a single switch change or the full generation form cleanly. */
@@ -411,7 +436,7 @@
             type="button"
             aria-pressed={draft.idle_unload_minutes === option.value}
             disabled={busy}
-            onclick={() => saveIdleUnload(option.value)}
+            onclick={() => saveChoice('idle_unload_minutes', option.value)}
           >{option.label}</button>
         {/each}
       </div>
@@ -420,6 +445,55 @@
       <div class="row">
         <span class="muted">Last active</span>
         <strong class="meta-val">{active}</strong>
+      </div>
+    {/if}
+  </section>
+
+  <section id="context" aria-label="Context">
+    <h2>Context</h2>
+    <div class="row">
+      <strong>Context length</strong>
+      <div class="choices" role="group" aria-label="Context length">
+        {#each contextLengthOptions as option (option.label)}
+          <button
+            type="button"
+            aria-pressed={draft.context_length === option.value}
+            disabled={busy}
+            onclick={() => saveChoice('context_length', option.value)}
+          >{option.label}</button>
+        {/each}
+      </div>
+    </div>
+    <div class="row">
+      <strong>Max output</strong>
+      <div class="choices" role="group" aria-label="Max output">
+        {#each maxOutputOptions as option (option.label)}
+          <button
+            type="button"
+            aria-pressed={draft.max_output_tokens === option.value}
+            disabled={busy}
+            onclick={() => saveChoice('max_output_tokens', option.value)}
+          >{option.label}</button>
+        {/each}
+      </div>
+    </div>
+    <div class="row">
+      <strong>KV cache</strong>
+      <div class="choices" role="group" aria-label="KV cache">
+        {#each kvCacheOptions as option (option.label)}
+          <button
+            type="button"
+            aria-pressed={draft.kv_cache_quant === option.value}
+            disabled={busy}
+            onclick={() => saveChoice('kv_cache_quant', option.value)}
+          >{option.label}</button>
+        {/each}
+      </div>
+    </div>
+    {#if activeCeiling}
+      <div class="row">
+        <span class="muted">Active ceiling</span>
+        <strong class="meta-val">{activeCeiling}</strong>
       </div>
     {/if}
   </section>
@@ -610,7 +684,7 @@
   .row, .actions, .slider-controls { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
   .row { flex-wrap: wrap; overflow-wrap: anywhere; }
   .muted { font-size: var(--text-meta); color: var(--muted); }
-  .meta-val { font-size: var(--text-meta); font-weight: 600; }
+  .meta-val { font-size: var(--text-meta); font-weight: 600; font-variant-numeric: tabular-nums; }
 
   .prompt-field {
     display: grid;
@@ -638,7 +712,7 @@
   textarea::placeholder { color: var(--muted); }
   textarea:focus-visible { outline: none; box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus); }
 
-  #presets { scroll-margin-top: 20px; }
+  #context, #presets { scroll-margin-top: 20px; }
   .s-btn { white-space: nowrap; flex: none; }
   .preset-alert {
     background: var(--surface-inset);

@@ -130,6 +130,9 @@ impl ToolRegistry {
             system_prompt: None,
             enable_thinking: false,
             enable_python: false,
+            context_length: params.context_length,
+            max_output_tokens: Some(128),
+            kv_cache_quant: params.kv_cache_quant,
         };
 
         // Phase 1: Ask the model whether any registered tool is needed for this turn.
@@ -249,7 +252,7 @@ where
             StreamEvent::Token(chunk) => acc.push_str(&chunk),
             StreamEvent::Done => break,
             StreamEvent::Error(_) => return None,
-            StreamEvent::ResearchStatus(_) | StreamEvent::Sources(_) => {}
+            StreamEvent::ResearchStatus(_) | StreamEvent::Sources(_) | StreamEvent::Context(_) => {}
         }
     }
     Some(acc)

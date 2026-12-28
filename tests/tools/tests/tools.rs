@@ -4,7 +4,9 @@ use std::sync::{
 };
 
 use futures::{StreamExt, channel::mpsc};
-use protocol::{ChatMessage, GenerationParams, ResearchPhase, Role, StreamEvent};
+use protocol::{
+    ChatMessage, ContextUsage, GenerationParams, KvCacheQuant, ResearchPhase, Role, StreamEvent,
+};
 use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
 use tools::{Tool, ToolCall, ToolError, ToolFuture, ToolOutput, ToolPrompt, ToolRegistry};
 
@@ -166,13 +168,34 @@ async fn registry_run_chat_streams_web_search_status_sources_and_grounded_answer
 
     let call_index = Arc::new(AtomicUsize::new(0));
     let call_counter = Arc::clone(&call_index);
-    let stream_chat = move |messages: Vec<ChatMessage>, _params: GenerationParams| {
+    let stream_chat = move |messages: Vec<ChatMessage>, params: GenerationParams| {
         let step = call_counter.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::unbounded();
         let reply = match step {
-            0 => "TOOL: web_search | rust memory safety".to_string(),
-            1 => "DONE".to_string(),
+            0 => {
+                assert_eq!(params.context_length, 16_384);
+                assert_eq!(params.max_output_tokens, Some(128));
+                assert_eq!(params.kv_cache_quant, KvCacheQuant::Q8_0);
+                let _ = tx.unbounded_send(StreamEvent::Context(ContextUsage {
+                    prompt_tokens: 50,
+                    output_tokens: 10,
+                    context_limit: 16_384,
+                    weights_context_limit: 32_768,
+                    omitted_messages: 0,
+                    hit_output_limit: false,
+                }));
+                "TOOL: web_search | rust memory safety".to_string()
+            }
+            1 => {
+                assert_eq!(params.context_length, 16_384);
+                assert_eq!(params.max_output_tokens, Some(128));
+                assert_eq!(params.kv_cache_quant, KvCacheQuant::Q8_0);
+                "DONE".to_string()
+            }
             _ => {
+                assert_eq!(params.context_length, 16_384);
+                assert_eq!(params.max_output_tokens, Some(2_048));
+                assert_eq!(params.kv_cache_quant, KvCacheQuant::Q8_0);
                 assert!(
                     messages
                         .last()
@@ -180,6 +203,14 @@ async fn registry_run_chat_streams_web_search_status_sources_and_grounded_answer
                         .content
                         .contains("Rust prevents data races at compile time.")
                 );
+                let _ = tx.unbounded_send(StreamEvent::Context(ContextUsage {
+                    prompt_tokens: 300,
+                    output_tokens: 12,
+                    context_limit: 16_384,
+                    weights_context_limit: 32_768,
+                    omitted_messages: 0,
+                    hit_output_limit: false,
+                }));
                 "Rust prevents data races at compile time [1].".to_string()
             }
         };
@@ -192,8 +223,14 @@ async fn registry_run_chat_streams_web_search_status_sources_and_grounded_answer
         role: Role::User,
         content: "How does Rust prevent data races?".to_string(),
     }];
+    let params = GenerationParams {
+        context_length: 16_384,
+        max_output_tokens: Some(2_048),
+        kv_cache_quant: KvCacheQuant::Q8_0,
+        ..GenerationParams::default()
+    };
     let events: Vec<StreamEvent> = registry
-        .run_chat(history, GenerationParams::default(), stream_chat)
+        .run_chat(history, params, stream_chat)
         .collect()
         .await;
 
@@ -209,6 +246,16 @@ async fn registry_run_chat_streams_web_search_status_sources_and_grounded_answer
         e,
         StreamEvent::Sources(sources) if !sources.is_empty()
     )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StreamEvent::Context(usage) if usage.prompt_tokens == 300 && usage.context_limit == 16_384
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Context(usage) if usage.prompt_tokens == 50)),
+        "internal router ContextUsage must not leak to the outer chat stream"
+    );
     assert!(events.iter().any(|e| matches!(
         e,
         StreamEvent::Token(t) if t.contains("[1]")

@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   PROMPT_PRESET_NAME_MAX,
+  contextLengthOptions,
   conversationPromptBody,
   defaults,
+  formatTokens,
   idleUnloadOptions,
+  kvCacheOptions,
+  maxOutputOptions,
   promptExcerpt,
   resolvePromptDisplay,
   sortPromptPresets,
@@ -14,6 +18,9 @@ import {
 test('defaults enable thinking and Python execution and disable idle unload', () => {
   assert.equal(defaults.auto_load_last_weights, true);
   assert.equal(defaults.idle_unload_minutes, null);
+  assert.equal(defaults.context_length, 8192);
+  assert.equal(defaults.max_output_tokens, 4096);
+  assert.equal(defaults.kv_cache_quant, 'f16');
   assert.equal(defaults.enable_thinking, true);
   assert.equal(defaults.enable_python, true);
   assert.equal(PROMPT_PRESET_NAME_MAX, 80);
@@ -24,6 +31,29 @@ test('defaults enable thinking and Python execution and disable idle unload', ()
     { label: '30m', value: 30 },
     { label: '1h', value: 60 }
   ]);
+  assert.deepEqual(contextLengthOptions, [
+    { label: '4K', value: 4096 },
+    { label: '8K', value: 8192 },
+    { label: '16K', value: 16384 },
+    { label: '32K', value: 32768 },
+    { label: '64K', value: 65536 },
+    { label: '128K', value: 131072 }
+  ]);
+  assert.deepEqual(maxOutputOptions, [
+    { label: '512', value: 512 },
+    { label: '1K', value: 1024 },
+    { label: '2K', value: 2048 },
+    { label: '4K', value: 4096 },
+    { label: '8K', value: 8192 },
+    { label: 'Max', value: null }
+  ]);
+  assert.deepEqual(kvCacheOptions, [
+    { label: 'FP16', value: 'f16' },
+    { label: 'Q8_0', value: 'q8_0' },
+    { label: 'Q4_0', value: 'q4_0' }
+  ]);
+  assert.equal(formatTokens(8192), '8,192');
+  assert.equal(formatTokens(131072), '131,072');
 });
 
 test('steps round and clamp at the Settings limits', () => {
