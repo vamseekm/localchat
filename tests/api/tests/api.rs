@@ -21,7 +21,8 @@ use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver};
 use inference::{ActivityGuard, BoxFuture, InferenceEngine, UnloadError, WeightsTarget};
 use protocol::{
-    ChatMessage, ChatRequest, ContextUsage, Conversation, ConversationSummary,
+    CONVERSATION_SEARCH_MAX_QUERY_CHARS, ChatMessage, ChatRequest, ContextUsage, Conversation,
+    ConversationSearchMatchKind, ConversationSearchResponse, ConversationSummary,
     CreateConversationRequest, CreateMcpServerRequest, CreatePromptPresetRequest,
     DownloadHubVisionRequest, DownloadHubWeightRequest, EditConversationMessageRequest,
     EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
@@ -6761,4 +6762,162 @@ for raw in sys.stdin:
         .unwrap();
     shutdown.await;
     mcp.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn conversations_search_endpoint_validates_ranks_highlights_and_syncs_mutations() {
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    let engine = Arc::new(ScriptedToolEngine::new(vec![
+        ScriptedPass {
+            tokens: vec![
+                "<think>secret_api_reasoning</think>".to_string(),
+                "Use PASSIVE checkpoints with busy_timeout 5000.".to_string(),
+            ],
+            tool_calls: Vec::new(),
+        },
+        ScriptedPass {
+            tokens: vec!["Switched to TRUNCATE checkpoint on shutdown.".to_string()],
+            tool_calls: Vec::new(),
+        },
+    ]));
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&storage))
+            .with_engine(engine),
+    )
+    .await;
+
+    // 1. Missing, blank, oversized, or out-of-range query params fail with 400 Bad Request.
+    let too_long = "a".repeat(CONVERSATION_SEARCH_MAX_QUERY_CHARS + 1);
+    for bad_path in [
+        "/api/conversations/search".to_string(),
+        "/api/conversations/search?q=".to_string(),
+        "/api/conversations/search?q=%20%20%20".to_string(),
+        format!("/api/conversations/search?q={too_long}"),
+        "/api/conversations/search?q=sqlite&limit=0".to_string(),
+        "/api/conversations/search?q=sqlite&limit=51".to_string(),
+        "/api/conversations/search?q=sqlite&limit=abc".to_string(),
+    ] {
+        assert_eq!(
+            api.get_status(&bad_path).await,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_path}"
+        );
+    }
+
+    // 2. Seed two conversations via HTTP and stream one reply containing <think> + visible text.
+    let c1_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest {
+            title: Some("SQLite WAL tuning".to_string()),
+            ..Default::default()
+        }
+    );
+    assert_eq!(c1_resp.status(), StatusCode::CREATED);
+    let c1: Conversation = c1_resp.json().await.unwrap();
+    let c2_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest {
+            title: Some("SQLite backup script".to_string()),
+            ..Default::default()
+        }
+    );
+    assert_eq!(c2_resp.status(), StatusCode::CREATED);
+    let c2: Conversation = c2_resp.json().await.unwrap();
+    let events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", c1.id),
+        &SendConversationMessageRequest {
+            content: "How should we configure WAL checkpoints?".to_string(),
+            attachment_ids: Vec::new(),
+        }
+    );
+    assert!(events.iter().any(|e| matches!(e, StreamEvent::Done)));
+
+    let loaded_c1: Conversation = get_json!(api, &format!("/api/conversations/{}", c1.id));
+    let assistant_msg_id = loaded_c1.messages.last().unwrap().id;
+
+    // 3. Searching message content returns Message hit with matched_message_id and highlighted snippet,
+    // while hidden <think> reasoning never matches.
+    let msg_search: ConversationSearchResponse =
+        get_json!(api, "/api/conversations/search?q=PASSIVE");
+    assert_eq!(msg_search.query, "PASSIVE");
+    assert!(!msg_search.truncated);
+    assert_eq!(msg_search.results.len(), 1);
+    assert_eq!(msg_search.results[0].conversation.id, c1.id);
+    assert_eq!(
+        msg_search.results[0].match_kind,
+        ConversationSearchMatchKind::Message
+    );
+    assert_eq!(
+        msg_search.results[0].matched_message_id,
+        Some(assistant_msg_id)
+    );
+    assert!(
+        msg_search.results[0]
+            .snippet
+            .iter()
+            .any(|span| span.matched && span.text.eq_ignore_ascii_case("PASSIVE"))
+    );
+
+    let hidden: ConversationSearchResponse =
+        get_json!(api, "/api/conversations/search?q=secret_api_reasoning");
+    assert!(hidden.results.is_empty());
+
+    // 4. Bounded limit & truncated flag across two matching titles.
+    let limited: ConversationSearchResponse =
+        get_json!(api, "/api/conversations/search?q=SQLite&limit=1");
+    assert_eq!(limited.results.len(), 1);
+    assert!(limited.truncated);
+    assert_eq!(
+        limited.results[0].match_kind,
+        ConversationSearchMatchKind::Title
+    );
+
+    // 5. Punctuation-only queries return 200 OK with empty results cleanly.
+    let punct: ConversationSearchResponse = get_json!(api, "/api/conversations/search?q=---");
+    assert!(punct.results.is_empty());
+    assert!(!punct.truncated);
+
+    // 6. Regenerate, rename, and soft-delete stay synced immediately over HTTP.
+    let regen_events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/regenerate", c1.id),
+        &RegenerateReplyRequest {
+            expected_message_id: Some(assistant_msg_id),
+        }
+    );
+    assert!(regen_events.iter().any(|e| matches!(e, StreamEvent::Done)));
+
+    let old_gone: ConversationSearchResponse =
+        get_json!(api, "/api/conversations/search?q=PASSIVE");
+    assert!(old_gone.results.is_empty());
+    let new_hit: ConversationSearchResponse =
+        get_json!(api, "/api/conversations/search?q=TRUNCATE");
+    assert_eq!(new_hit.results.len(), 1);
+    assert_eq!(new_hit.results[0].conversation.id, c1.id);
+
+    let _: Conversation = patch_json!(
+        api,
+        &format!("/api/conversations/{}", c2.id),
+        &UpdateConversationRequest {
+            title: Some("Renamed_Archive_Plan".to_string()),
+            ..Default::default()
+        }
+    );
+    let renamed_hit: ConversationSearchResponse =
+        get_json!(api, "/api/conversations/search?q=Renamed_Archive_Plan");
+    assert_eq!(renamed_hit.results.len(), 1);
+    assert_eq!(renamed_hit.results[0].conversation.id, c2.id);
+
+    assert_eq!(
+        api.delete_status(&format!("/api/conversations/{}", c2.id))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    let after_delete: ConversationSearchResponse =
+        get_json!(api, "/api/conversations/search?q=Renamed_Archive_Plan");
+    assert!(after_delete.results.is_empty());
 }

@@ -53,16 +53,19 @@ pub use sandbox::{
     SandboxRunRequest, SandboxRunResponse, SandboxRunStatus,
 };
 pub use storage::{
-    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, Conversation, ConversationSummary,
-    CreateConversationRequest, CreatePromptPresetRequest, DEFAULT_CONTEXT_LENGTH,
-    DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_THINKING,
-    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_OPENAI_API_ENABLED,
-    DEFAULT_OPENAI_API_REQUIRE_KEY, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, CONVERSATION_SEARCH_DEFAULT_LIMIT,
+    CONVERSATION_SEARCH_MAX_LIMIT, CONVERSATION_SEARCH_MAX_QUERY_CHARS, Conversation,
+    ConversationSearchHit, ConversationSearchMatchKind, ConversationSearchResponse,
+    ConversationSummary, CreateConversationRequest, CreatePromptPresetRequest,
+    DEFAULT_CONTEXT_LENGTH, DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_PYTHON,
+    DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_OPENAI_API_ENABLED, DEFAULT_OPENAI_API_REQUIRE_KEY, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
     EditConversationMessageRequest, ForkConversationRequest, GenerationParams,
     IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, KvCacheQuant, MAX_OUTPUT_TOKENS_MAX,
     MAX_OUTPUT_TOKENS_MIN, PROMPT_PRESET_NAME_MAX_CHARS, PromptPreset, RegenerateReplyRequest,
-    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, TEMPERATURE_MAX,
-    TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, UpdatePromptPresetRequest,
+    SearchConversationsQuery, SearchTextSpan, SendConversationMessageRequest, Settings,
+    SettingsPatch, StoredMessage, TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN,
+    UpdateConversationRequest, UpdatePromptPresetRequest,
 };
 pub use thinking::{ParsedMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG};
 pub use tools::{

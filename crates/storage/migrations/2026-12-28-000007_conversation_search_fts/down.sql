@@ -1,0 +1,9 @@
+DROP TRIGGER IF EXISTS messages_search_au_delete;
+DROP TRIGGER IF EXISTS conversations_search_au_delete;
+DROP TRIGGER IF EXISTS conversations_search_au_title;
+DROP TRIGGER IF EXISTS conversations_search_ai;
+DROP TRIGGER IF EXISTS search_docs_au;
+DROP TRIGGER IF EXISTS search_docs_ad;
+DROP TRIGGER IF EXISTS search_docs_ai;
+DROP TABLE IF EXISTS search_fts;
+DROP TABLE IF EXISTS search_docs;

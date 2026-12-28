@@ -240,6 +240,10 @@ impl ApiServer {
                 get(api::conversations::get::handle).post(api::conversations::post::handle),
             )
             .route(
+                "/api/conversations/search",
+                get(api::conversations::search::get::handle),
+            )
+            .route(
                 "/api/conversations/{id}",
                 get(api::conversations::_id::get::handle)
                     .patch(api::conversations::_id::patch::handle)

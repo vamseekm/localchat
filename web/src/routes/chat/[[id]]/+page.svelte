@@ -32,6 +32,14 @@
     type ToolActivityStatus
   } from '$lib/chat/protocol.js';
   import {
+    SEARCH_DEBOUNCE_MS,
+    hasSnippet,
+    normalizeSearchQuery,
+    plainSpans,
+    searchConversations,
+    type ConversationSearchHit
+  } from '$lib/chat/search.js';
+  import {
     conversationPromptBody,
     ordered,
     resolvePromptDisplay,
@@ -80,6 +88,11 @@
   };
   type Health = { status: string; weights_name: string; error?: string; supports_vision?: boolean };
   type Phase = 'loading' | 'idle' | 'saving' | 'preparing' | 'streaming' | 'failed';
+  type SearchState =
+    | { status: 'idle' }
+    | { status: 'loading'; query: string; previousHits: ConversationSearchHit[] }
+    | { status: 'ready'; query: string; hits: ConversationSearchHit[]; truncated: boolean }
+    | { status: 'error'; query: string; message: string };
 
   const shell = getContext<ShellSlots>(SHELL_CONTEXT);
 
@@ -91,6 +104,7 @@
   let selectionTicket: number | undefined;
   let draft = $state('');
   let filter = $state('');
+  let searchState = $state<SearchState>({ status: 'idle' });
   let hoveredId = $state('');
   let rename = $state<string | null>(null);
   let renameTargetId = $state('');
@@ -140,6 +154,7 @@
   let editTextarea = $state<HTMLTextAreaElement>();
   let fileInput = $state<HTMLInputElement>();
   let thread = $state<HTMLElement>();
+  let filterInput = $state<HTMLInputElement>();
   let renameInput = $state<HTMLInputElement>();
   let weightsMenuRef = $state<HTMLElement>();
   let promptMenuRef = $state<HTMLElement>();
@@ -149,14 +164,21 @@
   let creation: { action: 'new' | 'send'; key: string } | undefined;
   let pendingFork: { sourceId: string; messageId: number; key: string } | undefined;
   let pendingForkDraft: { id: string; content: string } | undefined;
+  let pendingScrollMessageId: number | null = null;
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  let searchController: AbortController | undefined;
+  let searchGen = 0;
   let copyAttachmentTimer: ReturnType<typeof setTimeout> | undefined;
   let uploadSeq = 0;
 
   let canChangeConversation = $derived(phase === 'idle' || phase === 'streaming');
   let activeTitle = $derived(rows.find(row => row.id === id)?.title ?? 'New chat');
-  let filteredRows = $derived.by(() => {
-    const query = filter.trim().toLowerCase();
-    return query ? rows.filter(row => row.title.toLowerCase().includes(query)) : rows;
+  let normalizedFilter = $derived(normalizeSearchQuery(filter));
+  let searching = $derived(normalizedFilter.length > 0);
+  let searchHits = $derived.by(() => {
+    if (searchState.status === 'ready') return searchState.hits;
+    if (searchState.status === 'loading') return searchState.previousHits;
+    return [];
   });
   let downloadedWeights = $derived.by(() => {
     const items: { id: string; label: string; size: string; active: boolean; variant: Variant }[] = [];
@@ -260,6 +282,8 @@
 
   onDestroy(() => {
     clearTimeout(copyAttachmentTimer);
+    cancelPendingSearch();
+    pendingScrollMessageId = null;
     shell.railBody = null;
     shell.mobileAction = null;
     shell.mobileTitle = '';
@@ -282,7 +306,128 @@
   /** Read sidebar titles again after a mutation or terminal stream event. */
   async function refresh(signal: AbortSignal) {
     const list = await json<Summary[]>('/api/conversations', { signal });
-    if (!signal.aborted) rows = list;
+    if (!signal.aborted) {
+      rows = list;
+      if (list.length === 0 && filter) {
+        filter = '';
+        resetSearch();
+      }
+    }
+  }
+
+  /** Cancel any queued debounce timer or in-flight search request. */
+  function cancelPendingSearch() {
+    clearTimeout(searchTimer);
+    searchTimer = undefined;
+    searchController?.abort();
+    searchController = undefined;
+  }
+
+  /** Return search UI to the default date-grouped conversation list. */
+  function resetSearch() {
+    cancelPendingSearch();
+    searchGen += 1;
+    searchState = { status: 'idle' };
+  }
+
+  /** Preserve currently visible hits during incremental search refreshes to avoid empty flicker. */
+  function previousSearchHits(): ConversationSearchHit[] {
+    if (searchState.status === 'ready') return searchState.hits;
+    if (searchState.status === 'loading') return searchState.previousHits;
+    return [];
+  }
+
+  /** Execute one bounded full-text search immediately, discarding stale or aborted responses. */
+  async function runSearchNow(query: string) {
+    cancelPendingSearch();
+    const normalized = normalizeSearchQuery(query);
+    if (!normalized) {
+      resetSearch();
+      return;
+    }
+    const controller = new AbortController();
+    searchController = controller;
+    const gen = ++searchGen;
+    searchState = { status: 'loading', query: normalized, previousHits: previousSearchHits() };
+    try {
+      const response = await searchConversations(normalized, { signal: controller.signal });
+      if (gen !== searchGen || controller.signal.aborted) return;
+      searchController = undefined;
+      searchState = {
+        status: 'ready',
+        query: response.query,
+        hits: response.results,
+        truncated: response.truncated
+      };
+    } catch (e) {
+      if (gen !== searchGen || controller.signal.aborted) return;
+      searchController = undefined;
+      searchState = {
+        status: 'error',
+        query: normalized,
+        message: e instanceof HttpError ? e.message : String(e)
+      };
+    }
+  }
+
+  /** Debounce sidebar search input while preserving prior hits until fresh results arrive. */
+  function handleFilterInput() {
+    const normalized = normalizeSearchQuery(filter);
+    if (!normalized) {
+      resetSearch();
+      return;
+    }
+    cancelPendingSearch();
+    searchGen += 1;
+    searchState = { status: 'loading', query: normalized, previousHits: previousSearchHits() };
+    searchTimer = setTimeout(() => {
+      searchTimer = undefined;
+      void runSearchNow(normalized);
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
+  /** Clear the sidebar filter, restore date-grouped threads, and move focus predictably. */
+  function clearSearch(focus: 'composer' | 'filter') {
+    filter = '';
+    resetSearch();
+    if (focus === 'composer') prompt?.focus();
+    else filterInput?.focus();
+  }
+
+  /** Re-run the active search quietly after conversation mutations so hits stay in sync. */
+  function refreshActiveSearch() {
+    const normalized = normalizeSearchQuery(filter);
+    if (normalized) void runSearchNow(normalized);
+  }
+
+  /** Scroll the loaded thread to center a matched message, returning true when found. */
+  async function scrollToMessage(messageId: number): Promise<boolean> {
+    await tick();
+    if (!thread) return false;
+    const target = thread.querySelector<HTMLElement>(`[data-message-id="${messageId}"]`);
+    if (!target) return false;
+    target.scrollIntoView({ block: 'center' });
+    handleThreadScroll();
+    return true;
+  }
+
+  /** Open a search hit, closing the narrow drawer and scheduling scroll-to-match for message hits. */
+  function openSearchHit(hit: ConversationSearchHit, event: MouseEvent) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      return;
+    }
+    closeNarrowDrawer();
+    if (hit.match_kind === 'message' && hit.matched_message_id !== null) {
+      pendingScrollMessageId = hit.matched_message_id;
+      if (hit.conversation.id === id) {
+        const targetId = pendingScrollMessageId;
+        pendingScrollMessageId = null;
+        void scrollToMessage(targetId);
+      }
+    } else {
+      pendingScrollMessageId = null;
+      if (hit.conversation.id === id) void scrollDown();
+    }
   }
 
   /** Reuse the ticket after an uncertain outcome. A conflict needs a fresh user action. */
@@ -431,16 +576,20 @@
         const forkedDraft = pendingForkDraft?.id === key ? pendingForkDraft.content : undefined;
         pendingForkDraft = undefined;
         if (forkedDraft !== undefined) draft = forkedDraft;
+        const scrollTargetId = pendingScrollMessageId;
+        pendingScrollMessageId = null;
         phase = 'idle';
         await tick();
         if (prompt) {
-          prompt.focus();
+          prompt.focus({ preventScroll: true });
           if (forkedDraft !== undefined) {
             const end = prompt.value.length;
             prompt.setSelectionRange(end, end);
           }
         }
-        await scrollDown();
+        if (scrollTargetId === null || !(await scrollToMessage(scrollTargetId))) {
+          await scrollDown();
+        }
       }
     } catch (e) {
       if (!signal.aborted) { error = String(e); phase = 'failed'; }
@@ -601,6 +750,8 @@
       pendingFork = undefined;
       pendingForkDraft =
         message.role === 'user' ? { id: fork.id, content: message.content } : undefined;
+      pendingScrollMessageId = null;
+      refreshActiveSearch();
       closeNarrowDrawer();
       await goto('/chat/' + encodeURIComponent(fork.id));
     } catch (e) {
@@ -854,17 +1005,25 @@
     editDraft = '';
     try {
       if (action === 'new') {
+        pendingScrollMessageId = null;
         const conv = await create('new', signal);
         if (!signal.aborted) { closeNarrowDrawer(); await goto('/chat/' + encodeURIComponent(conv.id)); }
       } else if (action === 'delete') {
         await requestJson(path(targetId), { method: 'DELETE', signal });
         if (!signal.aborted) {
-          if (targetId === id) { closeNarrowDrawer(); await goto('/chat'); }
-          else await refresh(signal);
+          if (targetId === id) {
+            pendingScrollMessageId = null;
+            closeNarrowDrawer();
+            await goto('/chat');
+          } else {
+            await refresh(signal);
+          }
+          refreshActiveSearch();
         }
       } else {
         await requestJson(path(targetId), { method: 'PATCH', body: { title: rename!.trim() }, signal });
         await refresh(signal);
+        refreshActiveSearch();
         if (!signal.aborted) { rename = null; renameTargetId = ''; prompt?.focus(); }
       }
     } catch (e) { if (!signal.aborted) error = String(e); }
@@ -1205,6 +1364,7 @@
           if (!hadReply) messages.pop();
           try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
           if (!signal.aborted) {
+            refreshActiveSearch();
             await syncTailMessageIds(hadReply ? 2 : 1, previousLastId, signal);
           }
         }
@@ -1276,6 +1436,7 @@
           } else {
             try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
             if (!signal.aborted && (completed || reply.signal.aborted)) {
+              refreshActiveSearch();
               await syncTailMessageIds(1, previous.id, signal);
             }
           }
@@ -1389,6 +1550,7 @@
           } else {
             try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
             if (!signal.aborted && (completed || reply.signal.aborted)) {
+              refreshActiveSearch();
               await syncTailMessageIds(2, previousLastId, signal);
             }
           }
@@ -1626,6 +1788,60 @@
   </button>
 {/snippet}
 
+{#snippet rowActions(rowId: string, rowTitle: string)}
+  {#if id === rowId || hoveredId === rowId}
+    <div class="row-actions">
+      <button
+        type="button"
+        class="row-icon"
+        disabled={phase !== 'idle'}
+        aria-label="Rename conversation"
+        onclick={async () => {
+          renameTargetId = rowId;
+          rename = rowTitle;
+          await tick();
+          renameInput?.select();
+        }}
+      >
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M11.5 2.5l2 2-8 8H3.5v-2l8-8z" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="row-icon delete"
+        disabled={!canChangeConversation}
+        aria-label="Delete conversation"
+        onclick={() => change('delete', rowId)}
+      >
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" />
+        </svg>
+      </button>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet renameRowForm(rowId: string)}
+  <form onsubmit={e => { e.preventDefault(); void change('rename', rowId); }}>
+    <input
+      aria-label="Conversation title"
+      bind:this={renameInput}
+      bind:value={rename}
+      onkeydown={e => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          rename = null;
+          renameTargetId = '';
+          prompt?.focus();
+        }
+      }}
+    />
+    <button class="save" disabled={phase === 'saving'}>Save</button>
+  </form>
+{/snippet}
+
 {#snippet railBody()}
   <div class="rail-controls">
     <button
@@ -1639,95 +1855,124 @@
       New chat
     </button>
     {#if rows.length > 0}
-      <div class="filter">
+      <div class="filter" class:has-clear={filter.length > 0}>
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
           <circle cx="7" cy="7" r="4.5" /><line x1="10.5" y1="10.5" x2="14" y2="14" />
         </svg>
         <input
           aria-label="Filter conversations"
           placeholder="Filter chats..."
+          bind:this={filterInput}
           bind:value={filter}
+          oninput={handleFilterInput}
           onkeydown={e => {
             if (e.key === 'Escape') {
               e.preventDefault();
               e.stopPropagation();
-              filter = '';
-              prompt?.focus();
+              clearSearch('composer');
             }
           }}
         />
+        {#if filter.length > 0}
+          <button
+            type="button"
+            class="filter-clear"
+            aria-label="Clear search"
+            onclick={() => clearSearch('filter')}
+          >
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+              <path d="M3 3l6 6M9 3 3 9" />
+            </svg>
+          </button>
+        {/if}
       </div>
     {/if}
   </div>
 
   <div class="conversations" role="region" aria-label="Conversations">
-    {#each filteredRows as row, index (row.id)}
-      {#if index === 0 || bucket(filteredRows[index - 1].updated_at) !== bucket(row.updated_at)}
-        <h2>{bucket(row.updated_at)}</h2>
+    {#if searching}
+      {#if searchState.status === 'error'}
+        {@const retryQuery = searchState.query}
+        <div class="search-error" role="alert">
+          <span>{searchState.message}</span>
+          <button
+            type="button"
+            class="search-retry"
+            onclick={() => void runSearchNow(retryQuery)}
+          >Retry</button>
+        </div>
+      {:else if searchState.status === 'ready' && searchState.hits.length === 0}
+        <p class="search-empty" role="status">No matching chats</p>
+      {:else}
+        {#each searchHits as hit (hit.conversation.id)}
+          {@const row = hit.conversation}
+          {@const isRenaming = row.id === renameTargetId && rename !== null}
+          {@const isMessageHit = !isRenaming && hasSnippet(hit)}
+          {@const titleSpans = hit.title_spans.length > 0 ? hit.title_spans : plainSpans(row.title)}
+          <div
+            class="row hit-row"
+            class:hit-message={isMessageHit}
+            class:selected={row.id === id}
+            role="group"
+            onpointerenter={() => { hoveredId = row.id; }}
+            onpointerleave={() => { if (hoveredId === row.id) hoveredId = ''; }}
+          >
+            {#if isRenaming}
+              {@render renameRowForm(row.id)}
+            {:else if isMessageHit}
+              <div class="hit-head">
+                <a
+                  class="hit-title"
+                  href={'/chat/' + encodeURIComponent(row.id)}
+                  aria-current={id === row.id ? 'page' : undefined}
+                  onclick={e => openSearchHit(hit, e)}
+                >
+                  {#each titleSpans as span}{#if span.matched}<mark class="hit-mark">{span.text}</mark>{:else}{span.text}{/if}{/each}
+                </a>
+                {@render rowActions(row.id, row.title)}
+              </div>
+              <p class="hit-snippet">
+                {#each hit.snippet as span}{#if span.matched}<mark class="snippet-mark">{span.text}</mark>{:else}{span.text}{/if}{/each}
+              </p>
+            {:else}
+              <a
+                class="hit-title"
+                href={'/chat/' + encodeURIComponent(row.id)}
+                aria-current={id === row.id ? 'page' : undefined}
+                onclick={e => openSearchHit(hit, e)}
+              >
+                {#each titleSpans as span}{#if span.matched}<mark class="hit-mark">{span.text}</mark>{:else}{span.text}{/if}{/each}
+              </a>
+              {@render rowActions(row.id, row.title)}
+            {/if}
+          </div>
+        {/each}
       {/if}
-      <div
-        class:selected={row.id === id}
-        class="row"
-        role="group"
-        onpointerenter={() => { hoveredId = row.id; }}
-        onpointerleave={() => { if (hoveredId === row.id) hoveredId = ''; }}
-      >
-        {#if row.id === renameTargetId && rename !== null}
-          <form onsubmit={e => { e.preventDefault(); void change('rename', row.id); }}>
-            <input
-              aria-label="Conversation title"
-              bind:this={renameInput}
-              bind:value={rename}
-              onkeydown={e => {
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  rename = null;
-                  renameTargetId = '';
-                  prompt?.focus();
-                }
-              }}
-            />
-            <button class="save" disabled={phase === 'saving'}>Save</button>
-          </form>
-        {:else}
-          <a
-            href={'/chat/' + encodeURIComponent(row.id)}
-            aria-current={id === row.id ? 'page' : undefined}
-            onclick={closeNarrowDrawer}
-          >{row.title}</a>
-          {#if id === row.id || hoveredId === row.id}
-            <div class="row-actions">
-              <button
-                class="row-icon"
-                disabled={phase !== 'idle'}
-                aria-label="Rename conversation"
-                onclick={async () => {
-                  renameTargetId = row.id;
-                  rename = row.title;
-                  await tick();
-                  renameInput?.select();
-                }}
-              >
-                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M11.5 2.5l2 2-8 8H3.5v-2l8-8z" />
-                </svg>
-              </button>
-              <button
-                class="row-icon delete"
-                disabled={!canChangeConversation}
-                aria-label="Delete conversation"
-                onclick={() => change('delete', row.id)}
-              >
-                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" />
-                </svg>
-              </button>
-            </div>
-          {/if}
+    {:else}
+      {#each rows as row, index (row.id)}
+        {#if index === 0 || bucket(rows[index - 1].updated_at) !== bucket(row.updated_at)}
+          <h2>{bucket(row.updated_at)}</h2>
         {/if}
-      </div>
-    {/each}
+        <div
+          class:selected={row.id === id}
+          class="row"
+          role="group"
+          onpointerenter={() => { hoveredId = row.id; }}
+          onpointerleave={() => { if (hoveredId === row.id) hoveredId = ''; }}
+        >
+          {#if row.id === renameTargetId && rename !== null}
+            {@render renameRowForm(row.id)}
+          {:else}
+            <a
+              href={'/chat/' + encodeURIComponent(row.id)}
+              aria-current={id === row.id ? 'page' : undefined}
+              onclick={() => { pendingScrollMessageId = null; closeNarrowDrawer(); }}
+            >{row.title}</a>
+            {@render rowActions(row.id, row.title)}
+          {/if}
+        </div>
+      {/each}
+    {/if}
   </div>
 {/snippet}
 
@@ -2173,7 +2418,7 @@
             {:else}
               {@const userImages = (message.attachments ?? []).filter(att => att.kind === 'image')}
               {@const userDocs = (message.attachments ?? []).filter(att => att.kind !== 'image')}
-              <div class="user-turn" class:dimmed={isDimmed} inert={isDimmed}>
+              <div class="user-turn" class:dimmed={isDimmed} inert={isDimmed} data-message-id={message.id}>
                 <div class="user">
                   {#if userImages.length || userDocs.length}
                     {#if userImages.length}
@@ -2254,7 +2499,7 @@
               </div>
             {/if}
           {:else}
-            <div class="reply-turn" class:dimmed={isDimmed} inert={isDimmed}>
+            <div class="reply-turn" class:dimmed={isDimmed} inert={isDimmed} data-message-id={message.id}>
               <Reply
                 content={message.content}
                 live={phase === 'streaming' && i === messages.length - 1}
@@ -2420,6 +2665,7 @@
     gap: 8px;
     color: var(--muted);
   }
+  .filter.has-clear { padding-right: 5px; }
   .filter:focus-within { box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus); }
   .filter input {
     width: 100%;
@@ -2432,6 +2678,20 @@
   }
   .filter input::placeholder { color: var(--muted); }
   .filter input:focus-visible { outline: none; }
+  .filter-clear {
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .filter-clear:hover { background: var(--elevated); color: var(--text); }
 
   .conversations {
     flex: 1;
@@ -2477,6 +2737,98 @@
     overflow: hidden;
   }
   .row.selected a { font-weight: 600; }
+  .row.hit-row {
+    position: relative;
+    color: var(--text);
+  }
+  .row.hit-row .hit-title {
+    color: var(--text);
+    font-weight: 400;
+  }
+  .row.hit-row.selected .hit-title {
+    font-weight: 600;
+  }
+  .row.hit-row .row-actions {
+    position: relative;
+    z-index: 1;
+  }
+  .row.hit-message {
+    height: auto;
+    min-height: 74px;
+    padding: 6px 6px 6px 10px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 3px;
+  }
+  .hit-head {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 24px;
+    width: 100%;
+  }
+  .row.hit-message .hit-title {
+    padding: 0;
+    line-height: 1.35;
+  }
+  .row.hit-message .hit-title::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: var(--control-radius);
+  }
+  .hit-mark {
+    background: transparent;
+    color: inherit;
+    font-weight: 700;
+  }
+  .hit-snippet {
+    margin: 0;
+    padding-right: 4px;
+    font-size: var(--text-meta);
+    line-height: 1.4;
+    color: var(--muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+  .snippet-mark {
+    background: transparent;
+    color: var(--text);
+    font-weight: 600;
+  }
+  .search-empty {
+    margin: 14px 10px;
+    font-size: var(--text-meta);
+    color: var(--muted);
+  }
+  .search-error[role=alert] {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--control-radius);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
+    font-size: var(--text-meta);
+    color: var(--text);
+  }
+  .search-retry {
+    height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--elevated);
+    color: var(--text);
+    box-shadow: var(--shadow-raise-md);
+    font-size: var(--text-meta);
+    font-weight: 600;
+  }
+  .search-retry:hover { background: var(--selected); }
   .row-actions { gap: 2px; flex: none; }
   .row-icon {
     width: 24px;
@@ -3301,6 +3653,26 @@
   }
 
   @media (pointer: coarse) {
+    .filter {
+      min-height: 40px;
+      height: auto;
+    }
+    .filter-clear,
+    .row-icon {
+      width: 36px;
+      height: 36px;
+    }
+    .row {
+      min-height: 42px;
+      height: auto;
+    }
+    .hit-head {
+      min-height: 36px;
+    }
+    .search-retry {
+      min-height: 36px;
+      padding: 0 12px;
+    }
     .attach-btn,
     .think,
     .tools-trigger,

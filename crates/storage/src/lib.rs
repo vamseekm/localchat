@@ -15,6 +15,7 @@ mod mcp_servers;
 mod models;
 mod prompt_presets;
 mod schema;
+mod search;
 mod settings;
 mod store;
 

@@ -4063,6 +4063,7 @@ dependencies = [
 name = "storage-tests"
 version = "0.1.0"
 dependencies = [
+ "diesel",
  "protocol",
  "storage",
  "tempfile",

@@ -94,6 +94,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    search_docs (id) {
+        id -> BigInt,
+        conversation_id -> Text,
+        message_id -> Nullable<BigInt>,
+        title -> Text,
+        body -> Text,
+    }
+}
+
+diesel::table! {
     settings (id) {
         id -> Integer,
         active_weight_id -> Nullable<Text>,
@@ -122,6 +132,8 @@ diesel::joinable!(attachments -> conversations (conversation_id));
 diesel::joinable!(attachments -> messages (message_id));
 diesel::joinable!(conversations -> prompt_presets (prompt_preset_id));
 diesel::joinable!(messages -> conversations (conversation_id));
+diesel::joinable!(search_docs -> conversations (conversation_id));
+diesel::joinable!(search_docs -> messages (message_id));
 diesel::joinable!(settings -> conversations (active_conversation_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
@@ -131,5 +143,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     mcp_servers,
     messages,
     prompt_presets,
+    search_docs,
     settings
 );

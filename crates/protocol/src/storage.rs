@@ -14,6 +14,15 @@ pub const DEFAULT_CONVERSATION_TITLE: &str = "New chat";
 /// Maximum character length allowed for a prompt preset name (`80` characters).
 pub const PROMPT_PRESET_NAME_MAX_CHARS: usize = 80;
 
+/// Default maximum number of ranked conversation search hits returned when `limit` is omitted (`20`).
+pub const CONVERSATION_SEARCH_DEFAULT_LIMIT: usize = 20;
+
+/// Hard maximum number of ranked conversation search hits allowed per query (`50`).
+pub const CONVERSATION_SEARCH_MAX_LIMIT: usize = 50;
+
+/// Maximum trimmed character length allowed for a conversation search query (`200`).
+pub const CONVERSATION_SEARCH_MAX_QUERY_CHARS: usize = 200;
+
 /// Minimum allowed idle auto-unload timeout in minutes (`1`, inclusive).
 pub const IDLE_UNLOAD_MINUTES_MIN: u32 = 1;
 
@@ -487,4 +496,50 @@ pub struct ForkConversationRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(custom(validate::optional_non_blank))]
     pub title: Option<String>,
+}
+
+/// Validated query parameters accepted by `GET /api/conversations/search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+pub struct SearchConversationsQuery {
+    #[garde(custom(validate::search_query))]
+    pub q: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_search_limit))]
+    pub limit: Option<usize>,
+}
+
+/// One contiguous plain or matched text segment inside a highlighted search title or snippet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchTextSpan {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub matched: bool,
+}
+
+/// Indicates whether a conversation search hit matched primarily on its title or on a message body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationSearchMatchKind {
+    Title,
+    Message,
+}
+
+/// One ranked conversation search hit returned by `GET /api/conversations/search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationSearchHit {
+    pub conversation: ConversationSummary,
+    pub match_kind: ConversationSearchMatchKind,
+    #[serde(default)]
+    pub matched_message_id: Option<i64>,
+    pub title_spans: Vec<SearchTextSpan>,
+    #[serde(default)]
+    pub snippet: Vec<SearchTextSpan>,
+}
+
+/// Bounded full-text conversation search response returned by `GET /api/conversations/search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationSearchResponse {
+    pub query: String,
+    pub results: Vec<ConversationSearchHit>,
+    pub truncated: bool,
 }

@@ -2,35 +2,37 @@ use std::str::FromStr;
 
 use garde::Validate;
 use protocol::{
-    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, ChatMessage, ChatRequest, ContextUsage, Conversation,
-    ConversationSummary, CreateConversationRequest, CreateMcpServerRequest,
-    CreatePromptPresetRequest, DEFAULT_CONTEXT_LENGTH, DEFAULT_CONVERSATION_TITLE,
-    DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS,
-    DownloadHubVisionRequest, DownloadHubWeightRequest, EditConversationMessageRequest,
-    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
-    HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
-    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
-    IDLE_UNLOAD_MINUTES_MIN, InferenceEvent, InferenceImage, InferenceMessage, KvCacheQuant,
-    LinkLocalWeightRequest, LinkedLocalWeight, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN,
-    MCP_CALL_CLOSE_TAG, MCP_CALL_OPEN_TAG, MCP_DEFAULT_TIMEOUT_SECS, MCP_MAX_ARG_BYTES,
-    MCP_MAX_ARGS, MCP_MAX_COMMAND_BYTES, MCP_MAX_ENV_VALUE_BYTES, MCP_MAX_ENV_VARS,
-    MCP_MAX_TIMEOUT_SECS, MCP_MIN_TIMEOUT_SECS, MCP_SERVER_NAME_MAX_CHARS, McpCallRecord,
-    McpCallStatus, McpEnvPatch, McpServerStatus, McpServerView, McpToolInfo, MemoryFit,
-    MemoryFitLevel, MemoryKind, OPENAI_MAX_STOP_SEQUENCES, OpenAiAssistantMessage,
-    OpenAiChatChoice, OpenAiChatChunkChoice, OpenAiChatCompletionChunk,
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, CONVERSATION_SEARCH_DEFAULT_LIMIT,
+    CONVERSATION_SEARCH_MAX_LIMIT, CONVERSATION_SEARCH_MAX_QUERY_CHARS, ChatMessage, ChatRequest,
+    ContextUsage, Conversation, ConversationSearchHit, ConversationSearchMatchKind,
+    ConversationSearchResponse, ConversationSummary, CreateConversationRequest,
+    CreateMcpServerRequest, CreatePromptPresetRequest, DEFAULT_CONTEXT_LENGTH,
+    DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH,
+    DEFAULT_MAX_OUTPUT_TOKENS, DownloadHubVisionRequest, DownloadHubWeightRequest,
+    EditConversationMessageRequest, EngineStatus, ForkConversationRequest, GenerationParams,
+    HealthResponse, HostMemory, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
+    HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
+    HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, InferenceEvent,
+    InferenceImage, InferenceMessage, KvCacheQuant, LinkLocalWeightRequest, LinkedLocalWeight,
+    MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, MCP_CALL_CLOSE_TAG, MCP_CALL_OPEN_TAG,
+    MCP_DEFAULT_TIMEOUT_SECS, MCP_MAX_ARG_BYTES, MCP_MAX_ARGS, MCP_MAX_COMMAND_BYTES,
+    MCP_MAX_ENV_VALUE_BYTES, MCP_MAX_ENV_VARS, MCP_MAX_TIMEOUT_SECS, MCP_MIN_TIMEOUT_SECS,
+    MCP_SERVER_NAME_MAX_CHARS, McpCallRecord, McpCallStatus, McpEnvPatch, McpServerStatus,
+    McpServerView, McpToolInfo, MemoryFit, MemoryFitLevel, MemoryKind, OPENAI_MAX_STOP_SEQUENCES,
+    OpenAiAssistantMessage, OpenAiChatChoice, OpenAiChatChunkChoice, OpenAiChatCompletionChunk,
     OpenAiChatCompletionRequest, OpenAiChatCompletionResponse, OpenAiChatDelta, OpenAiChatMessage,
     OpenAiChatRole, OpenAiContentPart, OpenAiErrorResponse, OpenAiFunctionCall,
     OpenAiFunctionCallDelta, OpenAiMessageContent, OpenAiModelListResponse, OpenAiModelObject,
     OpenAiStop, OpenAiStreamOptions, OpenAiTool, OpenAiToolCall, OpenAiToolCallDelta,
     OpenAiToolChoice, OpenAiToolFunction, OpenAiUsage, PROMPT_PRESET_NAME_MAX_CHARS,
     PYTHON_TOOL_NAME, ParsedMessage, PromptPreset, RegenerateReplyRequest, ResearchPhase,
-    ResearchStatus, Role, SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage,
-    StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG,
-    TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOP_P_MAX, TOP_P_MIN, ToolActivityStatus, ToolCall,
-    ToolDefinition, UpdateConversationRequest, UpdateMcpServerRequest, UpdatePromptPresetRequest,
-    VisionSidecar, WEB_SEARCH_TOOL_NAME, WebSource, WeightDownloadState, WeightHealthResponse,
-    WeightRecord, WeightSource, WeightVariant, WeightsFormat, WeightsResponse,
-    sse::decode_sse_data_line,
+    ResearchStatus, Role, SearchConversationsQuery, SearchTextSpan, SendConversationMessageRequest,
+    Settings, SettingsPatch, StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN,
+    THINK_CLOSE_TAG, THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
+    ToolActivityStatus, ToolCall, ToolDefinition, UpdateConversationRequest,
+    UpdateMcpServerRequest, UpdatePromptPresetRequest, VisionSidecar, WEB_SEARCH_TOOL_NAME,
+    WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord, WeightSource,
+    WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -2249,4 +2251,132 @@ fn mcp_dtos_validation_stream_events_and_call_record_stripping() {
         truncated: false,
     };
     assert_eq!(timed_out.summary_text(), "tool call timed out");
+}
+
+#[test]
+fn conversation_search_dtos_validate_and_round_trip_json() {
+    assert_eq!(CONVERSATION_SEARCH_DEFAULT_LIMIT, 20);
+    assert_eq!(CONVERSATION_SEARCH_MAX_LIMIT, 50);
+    assert_eq!(CONVERSATION_SEARCH_MAX_QUERY_CHARS, 200);
+
+    // Valid search queries pass garde validation (including boundary query length and limits).
+    for valid in [
+        SearchConversationsQuery {
+            q: "SQLite WAL".to_string(),
+            limit: None,
+        },
+        SearchConversationsQuery {
+            q: "  a  ".to_string(),
+            limit: Some(1),
+        },
+        SearchConversationsQuery {
+            q: "é".repeat(CONVERSATION_SEARCH_MAX_QUERY_CHARS),
+            limit: Some(CONVERSATION_SEARCH_MAX_LIMIT),
+        },
+    ] {
+        assert!(valid.validate().is_ok(), "expected valid: {valid:?}");
+    }
+
+    // Blank queries, oversized queries, and out-of-range limits fail garde validation.
+    for invalid in [
+        SearchConversationsQuery {
+            q: String::new(),
+            limit: None,
+        },
+        SearchConversationsQuery {
+            q: "   \t\n ".to_string(),
+            limit: None,
+        },
+        SearchConversationsQuery {
+            q: "x".repeat(CONVERSATION_SEARCH_MAX_QUERY_CHARS + 1),
+            limit: None,
+        },
+        SearchConversationsQuery {
+            q: "sqlite".to_string(),
+            limit: Some(0),
+        },
+        SearchConversationsQuery {
+            q: "sqlite".to_string(),
+            limit: Some(CONVERSATION_SEARCH_MAX_LIMIT + 1),
+        },
+    ] {
+        assert!(invalid.validate().is_err(), "expected invalid: {invalid:?}");
+    }
+
+    // SearchTextSpan omits `matched` when false and serializes it when true.
+    let plain = SearchTextSpan {
+        text: "SQLite ".to_string(),
+        matched: false,
+    };
+    let plain_json = serde_json::to_string(&plain).unwrap();
+    assert_eq!(plain_json, r#"{"text":"SQLite "}"#);
+    assert_eq!(
+        serde_json::from_str::<SearchTextSpan>(&plain_json).unwrap(),
+        plain
+    );
+
+    let hit_span = SearchTextSpan {
+        text: "WAL".to_string(),
+        matched: true,
+    };
+    let hit_json = serde_json::to_string(&hit_span).unwrap();
+    assert_eq!(hit_json, r#"{"text":"WAL","matched":true}"#);
+    assert_eq!(
+        serde_json::from_str::<SearchTextSpan>(&hit_json).unwrap(),
+        hit_span
+    );
+
+    // ConversationSearchResponse round-trips both title and message hits.
+    let response = ConversationSearchResponse {
+        query: "WAL".to_string(),
+        results: vec![
+            ConversationSearchHit {
+                conversation: ConversationSummary {
+                    id: "c1".to_string(),
+                    title: "SQLite WAL tuning".to_string(),
+                    weight_id: Some("w1".to_string()),
+                    message_count: 4,
+                    created_at: 100,
+                    updated_at: 200,
+                },
+                match_kind: ConversationSearchMatchKind::Title,
+                matched_message_id: None,
+                title_spans: vec![plain.clone(), hit_span.clone()],
+                snippet: Vec::new(),
+            },
+            ConversationSearchHit {
+                conversation: ConversationSummary {
+                    id: "c2".to_string(),
+                    title: "Storage notes".to_string(),
+                    weight_id: None,
+                    message_count: 2,
+                    created_at: 150,
+                    updated_at: 250,
+                },
+                match_kind: ConversationSearchMatchKind::Message,
+                matched_message_id: Some(42),
+                title_spans: vec![SearchTextSpan {
+                    text: "Storage notes".to_string(),
+                    matched: false,
+                }],
+                snippet: vec![
+                    SearchTextSpan {
+                        text: "Use ".to_string(),
+                        matched: false,
+                    },
+                    hit_span,
+                ],
+            },
+        ],
+        truncated: true,
+    };
+    let encoded = serde_json::to_string(&response).unwrap();
+    assert!(encoded.contains(r#""match_kind":"title""#));
+    assert!(encoded.contains(r#""match_kind":"message""#));
+    assert!(encoded.contains(r#""matched_message_id":42"#));
+    assert!(encoded.contains(r#""truncated":true"#));
+    assert_eq!(
+        serde_json::from_str::<ConversationSearchResponse>(&encoded).unwrap(),
+        response
+    );
 }

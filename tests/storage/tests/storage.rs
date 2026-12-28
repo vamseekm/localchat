@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
+use diesel::{Connection, connection::SimpleConnection, sqlite::SqliteConnection};
 use protocol::{
-    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, CreateConversationRequest, CreateMcpServerRequest,
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, CONVERSATION_SEARCH_DEFAULT_LIMIT,
+    CONVERSATION_SEARCH_MAX_LIMIT, CONVERSATION_SEARCH_MAX_QUERY_CHARS,
+    ConversationSearchMatchKind, CreateConversationRequest, CreateMcpServerRequest,
     CreatePromptPresetRequest, DEFAULT_CONTEXT_LENGTH, DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_TEMPERATURE, DEFAULT_TOP_P, KvCacheQuant, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN,
-    MCP_MAX_SERVERS, McpEnvPatch, McpToolInfo, Role, SettingsPatch, UpdateConversationRequest,
-    UpdateMcpServerRequest, UpdatePromptPresetRequest, WebSource,
+    MCP_MAX_SERVERS, McpCallRecord, McpCallStatus, McpEnvPatch, McpToolInfo, PythonRunRecord, Role,
+    SandboxRunStatus, SearchConversationsQuery, SearchTextSpan, SettingsPatch,
+    UpdateConversationRequest, UpdateMcpServerRequest, UpdatePromptPresetRequest, WebSource,
 };
 use storage::{NewLocalWeight, Storage, StorageError, UserMessageEdit};
 
@@ -2685,4 +2689,715 @@ async fn mcp_servers_crud_secret_preserve_cache_invalidation_and_soft_delete() {
         .unwrap_err();
     assert!(matches!(over_cap, StorageError::InvalidInput(_)));
     let _ = raw_bytes;
+}
+
+fn spans_text(spans: &[SearchTextSpan]) -> String {
+    spans.iter().map(|s| s.text.as_str()).collect()
+}
+
+fn has_matched_text(spans: &[SearchTextSpan], needle: &str) -> bool {
+    let lower = needle.to_ascii_lowercase();
+    spans
+        .iter()
+        .any(|s| s.matched && s.text.to_ascii_lowercase().contains(&lower))
+}
+
+#[tokio::test]
+async fn search_conversations_ranks_titles_messages_cross_row_and_windows_snippets() {
+    let store = Storage::in_memory().await.unwrap();
+
+    // Thread 1: title match + message match + long message with distant match + diacritics.
+    let wal = store
+        .create_conversation(Some("SQLite WAL checkpoint tuning"), None)
+        .await
+        .unwrap();
+    let wal_m1 = store
+        .append_message(
+            &wal.id,
+            Role::User,
+            "How should we tune café checkpoints for local writes?",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let long_prefix = "Earlier in our architecture review we evaluated journal files, page cache sizes, sync guarantees, and write-ahead log compaction across macOS APFS volumes before picking ";
+    let wal_m2 = store
+        .append_message(
+            &wal.id,
+            Role::Assistant,
+            &format!(
+                "{long_prefix}PASSIVE checkpoints with busy_timeout set to 5000 ms for steady local writes."
+            ),
+            Some("Qwen3 8B"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Thread 2: body-only mention of "checkpoint" (should rank below title match on "checkpoint").
+    let body_only = store
+        .create_conversation(Some("General Rust notes"), None)
+        .await
+        .unwrap();
+    let body_m1 = store
+        .append_message(
+            &body_only.id,
+            Role::User,
+            "Remember to check Q4_K_M quantization memory and checkpoint behavior.",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Thread 3: cross-row terms split across title ("Deploy checklist") and two messages.
+    let cross = store
+        .create_conversation(Some("Deploy checklist"), None)
+        .await
+        .unwrap();
+    let _cross_m1 = store
+        .append_message(
+            &cross.id,
+            Role::User,
+            "Verify alpha staging host.",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let cross_m2 = store
+        .append_message(
+            &cross.id,
+            Role::Assistant,
+            "Confirm beta telemetry metrics after rollout.",
+            Some("Qwen3 8B"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Single-term query matching both title (wal) and body (body_only): title match ranks first
+    // and stays a compact Title hit when the title satisfies all query terms.
+    let res = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "checkpoint".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.query, "checkpoint");
+    assert!(!res.truncated);
+    assert_eq!(res.results.len(), 2);
+    assert_eq!(res.results[0].conversation.id, wal.id);
+    assert_eq!(res.results[0].conversation.message_count, 2);
+    assert_eq!(
+        res.results[0].match_kind,
+        ConversationSearchMatchKind::Title
+    );
+    assert_eq!(res.results[0].matched_message_id, None);
+    assert!(res.results[0].snippet.is_empty());
+    assert_eq!(spans_text(&res.results[0].title_spans), wal.title);
+    assert!(has_matched_text(&res.results[0].title_spans, "checkpoint"));
+
+    assert_eq!(res.results[1].conversation.id, body_only.id);
+    assert_eq!(
+        res.results[1].match_kind,
+        ConversationSearchMatchKind::Message
+    );
+    assert_eq!(res.results[1].matched_message_id, Some(body_m1.id));
+    assert!(has_matched_text(&res.results[1].snippet, "checkpoint"));
+
+    // Distant message match is windowed tightly around the matched term with leading ellipsis.
+    let passive = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "PASSIVE".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(passive.results.len(), 1);
+    let hit = &passive.results[0];
+    assert_eq!(hit.conversation.id, wal.id);
+    assert_eq!(hit.match_kind, ConversationSearchMatchKind::Message);
+    assert_eq!(hit.matched_message_id, Some(wal_m2.id));
+    let snippet_str = spans_text(&hit.snippet);
+    assert!(
+        snippet_str.starts_with('…'),
+        "expected leading ellipsis: {snippet_str}"
+    );
+    assert!(
+        snippet_str.chars().count() <= 105,
+        "expected tight windowed snippet: {snippet_str}"
+    );
+    assert!(has_matched_text(&hit.snippet, "PASSIVE"));
+    let first_match_offset: usize = hit
+        .snippet
+        .iter()
+        .take_while(|s| !s.matched)
+        .map(|s| s.text.chars().count())
+        .sum();
+    assert!(
+        first_match_offset <= 30,
+        "expected match near start of snippet (offset {first_match_offset}): {snippet_str}"
+    );
+    assert!(!snippet_str.contains('\x02') && !snippet_str.contains('\x03'));
+
+    // Diacritic-insensitive matching (`cafe` matches `café`) and underscore token matching (`Q4_K_M`).
+    let cafe = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "cafe".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cafe.results.len(), 1);
+    assert_eq!(cafe.results[0].matched_message_id, Some(wal_m1.id));
+
+    let quant = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Q4_K_M".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(quant.results.len(), 1);
+    assert_eq!(quant.results[0].conversation.id, body_only.id);
+
+    // Multi-term cross-row matching: title ("Deploy") + message ("telemetry") highlights title AND
+    // returns the message snippet + matched_message_id.
+    let cross_title_msg = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Deploy telemetry".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cross_title_msg.results.len(), 1);
+    assert_eq!(cross_title_msg.results[0].conversation.id, cross.id);
+    assert_eq!(
+        cross_title_msg.results[0].match_kind,
+        ConversationSearchMatchKind::Message
+    );
+    assert_eq!(
+        cross_title_msg.results[0].matched_message_id,
+        Some(cross_m2.id)
+    );
+    assert!(has_matched_text(
+        &cross_title_msg.results[0].title_spans,
+        "Deploy"
+    ));
+    assert!(has_matched_text(
+        &cross_title_msg.results[0].snippet,
+        "telemetry"
+    ));
+
+    // Multi-term across two separate messages ("alpha telemetry").
+    let cross_msgs = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "alpha telemetry".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cross_msgs.results.len(), 1);
+    assert_eq!(cross_msgs.results[0].conversation.id, cross.id);
+
+    // Single-row co-occurrence ranks ahead of cross-row matches.
+    let co_occur = store
+        .create_conversation(Some("Notes"), None)
+        .await
+        .unwrap();
+    store
+        .append_message(
+            &co_occur.id,
+            Role::User,
+            "Deploy telemetry checks before shipping.",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let ranked = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Deploy telemetry".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ranked.results.len(), 2);
+    assert_eq!(ranked.results[0].conversation.id, co_occur.id);
+    assert_eq!(ranked.results[1].conversation.id, cross.id);
+}
+
+#[tokio::test]
+async fn search_conversations_syncs_mutations_soft_deletes_sanitizes_markup_and_passes_integrity() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("search.db");
+    let store = Storage::open(&db_path).await.unwrap();
+
+    // Create default conversation, auto-title from first user message, and verify search sync.
+    let conv = store.create_conversation(None, None).await.unwrap();
+    let u1 = store
+        .append_message(
+            &conv.id,
+            Role::User,
+            "Explain <think>literal user tag</think> with \x02control\x03 chars",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let py_tag = PythonRunRecord {
+        code: "print('py_magic_val')".to_string(),
+        status: SandboxRunStatus::Completed,
+        stdout: "py_magic_val\n".to_string(),
+        stderr: String::new(),
+        result: Some("98765".to_string()),
+        duration_ms: 17,
+        truncated: false,
+    }
+    .to_tag();
+    let mcp_tag = McpCallRecord {
+        server_name: "BuildServer".to_string(),
+        tool_name: "inspect_logs".to_string(),
+        arguments_json: r#"{"secret_arg_key":"ignored"}"#.to_string(),
+        status: McpCallStatus::Completed,
+        output: "mcp_result_token_42".to_string(),
+        duration_ms: 25,
+        truncated: false,
+    }
+    .to_tag();
+    let a1 = store
+        .append_message(
+            &conv.id,
+            Role::Assistant,
+            &format!("<think>secret_reasoning_xyz</think>Visible answer.\n{py_tag}\n{mcp_tag}"),
+            Some("Qwen3 8B"),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Hidden <think>, JSON transport keys, and raw tags must NOT match.
+    for excluded in [
+        "secret_reasoning_xyz",
+        "duration_ms",
+        "python_run",
+        "mcp_call",
+        "arguments_json",
+    ] {
+        let res = store
+            .search_conversations(&SearchConversationsQuery {
+                q: excluded.to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            res.results.is_empty(),
+            "expected `{excluded}` to be excluded from search index"
+        );
+    }
+
+    // Visible answer, Python code/result, MCP server/tool/output, and user's literal <think> text DO match.
+    for included in [
+        "Visible",
+        "py_magic_val",
+        "98765",
+        "BuildServer",
+        "inspect_logs",
+        "mcp_result_token_42",
+        "literal",
+    ] {
+        let res = store
+            .search_conversations(&SearchConversationsQuery {
+                q: included.to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.results.len(), 1, "expected `{included}` to match");
+    }
+
+    // Control characters \x02/\x03 in titles or messages never corrupt spans.
+    let ctrl_res = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "control".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ctrl_res.results.len(), 1);
+    let title_str = spans_text(&ctrl_res.results[0].title_spans);
+    assert!(!title_str.contains('\x02') && !title_str.contains('\x03'));
+
+    // Thinking-only stopped assistant reply falls back to indexing thinking text.
+    let stopped = store
+        .create_conversation(Some("Stopped reply thread"), None)
+        .await
+        .unwrap();
+    let stopped_msg = store
+        .append_message(
+            &stopped.id,
+            Role::Assistant,
+            "<think>Stopped mid-thought discussing zirconium_alloy",
+            Some("Qwen3 8B"),
+            None,
+        )
+        .await
+        .unwrap();
+    let stopped_hits = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "zirconium_alloy".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(stopped_hits.results.len(), 1);
+    assert_eq!(
+        stopped_hits.results[0].matched_message_id,
+        Some(stopped_msg.id)
+    );
+
+    // Rename updates title in search_fts (old title gone, new title matches).
+    store
+        .update_conversation(
+            &conv.id,
+            UpdateConversationRequest {
+                title: Some("Renamed_Title_Orion".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .search_conversations(&SearchConversationsQuery {
+                q: "Renamed_Title_Orion".to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap()
+            .results
+            .len(),
+        1
+    );
+
+    // Regenerating the last assistant reply removes superseded content and indexes the replacement.
+    let a2 = store
+        .replace_last_assistant_message(
+            &conv.id,
+            a1.id,
+            "Regenerated_Reply_Neptune",
+            Some("Qwen3 8B"),
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .search_conversations(&SearchConversationsQuery {
+                q: "mcp_result_token_42".to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
+    let regen_hits = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Regenerated_Reply_Neptune".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(regen_hits.results.len(), 1);
+    assert_eq!(regen_hits.results[0].matched_message_id, Some(a2.id));
+
+    // Forking indexes the forked title and cloned messages independently.
+    let forked = store
+        .fork_conversation(&conv.id, a2.id, Some("Forked_Thread_Pluto"), None, None)
+        .await
+        .unwrap();
+    let fork_hits = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Regenerated_Reply_Neptune".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fork_hits.results.len(), 2);
+
+    // Editing a past user message removes old turns and indexes the new user + assistant turns.
+    store
+        .replace_from_user_message(&UserMessageEdit {
+            conversation_id: conv.id.clone(),
+            target_message_id: u1.id,
+            expected_last_message_id: a2.id,
+            user_content: "Edited_Prompt_Mercury".to_string(),
+            assistant_content: "Edited_Reply_Venus".to_string(),
+            weights_name: Some("Qwen3 8B".to_string()),
+            weight_id: None,
+            sources: Vec::new(),
+            attachment_ids: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .search_conversations(&SearchConversationsQuery {
+                q: "Edited_Reply_Venus".to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap()
+            .results
+            .len(),
+        1
+    );
+    // Original conv no longer matches Regenerated_Reply_Neptune; only forked thread still matches.
+    let after_edit = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Regenerated_Reply_Neptune".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_edit.results.len(), 1);
+    assert_eq!(after_edit.results[0].conversation.id, forked.id);
+
+    // Soft-deleting conversations removes both title and message hits from search_fts.
+    store.delete_conversation(&conv.id).await.unwrap();
+    assert!(
+        store
+            .search_conversations(&SearchConversationsQuery {
+                q: "Renamed_Title_Orion".to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_conversations(&SearchConversationsQuery {
+                q: "Edited_Reply_Venus".to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap()
+            .results
+            .is_empty()
+    );
+
+    // Run SQLite FTS5 integrity-check directly on the on-disk DB to verify trigger parity.
+    drop(store);
+    let mut raw_conn = SqliteConnection::establish(db_path.to_str().unwrap()).unwrap();
+    raw_conn
+        .batch_execute("INSERT INTO search_fts(search_fts) VALUES ('integrity-check');")
+        .expect("search_fts integrity-check failed");
+}
+
+#[tokio::test]
+async fn search_conversations_handles_adversarial_queries_bounds_truncation_and_legacy_backfill() {
+    let store = Storage::in_memory().await.unwrap();
+
+    // Seed 25 matching conversations to verify default limit (20), custom limits, and truncation.
+    for idx in 0..25 {
+        let conv = store
+            .create_conversation(Some(&format!("Alpha benchmark thread {idx:02}")), None)
+            .await
+            .unwrap();
+        store
+            .append_message(
+                &conv.id,
+                Role::User,
+                &format!("Discuss NOT OR NEAR alpha item {idx:02}"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let default_page = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Alpha".to_string(),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        default_page.results.len(),
+        CONVERSATION_SEARCH_DEFAULT_LIMIT
+    );
+    assert!(default_page.truncated);
+
+    let small_page = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Alpha".to_string(),
+            limit: Some(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(small_page.results.len(), 5);
+    assert!(small_page.truncated);
+
+    let exact_page = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Alpha".to_string(),
+            limit: Some(25),
+        })
+        .await
+        .unwrap();
+    assert_eq!(exact_page.results.len(), 25);
+    assert!(!exact_page.truncated);
+
+    let max_page = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "Alpha".to_string(),
+            limit: Some(CONVERSATION_SEARCH_MAX_LIMIT),
+        })
+        .await
+        .unwrap();
+    assert_eq!(max_page.results.len(), 25);
+    assert!(!max_page.truncated);
+
+    // Adversarial FTS5 operator and punctuation queries never error.
+    for empty_punct in ["---", "***", "()", "\"\"", "::: ^^^"] {
+        let res = store
+            .search_conversations(&SearchConversationsQuery {
+                q: empty_punct.to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert!(res.results.is_empty(), "expected empty for `{empty_punct}`");
+        assert!(!res.truncated);
+    }
+
+    let fts_ops = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "NOT OR NEAR \"alpha (*^)".to_string(),
+            limit: Some(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(fts_ops.results.len(), 5);
+
+    let unbalanced_missing = store
+        .search_conversations(&SearchConversationsQuery {
+            q: "NOT OR NEAR \"unbalanced (*^) alpha".to_string(),
+            limit: Some(5),
+        })
+        .await
+        .unwrap();
+    assert!(unbalanced_missing.results.is_empty());
+
+    // Validation bounds reject blank, >200 char, limit=0, and limit=51 queries.
+    for bad in [
+        SearchConversationsQuery {
+            q: "   ".to_string(),
+            limit: None,
+        },
+        SearchConversationsQuery {
+            q: "a".repeat(CONVERSATION_SEARCH_MAX_QUERY_CHARS + 1),
+            limit: None,
+        },
+        SearchConversationsQuery {
+            q: "Alpha".to_string(),
+            limit: Some(0),
+        },
+        SearchConversationsQuery {
+            q: "Alpha".to_string(),
+            limit: Some(CONVERSATION_SEARCH_MAX_LIMIT + 1),
+        },
+    ] {
+        assert!(matches!(
+            store.search_conversations(&bad).await,
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+
+    // Legacy DB upgrade: create a DB populated before the FTS5 migration (including soft-deleted
+    // rows and legacy <think>/<python_run>/<mcp_call> markup), then open with Storage::open.
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_path = dir.path().join("legacy.db");
+    {
+        let migrated = Storage::open(&legacy_path).await.unwrap();
+        drop(migrated);
+
+        // Roll back only the search migration and seed raw legacy rows directly in SQLite.
+        let mut raw = SqliteConnection::establish(legacy_path.to_str().unwrap()).unwrap();
+        raw.batch_execute(
+            "DROP TRIGGER IF EXISTS messages_search_au_delete;
+             DROP TRIGGER IF EXISTS conversations_search_au_delete;
+             DROP TRIGGER IF EXISTS conversations_search_au_title;
+             DROP TRIGGER IF EXISTS conversations_search_ai;
+             DROP TRIGGER IF EXISTS search_docs_au;
+             DROP TRIGGER IF EXISTS search_docs_ad;
+             DROP TRIGGER IF EXISTS search_docs_ai;
+             DROP TABLE IF EXISTS search_fts;
+             DROP TABLE IF EXISTS search_docs;
+             DELETE FROM __diesel_schema_migrations WHERE version = '20261228000007';
+             INSERT INTO conversations (id, title, weight_id, created_at, updated_at, deleted_at)
+             VALUES
+               ('legacy-active', 'Legacy Active Chat', NULL, 100, 200, NULL),
+               ('legacy-deleted', 'Legacy Deleted Chat', NULL, 100, 150, 190);
+             INSERT INTO messages (conversation_id, role, content, weights_name, created_at, deleted_at)
+             VALUES
+               ('legacy-active', 'assistant', '<think>legacy_hidden_thought</think>Legacy visible body\n<python_run>{\"code\":\"print(777)\",\"status\":\"completed\",\"stdout\":\"legacy_py_out\",\"stderr\":\"\",\"result\":null,\"duration_ms\":9,\"truncated\":false}</python_run>\n<mcp_call>{\"server_name\":\"LegacySrv\",\"tool_name\":\"legacy_tool\",\"arguments_json\":\"{\\\"k\\\":\\\"v\\\"}\",\"status\":\"completed\",\"output\":\"legacy_mcp_out\",\"duration_ms\":5,\"truncated\":false}</mcp_call>', 'Qwen3', 110, NULL),
+               ('legacy-active', 'assistant', 'Soft deleted message secret_ghost', 'Qwen3', 120, 180),
+               ('legacy-deleted', 'user', 'Deleted thread secret_phantom', NULL, 110, 190);",
+        )
+        .unwrap();
+    }
+
+    let upgraded = Storage::open(&legacy_path).await.unwrap();
+    for found in [
+        "Legacy visible",
+        "legacy_py_out",
+        "LegacySrv",
+        "legacy_mcp_out",
+    ] {
+        let hit = upgraded
+            .search_conversations(&SearchConversationsQuery {
+                q: found.to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(hit.results.len(), 1, "expected legacy `{found}` to match");
+        assert_eq!(hit.results[0].conversation.id, "legacy-active");
+    }
+
+    for hidden in [
+        "legacy_hidden_thought",
+        "duration_ms",
+        "arguments_json",
+        "secret_ghost",
+        "secret_phantom",
+        "Legacy Deleted",
+    ] {
+        let res = upgraded
+            .search_conversations(&SearchConversationsQuery {
+                q: hidden.to_string(),
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            res.results.is_empty(),
+            "expected legacy `{hidden}` to be absent after backfill + cleanup"
+        );
+    }
+
+    drop(upgraded);
+    let mut raw = SqliteConnection::establish(legacy_path.to_str().unwrap()).unwrap();
+    raw.batch_execute("INSERT INTO search_fts(search_fts) VALUES ('integrity-check');")
+        .expect("legacy upgrade search_fts integrity-check failed");
 }

@@ -15,7 +15,7 @@ use protocol::{
     DEFAULT_OPENAI_API_REQUIRE_KEY, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, KvCacheQuant,
 };
 
-use crate::{error::StorageError, models::SettingsRow, schema::settings};
+use crate::{error::StorageError, models::SettingsRow, schema::settings, search};
 
 pub(crate) type AsyncSqliteConn = SyncConnectionWrapper<SqliteConnection>;
 
@@ -71,6 +71,8 @@ pub(crate) async fn open_and_initialize(db_url: String) -> Result<AsyncSqliteCon
 
             conn.run_pending_migrations(MIGRATIONS)
                 .map_err(StorageError::db_err("failed to run database migrations"))?;
+
+            search::sanitize_legacy_search_docs(&mut conn)?;
 
             Ok(conn)
         })

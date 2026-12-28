@@ -3,7 +3,8 @@
 use diesel::prelude::*;
 
 use crate::schema::{
-    attachments, conversations, local_weights, mcp_servers, messages, prompt_presets, settings,
+    attachments, conversations, local_weights, mcp_servers, messages, prompt_presets, search_docs,
+    settings,
 };
 
 /// Database row for the singleton `settings` table (`id = 1`).
@@ -176,6 +177,16 @@ pub(crate) struct NewMessageRow<'a> {
     pub(crate) weights_name: Option<&'a str>,
     pub(crate) sources_json: Option<&'a str>,
     pub(crate) created_at: i64,
+}
+
+/// Insertable payload for creating a new row in `search_docs`.
+#[derive(Debug, Insertable)]
+#[diesel(table_name = search_docs)]
+pub(crate) struct NewSearchDocRow<'a> {
+    pub(crate) conversation_id: &'a str,
+    pub(crate) message_id: Option<i64>,
+    pub(crate) title: &'a str,
+    pub(crate) body: &'a str,
 }
 
 /// Full database row for the `attachments` table including extracted `content_text` and binary

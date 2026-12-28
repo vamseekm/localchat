@@ -18,8 +18,9 @@ async function mockApp(page: Page) {
   const detail = {
     ...conversations[0],
     messages: [
-      { role: 'user', content: 'Short prompt check?' },
+      { id: 1, role: 'user', content: 'Short prompt check?' },
       {
+        id: 2,
         role: 'assistant',
         content: [
           `<think>${longThought}</think>`,
@@ -139,10 +140,50 @@ async function mockApp(page: Page) {
     }
   ];
 
+  const highlightSpans = (text: string, query: string) => {
+    const idx = text.toLowerCase().indexOf(query.toLowerCase());
+    if (idx === -1) return [{ text }];
+    const out: { text: string; matched?: boolean }[] = [];
+    if (idx > 0) out.push({ text: text.slice(0, idx) });
+    out.push({ text: text.slice(idx, idx + query.length), matched: true });
+    if (idx + query.length < text.length) out.push({ text: text.slice(idx + query.length) });
+    return out;
+  };
+
   await page.route('**/api/**', async route => {
     const req = route.request();
-    const path = new URL(req.url()).pathname;
+    const url = new URL(req.url());
+    const path = url.pathname;
     if (path === '/api/conversations') return route.fulfill({ json: conversations });
+    if (path === '/api/conversations/search') {
+      const q = (url.searchParams.get('q') ?? '').trim();
+      const lower = q.toLowerCase();
+      const results = [];
+      for (const conv of conversations) {
+        if (conv.title.toLowerCase().includes(lower)) {
+          results.push({
+            conversation: { ...conv, message_count: conv.id === 'c1' ? detail.messages.length : 0 },
+            match_kind: 'title',
+            matched_message_id: null,
+            title_spans: highlightSpans(conv.title, q),
+            snippet: []
+          });
+        } else if (conv.id === 'c1') {
+          const hitMsg = detail.messages.find(msg => msg.content.toLowerCase().includes(lower));
+          if (hitMsg) {
+            const plain = hitMsg.content.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/\s+/g, ' ').trim();
+            results.push({
+              conversation: { ...conv, message_count: detail.messages.length },
+              match_kind: 'message',
+              matched_message_id: hitMsg.id,
+              title_spans: [{ text: conv.title }],
+              snippet: highlightSpans(plain, q)
+            });
+          }
+        }
+      }
+      return route.fulfill({ json: { query: q, results, truncated: false } });
+    }
     if (path === '/api/conversations/c1') return route.fulfill({ json: detail });
     if (path === '/api/conversations/c2') return route.fulfill({ json: { ...conversations[1], messages: [] } });
     if (path === '/api/settings/selection-tickets') return route.fulfill({ json: 1 });
@@ -2665,4 +2706,181 @@ test('Settings MCP servers card, Chat Tools menu, and inline MCP call disclosure
   // Narrow Chat (390px): zero horizontal overflow.
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+});
+
+test('Option A full-text sidebar search renders snippets, preserves hover height, retries errors, and scrolls to matched message on desktop and narrow', async ({ page }) => {
+  const now = Date.now();
+  const longMessages = Array.from({ length: 16 }, (_, idx) => ({
+    id: idx + 1,
+    role: idx % 2 === 0 ? 'user' : 'assistant',
+    content:
+      idx === 3
+        ? 'Use WAL mode with PASSIVE checkpoints and busy_timeout 5000 for steady local writes without blocking readers.'
+        : `Background discussion turn ${idx + 1} covering local SQLite cache sizing and checkpoint intervals.`
+  }));
+  const conversations = [
+    { id: 'c-other', title: 'Compare Q4_K_M and Q6_K memory', updated_at: now, message_count: 2 },
+    { id: 'c-wal', title: 'SQLite WAL checkpoint tuning', updated_at: now - 86_400_000, message_count: longMessages.length }
+  ];
+  let failOnce = false;
+
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    if (path === '/api/conversations') return route.fulfill({ json: conversations });
+    if (path === '/api/conversations/search') {
+      const q = (url.searchParams.get('q') ?? '').trim();
+      if (q === 'boom' && failOnce) {
+        failOnce = false;
+        return route.fulfill({ status: 500, body: 'Search index temporarily unavailable' });
+      }
+      if (q.toLowerCase() === 'passive' || q === 'boom') {
+        return route.fulfill({
+          json: {
+            query: q,
+            results: [
+              {
+                conversation: conversations[1],
+                match_kind: 'message',
+                matched_message_id: 4,
+                title_spans: [{ text: conversations[1].title }],
+                snippet: [
+                  { text: 'Use WAL mode with ' },
+                  { text: 'PASSIVE', matched: true },
+                  { text: ' checkpoints and busy_timeout 5000 for steady local writes' }
+                ]
+              },
+              {
+                conversation: conversations[0],
+                match_kind: 'title',
+                matched_message_id: null,
+                title_spans: [
+                  { text: 'Compare ' },
+                  { text: 'Q4_K_M', matched: true },
+                  { text: ' and Q6_K memory' }
+                ],
+                snippet: []
+              }
+            ],
+            truncated: false
+          }
+        });
+      }
+      return route.fulfill({ json: { query: q, results: [], truncated: false } });
+    }
+    if (path === '/api/conversations/c-other') {
+      return route.fulfill({
+        json: {
+          ...conversations[0],
+          messages: [
+            { id: 101, role: 'user', content: 'Compare memory footprints.' },
+            { id: 102, role: 'assistant', content: 'Q4_K_M uses less RAM than Q6_K.' }
+          ]
+        }
+      });
+    }
+    if (path === '/api/conversations/c-wal') {
+      return route.fulfill({ json: { ...conversations[1], messages: longMessages } });
+    }
+    if (path === '/api/settings/selection-tickets') return route.fulfill({ json: 1 });
+    if (path === '/api/settings') {
+      return route.fulfill({
+        json: {
+          active_conversation_id: 'c-other',
+          enable_thinking: true,
+          enable_web_search: true,
+          enable_python: true
+        }
+      });
+    }
+    if (path === '/api/weights/status') {
+      return route.fulfill({ json: { status: 'ready', weights_name: 'Qwen3 8B · Q4_K_M' } });
+    }
+    if (path === '/api/weights') return route.fulfill({ json: { weights: [] } });
+    if (path === '/api/prompt-presets' || path === '/api/mcp-servers') {
+      return route.fulfill({ json: [] });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  // 1. Desktop (1280x800): flat ranked hits (no date headers), compact title row + 2-line snippet row.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/chat/c-other');
+  await expect(page.locator('.conversations h2')).toHaveCount(2);
+
+  const filter = page.getByRole('textbox', { name: 'Filter conversations' });
+  await filter.fill('PASSIVE');
+  await expect(page.locator('.conversations h2')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Clear search' })).toBeVisible();
+
+  const msgRow = page.locator('.row.hit-message');
+  const titleRow = page.locator('.row.hit-row:not(.hit-message)');
+  await expect(msgRow).toHaveCount(1);
+  await expect(titleRow).toHaveCount(1);
+  await expect(msgRow.locator('.snippet-mark')).toHaveText('PASSIVE');
+  await expect(titleRow.locator('.hit-mark')).toHaveText('Q4_K_M');
+
+  // Verify zero hover layout shift on message-matched row and compact 36px height on title-only row.
+  const restHeight = await msgRow.evaluate(el => el.getBoundingClientRect().height);
+  const titleHeight = await titleRow.evaluate(el => el.getBoundingClientRect().height);
+  expect(Math.round(titleHeight)).toBe(36);
+  expect(restHeight).toBeGreaterThanOrEqual(72);
+  await msgRow.hover();
+  await expect(msgRow.getByRole('button', { name: 'Rename conversation' })).toBeVisible();
+  const hoverHeight = await msgRow.evaluate(el => el.getBoundingClientRect().height);
+  expect(Math.abs(hoverHeight - restHeight)).toBeLessThanOrEqual(1);
+
+  // Clicking the message-matched hit navigates to c-wal and scrolls [data-message-id="4"] into view.
+  await msgRow.locator('.hit-title').click();
+  await expect(page).toHaveURL(/\/chat\/c-wal$/);
+  await expect(page.locator('[data-message-id="4"]')).toBeVisible();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const thread = document.querySelector('.thread')!.getBoundingClientRect();
+        const target = document.querySelector('[data-message-id="4"]')!.getBoundingClientRect();
+        return target.top >= thread.top - 10 && target.bottom <= thread.bottom + 10;
+      })
+    )
+    .toBe(true);
+
+  // Zero-hit state shows quiet "No matching chats" only after settling.
+  await filter.fill('zzznomatch');
+  await expect(page.locator('.search-empty')).toHaveText('No matching chats');
+
+  // Error state renders inline [role="alert"] + Retry, and Retry recovers cleanly.
+  failOnce = true;
+  await filter.fill('boom');
+  const searchAlert = page.locator('.conversations [role="alert"]');
+  await expect(searchAlert).toContainText('Search index temporarily unavailable');
+  await searchAlert.getByRole('button', { name: 'Retry' }).click();
+  await expect(msgRow).toHaveCount(1);
+
+  // Clear button restores date-grouped list and keeps focus on the filter input.
+  await page.getByRole('button', { name: 'Clear search' }).click();
+  await expect(filter).toHaveValue('');
+  await expect(filter).toBeFocused();
+  await expect(page.locator('.conversations h2')).toHaveCount(2);
+
+  // 2. Narrow (390x844): open drawer, search, click message hit -> closes drawer and scrolls to match.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/chat/c-other');
+  await page.getByRole('button', { name: 'Toggle sidebar' }).click();
+  const narrowFilter = page.getByRole('textbox', { name: 'Filter conversations' });
+  await narrowFilter.fill('PASSIVE');
+  await expect(page.locator('.row.hit-message .snippet-mark')).toHaveText('PASSIVE');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+  await page.locator('.row.hit-message .hit-title').click();
+  await expect(page).toHaveURL(/\/chat\/c-wal$/);
+  await expect(page.locator('aside.rail')).toHaveCount(0);
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const thread = document.querySelector('.thread')!.getBoundingClientRect();
+        const target = document.querySelector('[data-message-id="4"]')!.getBoundingClientRect();
+        return target.top >= thread.top - 10 && target.bottom <= thread.bottom + 10;
+      })
+    )
+    .toBe(true);
 });

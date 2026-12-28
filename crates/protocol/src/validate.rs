@@ -13,7 +13,8 @@ use crate::{
     },
     sandbox::{SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS, SANDBOX_MIN_TIMEOUT_MS},
     storage::{
-        CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN,
+        CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, CONVERSATION_SEARCH_MAX_LIMIT,
+        CONVERSATION_SEARCH_MAX_QUERY_CHARS, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN,
         MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, PROMPT_PRESET_NAME_MAX_CHARS,
         TEMPERATURE_MAX, TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN,
     },
@@ -886,6 +887,36 @@ pub(crate) fn mcp_timeout_secs(value: &u32, _context: &()) -> garde::Result {
 pub(crate) fn optional_mcp_timeout_secs(value: &Option<u32>, context: &()) -> garde::Result {
     if let Some(secs) = value {
         mcp_timeout_secs(secs, context)?;
+    }
+    Ok(())
+}
+
+/// Validates a conversation search query, rejecting blank text and trimmed queries longer than
+/// [`CONVERSATION_SEARCH_MAX_QUERY_CHARS`] characters.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is blank or exceeds `200` trimmed characters.
+pub(crate) fn search_query(value: &str, _context: &()) -> garde::Result {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(garde::Error::new("must not be empty"));
+    }
+    if trimmed.chars().count() > CONVERSATION_SEARCH_MAX_QUERY_CHARS {
+        return Err(garde::Error::new("must be at most 200 characters"));
+    }
+    Ok(())
+}
+
+/// Validates an optional conversation search result limit (`1..=50`).
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `value` is `Some(0)` or exceeds
+/// [`CONVERSATION_SEARCH_MAX_LIMIT`].
+pub(crate) fn optional_search_limit(value: &Option<usize>, _context: &()) -> garde::Result {
+    if let Some(limit) = value
+        && !(1..=CONVERSATION_SEARCH_MAX_LIMIT).contains(limit)
+    {
+        return Err(garde::Error::new("must be between 1 and 50"));
     }
     Ok(())
 }

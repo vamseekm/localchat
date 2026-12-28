@@ -18,6 +18,7 @@ mod server;
 mod sse;
 mod state;
 mod validated_json;
+mod validated_query;
 
 pub use config::ApiConfig;
 pub use server::{ApiServer, ShutdownTask, StartupTask};

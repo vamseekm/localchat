@@ -26,6 +26,7 @@ use crate::{
     models::{AttachmentRow, ConversationRow, MessageRow, NewConversationRow, NewMessageRow},
     prompt_presets::ensure_active_preset_exists,
     schema::{attachments, conversations, messages, prompt_presets, settings},
+    search::index_message_search_doc,
     store::Storage,
 };
 
@@ -532,6 +533,8 @@ impl Storage {
                     .get_result(tx)
                     .await
                     .map_err(StorageError::db_err("failed to clone forked message"))?;
+                let msg_role = msg.role.parse::<Role>().map_err(StorageError::Internal)?;
+                index_message_search_doc(tx, &new_id, new_msg_id, msg_role, &msg.content).await?;
 
                 if let Some(msg_atts) = attachments_by_msg.get(&msg.id) {
                     for (pos, att) in msg_atts.iter().enumerate() {
@@ -759,6 +762,7 @@ impl Storage {
                 .get_result(tx)
                 .await
                 .map_err(StorageError::db_err("failed to insert message"))?;
+            index_message_search_doc(tx, conversation_id, message_id, role, stored_content).await?;
 
             // Bind each staged attachment to this message in requested order.
             let mut bound_summaries = Vec::with_capacity(staged_rows.len());
@@ -928,6 +932,8 @@ impl Storage {
                 .get_result(tx)
                 .await
                 .map_err(StorageError::db_err("failed to insert replacement message"))?;
+            index_message_search_doc(tx, conversation_id, message_id, Role::Assistant, content)
+                .await?;
 
             // Refresh conversation weight_id and updated_at while preserving the existing title.
             let next_weight_id = weight_id.map(str::to_string).or(current_weight_id);
@@ -1134,6 +1140,14 @@ impl Storage {
                 .get_result(tx)
                 .await
                 .map_err(StorageError::db_err("failed to insert edited user message"))?;
+            index_message_search_doc(
+                tx,
+                &edit.conversation_id,
+                new_user_id,
+                Role::User,
+                trimmed_user,
+            )
+            .await?;
 
             for (pos, att) in resolved_attachments.iter().enumerate() {
                 let pos_i32 = i32::try_from(pos).unwrap_or(i32::MAX);
@@ -1174,13 +1188,22 @@ impl Storage {
                 sources_json: sources_json.as_deref(),
                 created_at: now,
             };
-            diesel::insert_into(messages::table)
+            let new_assistant_id: i64 = diesel::insert_into(messages::table)
                 .values(&new_assistant)
-                .execute(tx)
+                .returning(messages::id)
+                .get_result(tx)
                 .await
                 .map_err(StorageError::db_err(
                     "failed to insert replacement assistant message",
                 ))?;
+            index_message_search_doc(
+                tx,
+                &edit.conversation_id,
+                new_assistant_id,
+                Role::Assistant,
+                &edit.assistant_content,
+            )
+            .await?;
 
             // Keep manual custom titles intact; refresh only default or auto-derived first-turn titles.
             let old_title_source = if !old_user_content.trim().is_empty() {
