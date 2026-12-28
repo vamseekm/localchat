@@ -309,6 +309,7 @@ fn settings_and_conversations_round_trip_json() {
     const { assert!(protocol::DEFAULT_ENABLE_PYTHON) };
     assert!(GenerationParams::default().enable_thinking);
     assert!(GenerationParams::default().enable_python);
+    assert!(GenerationParams::default().cache_prompt);
     assert_eq!(
         GenerationParams::default().context_length,
         DEFAULT_CONTEXT_LENGTH
@@ -332,8 +333,17 @@ fn settings_and_conversations_round_trip_json() {
             context_length: 32_768,
             max_output_tokens: Some(2_048),
             kv_cache_quant: KvCacheQuant::Q8_0,
+            cache_prompt: true,
         }
     );
+    let legacy_params: GenerationParams =
+        serde_json::from_str(r#"{"temperature":0.5,"top_p":0.95,"system_prompt":null}"#).unwrap();
+    assert!(legacy_params.cache_prompt);
+    let uncached_params: GenerationParams = serde_json::from_str(
+        r#"{"temperature":0.1,"top_p":0.9,"system_prompt":null,"cache_prompt":false}"#,
+    )
+    .unwrap();
+    assert!(!uncached_params.cache_prompt);
     let encoded_settings = serde_json::to_string(&settings).unwrap();
     assert_eq!(
         serde_json::from_str::<Settings>(&encoded_settings).unwrap(),

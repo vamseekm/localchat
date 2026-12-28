@@ -102,16 +102,18 @@ impl AppState {
         enable_web_search: bool,
         guard: ActivityGuard,
     ) -> Result<ChatEventStream, String> {
-        let initial_rx = if !enable_web_search || self.engine.status().status != EngineStatus::Ready
-        {
-            self.engine.stream_chat(messages.clone(), params.clone())?
-        } else {
-            let engine = Arc::clone(&self.engine);
-            self.tools
-                .run_chat(messages.clone(), params.clone(), move |msgs, p| {
-                    engine.stream_chat(msgs, p)
-                })
-        };
+        let initial_rx: ChatEventStream =
+            if !enable_web_search || self.engine.status().status != EngineStatus::Ready {
+                Box::pin(self.engine.stream_chat(messages.clone(), params.clone())?)
+            } else {
+                let engine = Arc::clone(&self.engine);
+                Box::pin(
+                    self.tools
+                        .run_chat(messages.clone(), params.clone(), move |msgs, p| {
+                            engine.stream_chat(msgs, p)
+                        }),
+                )
+            };
         let inner = wrap_python_tool_loop(
             Arc::clone(&self.engine),
             Arc::clone(&self.sandbox),

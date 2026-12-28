@@ -80,6 +80,64 @@ impl ChatSession {
         enable_thinking: bool,
         enable_python: bool,
     ) -> Result<Self> {
+        Self::new_with_generation_prompt(
+            chat_template,
+            bos_token,
+            eos_token,
+            messages,
+            system_prompt,
+            enable_thinking,
+            enable_python,
+            true,
+        )
+    }
+
+    /// Renders `messages` and optional `system_prompt` with `add_generation_prompt = false` so
+    /// hybrid and recurrent weights can place a `PARTIAL_ONLY` KV-cache checkpoint at the end of
+    /// the completed conversation history before the assistant generation header.
+    ///
+    /// # Errors
+    /// Returns an error if any input string contains an interior NUL byte or if `llama.cpp` fails
+    /// to compile or apply the chat template.
+    pub(crate) fn render_history_prefix(
+        chat_template: Option<&str>,
+        bos_token: Option<&str>,
+        eos_token: Option<&str>,
+        messages: &[ChatMessage],
+        system_prompt: Option<&str>,
+        enable_thinking: bool,
+        enable_python: bool,
+    ) -> Result<String> {
+        let session = Self::new_with_generation_prompt(
+            chat_template,
+            bos_token,
+            eos_token,
+            messages,
+            system_prompt,
+            enable_thinking,
+            enable_python,
+            false,
+        )?;
+        Ok(session.prompt().to_string())
+    }
+
+    /// Compiles and applies the chat template via `llama_rs_chat_session_init` using the requested
+    /// `add_generation_prompt` flag.
+    ///
+    /// # Errors
+    /// Returns an error if any input string contains an interior NUL byte or if `llama.cpp` fails
+    /// to compile or apply the chat template.
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_generation_prompt(
+        chat_template: Option<&str>,
+        bos_token: Option<&str>,
+        eos_token: Option<&str>,
+        messages: &[ChatMessage],
+        system_prompt: Option<&str>,
+        enable_thinking: bool,
+        enable_python: bool,
+        add_generation_prompt: bool,
+    ) -> Result<Self> {
         // Sanitize prior turns, translate active Python tool turns, and prepare FFI buffers.
         let prepared = prepare_messages(messages, system_prompt, enable_python);
 
@@ -203,7 +261,7 @@ impl ChatSession {
                 c_tools.len(),
                 fallback_prompt.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 enable_thinking,
-                true,
+                add_generation_prompt,
                 &mut out_error,
             )
         };

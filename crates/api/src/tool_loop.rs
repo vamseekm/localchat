@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use futures::{Stream, StreamExt, channel::mpsc::UnboundedReceiver, stream};
+use futures::{Stream, StreamExt, stream};
 use inference::InferenceEngine;
 use protocol::{
     ChatMessage, GenerationParams, ParsedMessage, PythonRunRecord, PythonToolCall, Role,
@@ -27,12 +27,12 @@ pub(crate) type ChatEventStream = Pin<Box<dyn Stream<Item = StreamEvent> + Send>
 pub(crate) fn wrap_python_tool_loop(
     engine: Arc<dyn InferenceEngine>,
     sandbox: Arc<dyn SandboxRunner>,
-    initial_rx: UnboundedReceiver<StreamEvent>,
+    initial_rx: ChatEventStream,
     messages: Vec<ChatMessage>,
     params: GenerationParams,
 ) -> ChatEventStream {
     if !params.enable_python {
-        return Box::pin(initial_rx);
+        return initial_rx;
     }
 
     let state = HybridLoopState {
@@ -55,7 +55,7 @@ struct HybridLoopState {
     sandbox: Arc<dyn SandboxRunner>,
     messages: Vec<ChatMessage>,
     params: GenerationParams,
-    rx: Option<futures::channel::mpsc::UnboundedReceiver<StreamEvent>>,
+    rx: Option<ChatEventStream>,
     pass_raw: String,
     flushed_len: usize,
     tool_steps: usize,
@@ -77,7 +77,7 @@ async fn next_hybrid_event(mut state: HybridLoopState) -> Option<(StreamEvent, H
                 .stream_chat(state.messages.clone(), state.params.clone())
             {
                 Ok(rx) => {
-                    state.rx = Some(rx);
+                    state.rx = Some(Box::pin(rx));
                     state.pass_raw.clear();
                     state.flushed_len = 0;
                 }

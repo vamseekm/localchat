@@ -1,7 +1,8 @@
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Duration;
 
 use futures::{StreamExt, channel::mpsc};
 use protocol::{
@@ -176,6 +177,7 @@ async fn registry_run_chat_streams_web_search_status_sources_and_grounded_answer
                 assert_eq!(params.context_length, 16_384);
                 assert_eq!(params.max_output_tokens, Some(128));
                 assert_eq!(params.kv_cache_quant, KvCacheQuant::Q8_0);
+                assert!(!params.cache_prompt);
                 let _ = tx.unbounded_send(StreamEvent::Context(ContextUsage {
                     prompt_tokens: 50,
                     output_tokens: 10,
@@ -190,12 +192,14 @@ async fn registry_run_chat_streams_web_search_status_sources_and_grounded_answer
                 assert_eq!(params.context_length, 16_384);
                 assert_eq!(params.max_output_tokens, Some(128));
                 assert_eq!(params.kv_cache_quant, KvCacheQuant::Q8_0);
+                assert!(!params.cache_prompt);
                 "DONE".to_string()
             }
             _ => {
                 assert_eq!(params.context_length, 16_384);
                 assert_eq!(params.max_output_tokens, Some(2_048));
                 assert_eq!(params.kv_cache_quant, KvCacheQuant::Q8_0);
+                assert!(params.cache_prompt);
                 assert!(
                     messages
                         .last()
@@ -268,12 +272,14 @@ async fn registry_run_chat_skips_tools_when_model_declines() {
     let registry = Arc::new(ToolRegistry::with_default_web_research());
     let call_index = Arc::new(AtomicUsize::new(0));
     let call_counter = Arc::clone(&call_index);
-    let stream_chat = move |_messages: Vec<ChatMessage>, _params: GenerationParams| {
+    let stream_chat = move |_messages: Vec<ChatMessage>, params: GenerationParams| {
         let step = call_counter.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::unbounded();
         let reply = if step == 0 {
+            assert!(!params.cache_prompt);
             "NO_TOOL".to_string()
         } else {
+            assert!(params.cache_prompt);
             "Hello there!".to_string()
         };
         let _ = tx.unbounded_send(StreamEvent::Token(reply));
@@ -302,4 +308,87 @@ async fn registry_run_chat_skips_tools_when_model_declines() {
             .any(|e| matches!(e, StreamEvent::Token(t) if t == "Hello there!"))
     );
     assert!(matches!(events.last(), Some(StreamEvent::Done)));
+}
+
+#[tokio::test]
+async fn registry_run_chat_cancels_inner_stream_immediately_on_drop() {
+    let history = vec![ChatMessage {
+        role: Role::User,
+        content: "Cancel me during prefill".to_string(),
+    }];
+
+    // Case 1: Drop while blocked inside Phase 1 router (`collect_model_output`) before any token.
+    let registry = Arc::new(ToolRegistry::with_default_web_research());
+    let router_tx: Arc<Mutex<Option<mpsc::UnboundedSender<StreamEvent>>>> =
+        Arc::new(Mutex::new(None));
+    let router_tx_capture = Arc::clone(&router_tx);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let stream = registry.run_chat(history.clone(), GenerationParams::default(), move |_, _| {
+        let (tx, rx) = mpsc::unbounded();
+        *router_tx_capture.lock().unwrap() = Some(tx);
+        if let Some(notify) = started_tx.lock().unwrap().take() {
+            let _ = notify.send(());
+        }
+        Ok(rx)
+    });
+    started_rx.await.unwrap();
+    drop(stream);
+
+    tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            if router_tx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(mpsc::UnboundedSender::is_closed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("dropping ToolChatStream must close the router's inner stream immediately");
+
+    // Case 2: Drop while blocked inside final reply (`forward_stream`) before any token arrives.
+    let call_index = Arc::new(AtomicUsize::new(0));
+    let call_counter = Arc::clone(&call_index);
+    let reply_tx: Arc<Mutex<Option<mpsc::UnboundedSender<StreamEvent>>>> =
+        Arc::new(Mutex::new(None));
+    let reply_tx_capture = Arc::clone(&reply_tx);
+    let (reply_started_tx, reply_started_rx) = tokio::sync::oneshot::channel();
+    let reply_started_tx = Arc::new(Mutex::new(Some(reply_started_tx)));
+    let stream = registry.run_chat(history, GenerationParams::default(), move |_, _| {
+        let step = call_counter.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::unbounded();
+        if step == 0 {
+            let _ = tx.unbounded_send(StreamEvent::Token("NO_TOOL".to_string()));
+            let _ = tx.unbounded_send(StreamEvent::Done);
+        } else {
+            *reply_tx_capture.lock().unwrap() = Some(tx);
+            if let Some(notify) = reply_started_tx.lock().unwrap().take() {
+                let _ = notify.send(());
+            }
+        }
+        Ok(rx)
+    });
+    reply_started_rx.await.unwrap();
+    drop(stream);
+
+    tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            if reply_tx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(mpsc::UnboundedSender::is_closed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("dropping ToolChatStream must close the forwarded reply stream immediately");
 }

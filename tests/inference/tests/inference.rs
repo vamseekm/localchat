@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use inference::{
-    ChatSession, ContextWindow, InferenceEngine, LlamaCppEngine, UnloadError, WeightsLifecycle,
-    WeightsTarget,
+    ChatSession, ContextPoolConfig, ContextWindow, InferenceEngine, LlamaCppEngine,
+    PartialCheckpointStore, PrefixCacheTracker, UnloadError, WeightsLifecycle, WeightsTarget,
 };
 use protocol::{
     ChatMessage, ContextUsage, EngineStatus, GenerationParams, KvCacheQuant, ParsedMessage,
@@ -1396,4 +1396,474 @@ async fn live_gguf_context_settings_kv_quant_and_sliding_window() {
     let usage = trimmed_usage.expect("expected ContextUsage event");
     assert!(usage.omitted_messages >= 2);
     assert!(usage.prompt_tokens + usage.output_tokens <= 512);
+}
+
+#[test]
+fn prefix_cache_tracker_plans_reuse_sizing_checkpoints_scratch_and_caps() {
+    // 1. Cold start geometric sizing, power-of-two growth, Settings shrink, and KV quant stability.
+    let mut tracker = PrefixCacheTracker::<u32>::new();
+    let w8k = ContextWindow::resolve(8_192, 32_768, Some(512));
+    assert_eq!(
+        tracker.reallocation_target(w8k, 100, Some(128), KvCacheQuant::F16),
+        Some(512)
+    );
+    assert_eq!(
+        tracker.reallocation_target(w8k, 400, Some(512), KvCacheQuant::F16),
+        Some(1_024)
+    );
+    assert_eq!(
+        tracker.reallocation_target(w8k, 700, Some(512), KvCacheQuant::F16),
+        Some(2_048)
+    );
+    assert_eq!(
+        tracker.reallocation_target(w8k, 200, None, KvCacheQuant::F16),
+        Some(8_192)
+    );
+
+    // Non-256-multiple context_limit padded by llama.cpp (e.g. 1000 -> 1024) must reuse cleanly.
+    let w1000 = ContextWindow::resolve(1_000, 32_768, Some(128));
+    let target_1000 = tracker
+        .reallocation_target(w1000, 800, Some(128), KvCacheQuant::Q8_0)
+        .unwrap();
+    assert_eq!(target_1000, 1_000);
+    tracker.set_context(ContextPoolConfig {
+        requested_n_ctx: target_1000,
+        actual_n_ctx: 1_024,
+        requested_kv_quant: KvCacheQuant::Q8_0,
+        supports_scratch_seq: true,
+    });
+    assert_eq!(
+        tracker.reallocation_target(w1000, 800, Some(128), KvCacheQuant::Q8_0),
+        None
+    );
+
+    // Same requested_kv_quant (even if backend fell back to F16 internally) does not reallocate,
+    // while changing kv_cache_quant or shrinking Settings context_length does.
+    assert_eq!(
+        tracker.reallocation_target(w1000, 800, Some(128), KvCacheQuant::F16),
+        Some(1_000)
+    );
+    let w768 = ContextWindow::resolve(768, 32_768, Some(128));
+    assert_eq!(
+        tracker.reallocation_target(w768, 400, Some(128), KvCacheQuant::Q8_0),
+        Some(768)
+    );
+
+    // Growth beyond actual_n_ctx triggers geometric reallocation and clears cached tokens/checkpoints.
+    tracker.set_context(ContextPoolConfig {
+        requested_n_ctx: 2_048,
+        actual_n_ctx: 2_048,
+        requested_kv_quant: KvCacheQuant::Q8_0,
+        supports_scratch_seq: true,
+    });
+    assert_eq!(tracker.primary_len(), 0);
+    assert_eq!(tracker.expected_primary_pos_max(), -1);
+    assert_eq!(
+        tracker.reallocation_target(w8k, 1_800, Some(512), KvCacheQuant::Q8_0),
+        Some(4_096)
+    );
+
+    // 2. Prefix matching, golden N - 1 logits invariant, <think> stripping, Regenerate, and Edit.
+    tracker.set_context(ContextPoolConfig {
+        requested_n_ctx: 4_096,
+        actual_n_ctx: 4_096,
+        requested_kv_quant: KvCacheQuant::F16,
+        supports_scratch_seq: true,
+    });
+
+    // Turn 1: prompt [1..=10], checkpoint at turn boundary 8, then generated [11..=15].
+    let turn1_prompt: Vec<i32> = (1..=10).collect();
+    let plan1 = tracker.plan_turn(w8k, &turn1_prompt, Some(512), true);
+    assert_eq!(plan1.seq_id, 0);
+    assert_eq!(plan1.max_reusable, 0);
+    assert_eq!(plan1.best_checkpoint_pos, None);
+    assert!(!plan1.clear_seq_on_exit);
+
+    tracker.append_decoded_tokens(&turn1_prompt[..8]);
+    assert!(tracker.record_checkpoint(8, 1_024, 108));
+    assert!(tracker.has_checkpoint_at(8));
+    tracker.append_decoded_tokens(&turn1_prompt[8..]);
+    // Simulate generated <think> tokens [101, 102] + answer tokens [11, 12].
+    tracker.append_decoded_tokens(&[101, 102, 11, 12]);
+    assert_eq!(tracker.primary_len(), 14);
+    assert_eq!(tracker.expected_primary_pos_max(), 13);
+
+    // Exact-prompt Regenerate keeps at most N - 1 tokens so the last token always produces logits.
+    let regen_exact = tracker.plan_turn(w8k, &turn1_prompt, Some(512), true);
+    assert_eq!(regen_exact.max_reusable, 9);
+    assert_eq!(regen_exact.best_checkpoint_pos, Some(8));
+
+    // Exact 1-token prompt always has max_reusable == 0.
+    let single_tok = tracker.plan_turn(w8k, &[1], Some(512), true);
+    assert_eq!(single_tok.max_reusable, 0);
+
+    // Turn 2 after <think> stripping: [1..=10, 11, 12, 20, 21] diverges at index 10 (after [1..=10]).
+    let turn2_prompt = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 21];
+    let plan2 = tracker.plan_turn(w8k, &turn2_prompt, Some(512), true);
+    assert_eq!(plan2.max_reusable, 10);
+    assert_eq!(plan2.best_checkpoint_pos, Some(8));
+
+    // Simulate hybrid checkpoint restore back to 8, prefill 8..12, save checkpoint at 12, prefill 12..14.
+    tracker.apply_rewind(8);
+    assert_eq!(tracker.primary_len(), 8);
+    assert_eq!(tracker.checkpoint_at(8), Some(&108));
+    tracker.append_decoded_tokens(&turn2_prompt[8..12]);
+    assert!(tracker.record_checkpoint(12, 1_024, 112));
+    tracker.append_decoded_tokens(&turn2_prompt[12..]);
+    tracker.append_decoded_tokens(&[30, 31]);
+    assert_eq!(tracker.primary_len(), 16);
+
+    // Edit/Fork back to Turn 1 diverges at index 9: restores checkpoint 8 and prunes checkpoint 12.
+    let edited_turn1 = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 99, 100];
+    let plan_edit = tracker.plan_turn(w8k, &edited_turn1, Some(512), true);
+    assert_eq!(plan_edit.max_reusable, 9);
+    assert_eq!(plan_edit.best_checkpoint_pos, Some(8));
+    tracker.apply_rewind(8);
+    assert!(tracker.has_checkpoint_at(8));
+    assert!(!tracker.has_checkpoint_at(12));
+
+    // Sliding-window trim changes token 0: max_reusable == 0, no checkpoint matches.
+    let trimmed_prompt = vec![50, 51, 52, 53];
+    let plan_trim = tracker.plan_turn(w8k, &trimmed_prompt, Some(512), true);
+    assert_eq!(plan_trim.max_reusable, 0);
+    assert_eq!(plan_trim.best_checkpoint_pos, None);
+
+    // 3. Scratch-lane (`cache_prompt == false`): coexistence vs pool-full eviction vs single-seq fallback.
+    let router_prompt = vec![70, 71, 72];
+    let scratch_fit = tracker.plan_turn(w8k, &router_prompt, Some(128), false);
+    assert_eq!(scratch_fit.seq_id, 1);
+    assert!(!scratch_fit.clear_primary_before_run);
+    assert!(scratch_fit.clear_seq_on_exit);
+    assert_eq!(tracker.primary_len(), 8);
+
+    // Pool-full scratch pass requests clearing seq_id = 0 before running on seq_id = 1.
+    tracker.set_context(ContextPoolConfig {
+        requested_n_ctx: 512,
+        actual_n_ctx: 512,
+        requested_kv_quant: KvCacheQuant::F16,
+        supports_scratch_seq: true,
+    });
+    let big_primary: Vec<i32> = (0..400).collect();
+    tracker.append_decoded_tokens(&big_primary);
+    let scratch_evict = tracker.plan_turn(w8k, &[1, 2, 3, 4, 5], Some(128), false);
+    assert_eq!(scratch_evict.seq_id, 1);
+    assert!(scratch_evict.clear_primary_before_run);
+    assert!(scratch_evict.clear_seq_on_exit);
+
+    // Single-sequence fallback (`supports_scratch_seq == false`) uses seq_id = 0 and clears before/after.
+    tracker.set_context(ContextPoolConfig {
+        requested_n_ctx: 4_096,
+        actual_n_ctx: 4_096,
+        requested_kv_quant: KvCacheQuant::F16,
+        supports_scratch_seq: false,
+    });
+    tracker.append_decoded_tokens(&[1, 2, 3, 4]);
+    let single_seq_scratch = tracker.plan_turn(w8k, &[9, 10], Some(128), false);
+    assert_eq!(single_seq_scratch.seq_id, 0);
+    assert!(single_seq_scratch.clear_primary_before_run);
+    assert!(single_seq_scratch.clear_seq_on_exit);
+
+    // 4. Cancel preserves cached tokens while decode error clears seq_id = 0 without dropping context.
+    tracker.clear_primary();
+    assert_eq!(tracker.primary_len(), 0);
+    assert!(tracker.context().is_some());
+    tracker.append_decoded_tokens(&[10, 20, 30, 40]);
+    assert_eq!(tracker.primary_len(), 4);
+    let after_cancel = tracker.plan_turn(w8k, &[10, 20, 30, 40, 50], Some(128), true);
+    assert_eq!(after_cancel.max_reusable, 4);
+
+    // 5. PartialCheckpointStore caps: 0-byte / >128 MiB rejected, duplicate replacement, 8-entry & 128 MiB FIFO.
+    let mut store = PartialCheckpointStore::<u32>::new();
+    assert!(!store.insert(10, 0, 1));
+    assert!(!store.insert(10, PartialCheckpointStore::<u32>::MAX_BYTES + 1, 2));
+
+    // Insert 9 small checkpoints -> oldest (pos 1) evicted, positions 2..=9 retained.
+    for idx in 1..=9usize {
+        assert!(store.insert(idx * 10, 1_024, idx as u32));
+    }
+    assert_eq!(store.get(10), None);
+    for idx in 2..=9usize {
+        assert_eq!(store.get(idx * 10), Some(&(idx as u32)));
+    }
+    assert_eq!(store.best_at_or_before(85).map(|cp| cp.pos), Some(80));
+
+    // Byte cap (128 MiB): 3 x 50 MiB evicts oldest, leaving the newest two (100 MiB <= 128 MiB).
+    store.clear();
+    let fifty_mib = 50 * 1024 * 1024;
+    assert!(store.insert(10, fifty_mib, 1));
+    assert!(store.insert(20, fifty_mib, 2));
+    // Replacing duplicate pos 20 with 40 MiB must not evict pos 10 (50 + 40 = 90 MiB <= 128 MiB).
+    let forty_mib = 40 * 1024 * 1024;
+    assert!(store.insert(20, forty_mib, 22));
+    assert_eq!(store.get(10), Some(&1));
+    assert_eq!(store.get(20), Some(&22));
+    // Adding 50 MiB more (90 + 50 = 140 > 128 MiB) evicts oldest (pos 10), leaving pos 20 + pos 30.
+    assert!(store.insert(30, fifty_mib, 3));
+    assert_eq!(store.get(10), None);
+    assert_eq!(store.get(20), Some(&22));
+    assert_eq!(store.get(30), Some(&3));
+    // Prune after pos 20 drops pos 30 and keeps pos 20.
+    store.prune_after(20);
+    assert_eq!(store.get(20), Some(&22));
+    assert_eq!(store.get(30), None);
+}
+
+/// Verifies greedy (`temperature = 0.0`) output parity between warm KV-cache prefix reuse and
+/// cold generation across multi-turn `<think>`-stripped chat, Regenerate, Python tool Pass 1 -> 2,
+/// interleaved `cache_prompt = false` router calls, mid-stream cancellation, settings switches,
+/// and unload/reload.
+#[tokio::test]
+#[ignore = "requires LOCALCHAT_TEST_QWEN35_GGUF pointing to a local GGUF file"]
+async fn live_gguf_prefix_cache_parity_across_turns_tools_router_and_cancel() {
+    let path = std::env::var_os("LOCALCHAT_TEST_QWEN35_GGUF").unwrap();
+    let warm = LlamaCppEngine::new();
+    let cold = LlamaCppEngine::new();
+    warm.load_weights(gguf_target("Qwen3.5 Warm", &path))
+        .await
+        .unwrap();
+    cold.load_weights(gguf_target("Qwen3.5 Cold", &path))
+        .await
+        .unwrap();
+
+    let base_params = GenerationParams {
+        temperature: 0.0,
+        enable_thinking: true,
+        enable_python: false,
+        context_length: 2_048,
+        max_output_tokens: Some(128),
+        kv_cache_quant: KvCacheQuant::F16,
+        cache_prompt: true,
+        ..GenerationParams::default()
+    };
+    let cold_params = GenerationParams {
+        cache_prompt: false,
+        ..base_params.clone()
+    };
+
+    // 1. Multi-turn chat with thinking enabled (<think> stripped on Turn 2) + interleaved router call.
+    let turn1 = vec![ChatMessage {
+        role: Role::User,
+        content: "Remember the codeword MANGO-42. Reply with only OK.".to_string(),
+    }];
+    let warm_t1 = collect_stream(&warm, turn1.clone(), base_params.clone()).await;
+    let cold_t1 = collect_stream(&cold, turn1.clone(), cold_params.clone()).await;
+    assert_eq!(warm_t1, cold_t1, "Turn 1 greedy output must match cold");
+
+    // Exact-prompt Regenerate on warm engine must match Turn 1 (last-token logits invariant).
+    let warm_regen = collect_stream(&warm, turn1.clone(), base_params.clone()).await;
+    assert_eq!(warm_regen, cold_t1, "Regenerate must match Turn 1");
+
+    // Interleaved uncached router call (`cache_prompt = false`) must not corrupt seq_id = 0.
+    let router_reply = collect_stream(
+        &warm,
+        vec![ChatMessage {
+            role: Role::User,
+            content: "Reply with NO_TOOL.".to_string(),
+        }],
+        GenerationParams {
+            temperature: 0.0,
+            enable_thinking: false,
+            enable_python: false,
+            context_length: 2_048,
+            max_output_tokens: Some(32),
+            cache_prompt: false,
+            ..GenerationParams::default()
+        },
+    )
+    .await;
+    assert!(!router_reply.trim().is_empty());
+
+    let turn2 = vec![
+        turn1[0].clone(),
+        ChatMessage {
+            role: Role::Assistant,
+            content: warm_t1.clone(),
+        },
+        ChatMessage {
+            role: Role::User,
+            content: "What was the codeword? Reply with only the codeword.".to_string(),
+        },
+    ];
+    let warm_t2 = collect_stream(&warm, turn2.clone(), base_params.clone()).await;
+    let cold_t2 = collect_stream(&cold, turn2.clone(), cold_params.clone()).await;
+    assert_eq!(
+        warm_t2, cold_t2,
+        "Turn 2 after <think> stripping + scratch router must match cold"
+    );
+
+    // 2. Mid-stream cancellation leaves KV cache valid for the following turn.
+    let mut cancelled_stream = warm
+        .stream_chat(
+            vec![ChatMessage {
+                role: Role::User,
+                content: "Count from 1 to 100 slowly.".to_string(),
+            }],
+            GenerationParams {
+                enable_thinking: false,
+                ..base_params.clone()
+            },
+        )
+        .unwrap();
+    while let Some(ev) = cancelled_stream.next().await {
+        if matches!(ev, StreamEvent::Token(_)) {
+            break;
+        }
+    }
+    drop(cancelled_stream);
+
+    let after_cancel_warm = collect_stream(&warm, turn2.clone(), base_params.clone()).await;
+    assert_eq!(
+        after_cancel_warm, cold_t2,
+        "Post-cancel generation must match cold"
+    );
+
+    // 3. Python tool Pass 1 -> Pass 2 parity.
+    let tool_params = GenerationParams {
+        temperature: 0.0,
+        enable_thinking: false,
+        enable_python: true,
+        context_length: 2_048,
+        max_output_tokens: Some(128),
+        cache_prompt: true,
+        ..GenerationParams::default()
+    };
+    let tool_user = ChatMessage {
+        role: Role::User,
+        content: "Use run_python to compute 17 * 19.".to_string(),
+    };
+    let pass1_warm = collect_stream(&warm, vec![tool_user.clone()], tool_params.clone()).await;
+    let pass2_msgs = vec![
+        tool_user,
+        ChatMessage {
+            role: Role::Assistant,
+            content: pass1_warm,
+        },
+        ChatMessage {
+            role: Role::User,
+            content: "<tool_response>\nresult: 323\n</tool_response>".to_string(),
+        },
+    ];
+    let pass2_warm = collect_stream(&warm, pass2_msgs.clone(), tool_params.clone()).await;
+    let pass2_cold = collect_stream(
+        &cold,
+        pass2_msgs,
+        GenerationParams {
+            cache_prompt: false,
+            ..tool_params
+        },
+    )
+    .await;
+    assert_eq!(pass2_warm, pass2_cold, "Tool Pass 2 must match cold");
+
+    // 4. Multi-chunk (>512 tokens) Turn 1 -> Turn 2 -> Edit Turn 2 parity & warm TTFT check.
+    let long_doc = "Project notes: database uses SQLite WAL mode with soft deletes. ".repeat(120);
+    let long_turn1 = vec![ChatMessage {
+        role: Role::User,
+        content: format!("{long_doc}\nRemember the release tag ORION-99. Reply with OK."),
+    }];
+    let long_params = GenerationParams {
+        temperature: 0.0,
+        enable_thinking: true,
+        enable_python: false,
+        context_length: 4_096,
+        max_output_tokens: Some(128),
+        kv_cache_quant: KvCacheQuant::F16,
+        cache_prompt: true,
+        ..GenerationParams::default()
+    };
+    let long_t1_warm = collect_stream(&warm, long_turn1.clone(), long_params.clone()).await;
+    let long_turn2 = vec![
+        long_turn1[0].clone(),
+        ChatMessage {
+            role: Role::Assistant,
+            content: long_t1_warm.clone(),
+        },
+        ChatMessage {
+            role: Role::User,
+            content: "What was the release tag? Reply with only the tag.".to_string(),
+        },
+    ];
+    let warm_start = std::time::Instant::now();
+    let long_t2_warm = collect_stream(&warm, long_turn2.clone(), long_params.clone()).await;
+    let warm_elapsed = warm_start.elapsed();
+
+    let cold_start = std::time::Instant::now();
+    let long_t2_cold = collect_stream(
+        &cold,
+        long_turn2,
+        GenerationParams {
+            cache_prompt: false,
+            ..long_params.clone()
+        },
+    )
+    .await;
+    let cold_elapsed = cold_start.elapsed();
+    eprintln!("multi-chunk Turn 2 elapsed: warm={warm_elapsed:?}, cold={cold_elapsed:?}");
+    assert_eq!(
+        long_t2_warm, long_t2_cold,
+        "Multi-chunk Turn 2 warm checkpoint restore must match cold"
+    );
+
+    // Edit Turn 2 back to Turn 1's checkpoint (tests multi-checkpoint lookup + pruning).
+    let edited_turn2 = vec![
+        long_turn1[0].clone(),
+        ChatMessage {
+            role: Role::Assistant,
+            content: long_t1_warm,
+        },
+        ChatMessage {
+            role: Role::User,
+            content: "What database mode is mentioned in the project notes? Reply briefly."
+                .to_string(),
+        },
+    ];
+    let edited_warm = collect_stream(&warm, edited_turn2.clone(), long_params.clone()).await;
+    let edited_cold = collect_stream(
+        &cold,
+        edited_turn2,
+        GenerationParams {
+            cache_prompt: false,
+            ..long_params
+        },
+    )
+    .await;
+    assert_eq!(
+        edited_warm, edited_cold,
+        "Edited Turn 2 multi-checkpoint restore must match cold"
+    );
+
+    // 5. Context size & kv_cache_quant switches + unload/reload succeed cleanly.
+    let q8_reply = collect_stream(
+        &warm,
+        turn1.clone(),
+        GenerationParams {
+            kv_cache_quant: KvCacheQuant::Q8_0,
+            context_length: 4_096,
+            enable_thinking: false,
+            ..base_params.clone()
+        },
+    )
+    .await;
+    assert!(!q8_reply.trim().is_empty());
+
+    let shrunk_reply = collect_stream(
+        &warm,
+        turn1.clone(),
+        GenerationParams {
+            kv_cache_quant: KvCacheQuant::F16,
+            context_length: 1_024,
+            enable_thinking: false,
+            ..base_params
+        },
+    )
+    .await;
+    assert!(!shrunk_reply.trim().is_empty());
+
+    warm.unload_weights().await.unwrap();
+    assert_eq!(warm.status().status, EngineStatus::Unloaded);
+    warm.load_weights(gguf_target("Qwen3.5 Warm Reloaded", &path))
+        .await
+        .unwrap();
+    let reloaded_reply = collect_stream(&warm, turn1, cold_params).await;
+    assert_eq!(reloaded_reply, cold_t1);
 }

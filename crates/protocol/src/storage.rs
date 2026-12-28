@@ -122,6 +122,11 @@ fn default_enable_python() -> bool {
     DEFAULT_ENABLE_PYTHON
 }
 
+/// Returns the default KV cache prefix reuse mode (`true`).
+fn default_cache_prompt() -> bool {
+    true
+}
+
 /// Generation parameters forwarded from persisted settings into local inference engines.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerationParams {
@@ -138,12 +143,19 @@ pub struct GenerationParams {
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
     pub kv_cache_quant: KvCacheQuant,
+    /// Whether the inference engine reuses and updates its persistent prompt KV cache (`seq_id = 0`).
+    ///
+    /// Internal one-shot calls such as tool routing set this to `false` so they run on an isolated
+    /// scratch sequence without evicting the active conversation prefix.
+    #[serde(default = "default_cache_prompt")]
+    pub cache_prompt: bool,
 }
 
 impl Default for GenerationParams {
     /// Returns default local generation parameters (`temperature = 0.7`, `top_p = 0.9`,
     /// `enable_thinking = true`, `enable_python = true`, `context_length = 8192`,
-    /// `max_output_tokens = Some(4096)`, `kv_cache_quant = F16`, no system prompt).
+    /// `max_output_tokens = Some(4096)`, `kv_cache_quant = F16`, `cache_prompt = true`,
+    /// no system prompt).
     fn default() -> Self {
         Self {
             temperature: DEFAULT_TEMPERATURE,
@@ -154,6 +166,7 @@ impl Default for GenerationParams {
             context_length: DEFAULT_CONTEXT_LENGTH,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             kv_cache_quant: KvCacheQuant::default(),
+            cache_prompt: true,
         }
     }
 }
@@ -199,6 +212,7 @@ impl Settings {
             context_length: self.context_length,
             max_output_tokens: self.max_output_tokens,
             kv_cache_quant: self.kv_cache_quant,
+            cache_prompt: true,
         }
     }
 }

@@ -1,11 +1,14 @@
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use futures::{
-    StreamExt,
+    Stream, StreamExt,
     channel::mpsc::{self, UnboundedReceiver, UnboundedSender},
 };
 use protocol::{ChatMessage, GenerationParams, StreamEvent};
 use research::ResearchClient;
+use tokio::task::JoinHandle;
 
 use crate::{
     error::ToolError,
@@ -15,6 +18,33 @@ use crate::{
 };
 
 const MAX_INITIAL_CALLS: usize = 2;
+
+/// Cancellable [`StreamEvent`] stream returned by [`ToolRegistry::run_chat`].
+///
+/// Dropping this stream immediately closes the channel and aborts the background tool-routing
+/// task, which drops any active inner inference stream before the next token arrives.
+pub struct ToolChatStream {
+    rx: UnboundedReceiver<StreamEvent>,
+    task: JoinHandle<()>,
+}
+
+impl Stream for ToolChatStream {
+    type Item = StreamEvent;
+
+    /// Polls the next [`StreamEvent`] produced by the tool-routing pipeline.
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.rx).poll_next(cx)
+    }
+}
+
+impl Drop for ToolChatStream {
+    /// Closes the event receiver and aborts the pipeline task immediately so inner inference
+    /// streams and in-flight tool fetches stop without waiting for another event.
+    fn drop(&mut self) {
+        self.rx.close();
+        self.task.abort();
+    }
+}
 
 /// Registry of available LLM [`Tool`] implementations and multi-step tool-calling chat runner.
 #[derive(Default)]
@@ -75,18 +105,18 @@ impl ToolRegistry {
         tool.execute(&call.argument, status_tx).await
     }
 
-    /// Runs a chat turn with registered tools available on demand, returning a [`StreamEvent`]
-    /// receiver.
+    /// Runs a chat turn with registered tools available on demand, returning a cancellable
+    /// [`ToolChatStream`].
     ///
     /// When no tools are registered or the model declines to call any tool, streams the direct
-    /// chat reply without invoking tools. Dropping the receiver cancels in-flight tool execution
-    /// and generation promptly.
+    /// chat reply without invoking tools. Dropping the returned stream cancels in-flight tool
+    /// execution and inner inference streams immediately, even while waiting during prompt prefill.
     pub fn run_chat<F>(
         self: &Arc<Self>,
         history: Vec<ChatMessage>,
         params: GenerationParams,
         stream_chat: F,
-    ) -> UnboundedReceiver<StreamEvent>
+    ) -> ToolChatStream
     where
         F: Fn(Vec<ChatMessage>, GenerationParams) -> Result<UnboundedReceiver<StreamEvent>, String>
             + Send
@@ -95,12 +125,12 @@ impl ToolRegistry {
     {
         let (tx, rx) = mpsc::unbounded();
         let registry = Arc::clone(self);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             registry
                 .execute_chat_pipeline(history, params, stream_chat, tx)
                 .await;
         });
-        rx
+        ToolChatStream { rx, task }
     }
 
     /// Executes tool routing, optional tool calls + follow-up check, source emission, and final
@@ -133,6 +163,7 @@ impl ToolRegistry {
             context_length: params.context_length,
             max_output_tokens: Some(128),
             kv_cache_quant: params.kv_cache_quant,
+            cache_prompt: false,
         };
 
         // Phase 1: Ask the model whether any registered tool is needed for this turn.
