@@ -7,9 +7,25 @@ export type Transfer =
   | {state: 'downloaded'; size_bytes: number}
   | {state: 'failed'; message: string};
 
+export type MemoryKind = 'unified' | 'discrete_gpu' | 'system_ram';
+export interface HostMemory {
+  kind: MemoryKind;
+  total_ram_bytes: number;
+  gpu_memory_bytes: number | null;
+  usable_bytes: number;
+}
+export type MemoryFitLevel = 'fits' | 'tight' | 'too_large';
+export interface MemoryFit {
+  level: MemoryFitLevel;
+  estimated_bytes: number;
+  weights_bytes: number;
+  kv_overhead_bytes: number;
+  budget_bytes: number;
+}
+
 export interface Variant {
   id: string; repo: string; files: string[]; quantization: string;
-  size_bytes: number; active: boolean; download: Transfer;
+  size_bytes: number; active: boolean; download: Transfer; fit?: MemoryFit | null;
 }
 export interface Model {
   id: string; name: string; parameters: string; license: string; variants: Variant[];

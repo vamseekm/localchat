@@ -50,6 +50,50 @@ pub enum WeightDownloadState {
     },
 }
 
+/// Hardware memory layout detected on the host machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    /// Unified CPU and GPU memory pool (such as Apple Silicon).
+    Unified,
+    /// Dedicated discrete GPU VRAM paired with separate system RAM.
+    DiscreteGpu,
+    /// CPU-only system RAM without a detected discrete GPU.
+    SystemRam,
+}
+
+/// Detected host memory capacity and safe working ceiling for loading GGUF weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostMemory {
+    pub kind: MemoryKind,
+    pub total_ram_bytes: u64,
+    #[serde(default)]
+    pub gpu_memory_bytes: Option<u64>,
+    pub usable_bytes: u64,
+}
+
+/// Estimated memory fit tier for loading a GGUF variant against detected host memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryFitLevel {
+    /// Fits comfortably with safe headroom for KV cache and system processes.
+    Fits,
+    /// Approaches the usable memory limit or requires spilling from VRAM into system RAM.
+    Tight,
+    /// Exceeds usable host memory once KV cache and runtime overhead are included.
+    TooLarge,
+}
+
+/// Additive memory footprint breakdown and fit level for one GGUF variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFit {
+    pub level: MemoryFitLevel,
+    pub estimated_bytes: u64,
+    pub weights_bytes: u64,
+    pub kv_overhead_bytes: u64,
+    pub budget_bytes: u64,
+}
+
 /// One downloadable quantization variant belonging to a grouped [`WeightRecord`] model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightVariant {
@@ -60,6 +104,8 @@ pub struct WeightVariant {
     pub size_bytes: u64,
     pub download: WeightDownloadState,
     pub active: bool,
+    #[serde(default)]
+    pub fit: Option<MemoryFit>,
 }
 
 /// One grouped weights model entry returned by `GET /api/weights`, containing one or more
@@ -74,9 +120,12 @@ pub struct WeightRecord {
     pub variants: Vec<WeightVariant>,
 }
 
+/// Response payload for `GET /api/weights` and weights mutation endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightsResponse {
     pub weights_dir: String,
+    #[serde(default)]
+    pub host_memory: Option<HostMemory>,
     pub weights: Vec<WeightRecord>,
 }
 
@@ -214,6 +263,8 @@ pub struct HubWeightVariant {
     pub files: Vec<String>,
     pub size_bytes: u64,
     pub download: WeightDownloadState,
+    #[serde(default)]
+    pub fit: Option<MemoryFit>,
 }
 
 /// Response payload for `GET /api/weights/search/files`.

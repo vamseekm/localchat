@@ -121,3 +121,65 @@ export function variantRank(variant) {
   if (variant.download.state === 'failed') return 5;
   return 6;
 }
+
+/** @param {number} value */
+function formatTotalMemory(value) {
+  if (value < GB) return bytes(value);
+  const gb = value / GB;
+  return Math.abs(gb - Math.round(gb)) < 0.05 ? Math.round(gb) + ' GB' : decimal.format(gb) + ' GB';
+}
+
+/**
+ * Format detected host memory into a compact, self-explanatory Weights header ceiling.
+ * @param {import('./types').HostMemory | null | undefined} host
+ */
+export function formatHostMemory(host) {
+  if (!host || host.usable_bytes <= 0 || host.total_ram_bytes <= 0) return '';
+  const total = formatTotalMemory(host.total_ram_bytes);
+  if (host.kind === 'unified') return bytes(host.usable_bytes) + ' usable · ' + total + ' unified';
+  if (host.kind === 'discrete_gpu') {
+    const vram = host.gpu_memory_bytes ?? host.usable_bytes;
+    return bytes(vram) + ' VRAM · ' + total + ' RAM';
+  }
+  return bytes(host.usable_bytes) + ' usable · ' + total + ' RAM';
+}
+
+const FIT_LEVEL_LABELS = {
+  fits: 'Fits',
+  tight: 'Tight',
+  too_large: 'Too large'
+};
+
+/** @param {import('./types').MemoryFit | null | undefined} fit */
+export function fitLabel(fit) {
+  if (!fit) return '';
+  return FIT_LEVEL_LABELS[fit.level] ?? '';
+}
+
+/**
+ * Build a plain-English, visibly additive memory footprint breakdown for tooltips and screen readers.
+ * @param {import('./types').MemoryFit | null | undefined} fit
+ * @param {import('./types').HostMemory | null | undefined} [host]
+ */
+export function fitSummary(fit, host = null) {
+  if (!fit) return '';
+  const weightsText = bytes(fit.weights_bytes);
+  const estText = bytes(fit.estimated_bytes);
+  // Keep displayed GB components visibly additive to the tenth of a GB when all three are in GB.
+  const kvText =
+    fit.weights_bytes >= GB && fit.kv_overhead_bytes >= GB && fit.estimated_bytes >= GB
+      ? decimal.format(
+          Math.max(0, Number(decimal.format(fit.estimated_bytes / GB)) - Number(decimal.format(fit.weights_bytes / GB)))
+        ) + ' GB'
+      : bytes(fit.kv_overhead_bytes);
+
+  const equation = `${weightsText} weights + ${kvText} KV & runtime = ${estText}`;
+  const budgetText = bytes(fit.budget_bytes);
+  if (host?.kind === 'discrete_gpu') {
+    if (fit.level === 'tight' && fit.estimated_bytes > fit.budget_bytes) {
+      return `${equation} (exceeds ${budgetText} VRAM; spills to RAM)`;
+    }
+    return `${equation} of ${budgetText} VRAM`;
+  }
+  return `${equation} of ${budgetText} usable`;
+}

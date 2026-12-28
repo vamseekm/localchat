@@ -3,9 +3,12 @@ import { get, writable } from 'svelte/store';
 import { requestJson } from '$lib/shared/api.js';
 import { activeDownload } from '$lib/shared/shell';
 import { actionRequest } from './actions.js';
-import type {Action, HubRepo, Model, Variant} from './types';
+import type {Action, HostMemory, HubRepo, Model, Variant} from './types';
+
+type WeightsPayload = {weights: Model[]; host_memory?: HostMemory | null};
 
 export const catalog = writable<Model[] | null>(null);
+export const hostMemory = writable<HostMemory | null>(null);
 export const catalogError = writable('');
 export const actionError = writable('');
 export const pending = writable<Record<string, Action>>({});
@@ -14,10 +17,11 @@ let generation = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let reader: AbortController | undefined;
 
-function accept(models: Model[]) {
-  catalog.set(models);
+function accept(data: WeightsPayload) {
+  catalog.set(data.weights);
+  hostMemory.set(data.host_memory ?? null);
   activeDownload.set(
-    models.some(model =>
+    data.weights.some(model =>
       model.variants.some(v => v.download.state === 'downloading' || v.download.state === 'queued')
     )
   );
@@ -35,8 +39,8 @@ export async function refresh() {
   const controller = reader = new AbortController();
   clearTimeout(timer);
   try {
-    const data = await requestJson<{weights: Model[]}>('/api/weights', {signal: controller.signal});
-    if (ticket === generation && data) accept(data.weights);
+    const data = await requestJson<WeightsPayload>('/api/weights', {signal: controller.signal});
+    if (ticket === generation && data) accept(data);
   } catch (error) {
     if (ticket === generation) catalogError.set(String(error));
   } finally {
@@ -61,7 +65,7 @@ let queue = Promise.resolve();
 function enqueueMutation(
   pendingId: string | undefined,
   action: Action,
-  runRequest: () => Promise<{weights: Model[]} | undefined>
+  runRequest: () => Promise<WeightsPayload | undefined>
 ): Promise<void> {
   if (pendingId) pending.update(value => ({...value, [pendingId]: action}));
   const run = queue.then(async () => {
@@ -70,7 +74,7 @@ function enqueueMutation(
       const data = await runRequest();
       ++generation;
       reader?.abort();
-      if (data) accept(data.weights);
+      if (data) accept(data);
       schedule();
     } catch (error) {
       actionError.set(String(error));
@@ -94,7 +98,7 @@ export function act(action: Action, row: Variant, hubRepo?: HubRepo): Promise<bo
   if (get(pending)[row.id]) return Promise.resolve(false);
   return enqueueMutation(row.id, action, () => {
     const {path, options} = actionRequest(action, row, hubRepo);
-    return requestJson<{weights: Model[]}>(path, options);
+    return requestJson<WeightsPayload>(path, options);
   }).then(() => true, () => false);
 }
 
@@ -103,6 +107,6 @@ export function unloadActive(): Promise<void> {
   const activeId = get(catalog)?.flatMap(model => model.variants).find(v => v.active)?.id;
   if (activeId && get(pending)[activeId]) return queue;
   return enqueueMutation(activeId, 'unload', () =>
-    requestJson<{weights: Model[]}>('/api/weights/unload', {method: 'POST'})
+    requestJson<WeightsPayload>('/api/weights/unload', {method: 'POST'})
   );
 }

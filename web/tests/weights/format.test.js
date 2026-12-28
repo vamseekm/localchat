@@ -5,7 +5,10 @@ import {
   bytes,
   compactCount,
   contextLength,
+  fitLabel,
+  fitSummary,
   formatAge,
+  formatHostMemory,
   repoAuthor,
   repoScale,
   transferProgress,
@@ -81,4 +84,112 @@ test('Hub publish age, scale, counts, author, and auxiliary role labels format c
   assert.equal(contextLength(131072), '128K');
   assert.equal(contextLength(32768), '32K');
   assert.equal(contextLength(1500000), '1M');
+});
+
+test('host memory header and additive memory-fit summaries format cleanly across hardware types', () => {
+  const GB = 1024 ** 3;
+  const MB = 1024 ** 2;
+
+  assert.equal(formatHostMemory(null), '');
+  assert.equal(
+    formatHostMemory({
+      kind: 'unified',
+      total_ram_bytes: 36 * GB,
+      gpu_memory_bytes: 27 * GB,
+      usable_bytes: 27 * GB
+    }),
+    '27.0 GB usable · 36 GB unified'
+  );
+  assert.equal(
+    formatHostMemory({
+      kind: 'discrete_gpu',
+      total_ram_bytes: 64 * GB,
+      gpu_memory_bytes: 24 * GB,
+      usable_bytes: 24 * GB
+    }),
+    '24.0 GB VRAM · 64 GB RAM'
+  );
+  assert.equal(
+    formatHostMemory({
+      kind: 'system_ram',
+      total_ram_bytes: 32 * GB,
+      gpu_memory_bytes: null,
+      usable_bytes: Math.round(25.6 * GB)
+    }),
+    '25.6 GB usable · 32 GB RAM'
+  );
+
+  assert.equal(fitLabel({ level: 'fits', estimated_bytes: 1, weights_bytes: 1, kv_overhead_bytes: 0, budget_bytes: 10 }), 'Fits');
+  assert.equal(fitLabel({ level: 'tight', estimated_bytes: 1, weights_bytes: 1, kv_overhead_bytes: 0, budget_bytes: 10 }), 'Tight');
+  assert.equal(fitLabel({ level: 'too_large', estimated_bytes: 1, weights_bytes: 1, kv_overhead_bytes: 0, budget_bytes: 10 }), 'Too large');
+  assert.equal(fitLabel(null), '');
+
+  const unifiedHost = /** @type {const} */ ({
+    kind: 'unified',
+    total_ram_bytes: 36 * GB,
+    gpu_memory_bytes: 27 * GB,
+    usable_bytes: 27 * GB
+  });
+  assert.equal(
+    fitSummary(
+      {
+        level: 'fits',
+        weights_bytes: Math.round(18.6 * GB),
+        kv_overhead_bytes: Math.round(3.16 * GB),
+        estimated_bytes: Math.round(21.76 * GB),
+        budget_bytes: 27 * GB
+      },
+      unifiedHost
+    ),
+    '18.6 GB weights + 3.2 GB KV & runtime = 21.8 GB of 27.0 GB usable'
+  );
+
+  // Small MB-scale weights stay readable without hiding units.
+  assert.equal(
+    fitSummary(
+      {
+        level: 'fits',
+        weights_bytes: 508 * MB,
+        kv_overhead_bytes: 853 * MB,
+        estimated_bytes: 1361 * MB,
+        budget_bytes: 27 * GB
+      },
+      unifiedHost
+    ),
+    '508 MB weights + 853 MB KV & runtime = 1.3 GB of 27.0 GB usable'
+  );
+
+  // Discrete GPU VRAM spill explains why a Tight model exceeds VRAM budget.
+  const discreteHost = /** @type {const} */ ({
+    kind: 'discrete_gpu',
+    total_ram_bytes: 64 * GB,
+    gpu_memory_bytes: 12 * GB,
+    usable_bytes: 12 * GB
+  });
+  assert.equal(
+    fitSummary(
+      {
+        level: 'tight',
+        weights_bytes: Math.round(18.6 * GB),
+        kv_overhead_bytes: Math.round(3.2 * GB),
+        estimated_bytes: Math.round(21.8 * GB),
+        budget_bytes: 12 * GB
+      },
+      discreteHost
+    ),
+    '18.6 GB weights + 3.2 GB KV & runtime = 21.8 GB (exceeds 12.0 GB VRAM; spills to RAM)'
+  );
+  assert.equal(
+    fitSummary(
+      {
+        level: 'fits',
+        weights_bytes: 5 * GB,
+        kv_overhead_bytes: 2 * GB,
+        estimated_bytes: 7 * GB,
+        budget_bytes: 12 * GB
+      },
+      discreteHost
+    ),
+    '5.0 GB weights + 2.0 GB KV & runtime = 7.0 GB of 12.0 GB VRAM'
+  );
 });

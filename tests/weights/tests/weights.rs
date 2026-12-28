@@ -14,7 +14,10 @@ use axum::{
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     routing::{MethodRouter, get, head},
 };
-use protocol::{DownloadHubWeightRequest, HubWeightSort, WeightDownloadState, WeightsFormat};
+use protocol::{
+    DownloadHubWeightRequest, HostMemory, HubWeightSort, MemoryFitLevel, MemoryKind,
+    WeightDownloadState, WeightsFormat,
+};
 use tokio::net::TcpListener;
 use weights::{CatalogVariant, CatalogWeight, WeightError, WeightStore};
 
@@ -2149,4 +2152,411 @@ async fn download_queue_persists_and_auto_resumes_after_restart_without_unpausin
             .join(".localchat-download-queue.json")
             .exists()
     );
+}
+
+#[test]
+fn memory_fit_evaluates_unified_discrete_gpu_system_ram_inferred_params_and_none() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let catalog = vec![
+        CatalogWeight {
+            id: "demo-30b".to_string(),
+            name: "Demo 30B".to_string(),
+            format: WeightsFormat::Gguf,
+            parameters: "30.0B".to_string(),
+            license: "Apache 2.0".to_string(),
+            variants: vec![
+                CatalogVariant {
+                    id: "demo-30b-q4".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    repo: "demo/Demo-30B-GGUF".to_string(),
+                    files: vec!["Demo-30B-Q4_K_M.gguf".to_string()],
+                    size_bytes: (18.6 * GIB as f64) as u64,
+                },
+                CatalogVariant {
+                    id: "demo-30b-q5".to_string(),
+                    quantization: "Q5_K_M".to_string(),
+                    repo: "demo/Demo-30B-GGUF".to_string(),
+                    files: vec!["Demo-30B-Q5_K_M.gguf".to_string()],
+                    size_bytes: (21.5 * GIB as f64) as u64,
+                },
+                CatalogVariant {
+                    id: "demo-30b-q6".to_string(),
+                    quantization: "Q6_K".to_string(),
+                    repo: "demo/Demo-30B-GGUF".to_string(),
+                    files: vec!["Demo-30B-Q6_K.gguf".to_string()],
+                    size_bytes: (24.6 * GIB as f64) as u64,
+                },
+                CatalogVariant {
+                    id: "demo-zero".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    repo: "demo/Demo-30B-GGUF".to_string(),
+                    files: vec!["Demo-30B-Zero.gguf".to_string()],
+                    size_bytes: 0,
+                },
+            ],
+        },
+        CatalogWeight {
+            id: "demo-moe".to_string(),
+            name: "Demo MoE".to_string(),
+            format: WeightsFormat::Gguf,
+            parameters: "35B-A3B".to_string(),
+            license: "Apache 2.0".to_string(),
+            variants: vec![CatalogVariant {
+                id: "demo-moe-q4".to_string(),
+                quantization: "Q4_K".to_string(),
+                repo: "demo/Demo-MoE-GGUF".to_string(),
+                files: vec!["Demo-MoE-Q4_K.gguf".to_string()],
+                size_bytes: 20 * GIB,
+            }],
+        },
+        CatalogWeight {
+            id: "demo-small".to_string(),
+            name: "Demo Small".to_string(),
+            format: WeightsFormat::Gguf,
+            parameters: "800M".to_string(),
+            license: "Apache 2.0".to_string(),
+            variants: vec![CatalogVariant {
+                id: "demo-small-q4".to_string(),
+                quantization: "Q4_K_M".to_string(),
+                repo: "demo/Demo-Small-GGUF".to_string(),
+                files: vec!["Demo-Small-Q4_K_M.gguf".to_string()],
+                size_bytes: 500 * MIB,
+            }],
+        },
+        CatalogWeight {
+            id: "demo-inferred".to_string(),
+            name: "Demo Inferred".to_string(),
+            format: WeightsFormat::Gguf,
+            parameters: String::new(),
+            license: "Apache 2.0".to_string(),
+            variants: vec![
+                CatalogVariant {
+                    id: "demo-inf-q4".to_string(),
+                    quantization: "Q4_K_M".to_string(),
+                    repo: "demo/Demo-Inferred-GGUF".to_string(),
+                    files: vec!["Demo-Inferred-Q4_K_M.gguf".to_string()],
+                    size_bytes: 8 * GIB,
+                },
+                CatalogVariant {
+                    id: "demo-inf-bf16".to_string(),
+                    quantization: "BF16".to_string(),
+                    repo: "demo/Demo-Inferred-GGUF".to_string(),
+                    files: vec!["Demo-Inferred-BF16.gguf".to_string()],
+                    size_bytes: 8 * GIB,
+                },
+            ],
+        },
+    ];
+
+    // 1. Unified 36 GiB (27 GiB usable): Q4 Fits, Q5 Tight, Q6_K (24.6 GiB < 27 GiB raw) TooLarge once KV is added.
+    let unified_36 = HostMemory {
+        kind: MemoryKind::Unified,
+        total_ram_bytes: 36 * GIB,
+        gpu_memory_bytes: Some(27 * GIB),
+        usable_bytes: 27 * GIB,
+    };
+    let store_36 = WeightStore::new(cache_dir.path().to_path_buf(), catalog.clone())
+        .with_host_memory(Some(unified_36));
+    let snap_36 = store_36.snapshot("");
+    assert_eq!(snap_36.host_memory, Some(unified_36));
+
+    let q4_fit = find_variant(&snap_36, "demo-30b-q4").unwrap().fit.unwrap();
+    assert_eq!(q4_fit.level, MemoryFitLevel::Fits);
+    assert_eq!(q4_fit.weights_bytes, (18.6 * GIB as f64) as u64);
+    assert_eq!(
+        q4_fit.estimated_bytes,
+        q4_fit.weights_bytes + q4_fit.kv_overhead_bytes
+    );
+    assert_eq!(q4_fit.budget_bytes, 27 * GIB);
+
+    let q5_fit = find_variant(&snap_36, "demo-30b-q5").unwrap().fit.unwrap();
+    assert_eq!(q5_fit.level, MemoryFitLevel::Tight);
+    assert!(q5_fit.estimated_bytes <= 27 * GIB);
+
+    let q6_fit = find_variant(&snap_36, "demo-30b-q6").unwrap().fit.unwrap();
+    assert_eq!(q6_fit.level, MemoryFitLevel::TooLarge);
+    assert!(q6_fit.weights_bytes < q6_fit.budget_bytes);
+    assert!(q6_fit.estimated_bytes > q6_fit.budget_bytes);
+
+    assert_eq!(find_variant(&snap_36, "demo-zero").unwrap().fit, None);
+
+    // MoE "35B-A3B" parses 35B total params and "800M" parses 0.8B.
+    let moe_fit = find_variant(&snap_36, "demo-moe-q4").unwrap().fit.unwrap();
+    let small_fit = find_variant(&snap_36, "demo-small-q4")
+        .unwrap()
+        .fit
+        .unwrap();
+    assert!(moe_fit.kv_overhead_bytes > small_fit.kv_overhead_bytes);
+    assert_eq!(small_fit.level, MemoryFitLevel::Fits);
+
+    // Without parameters, 8 GiB Q4_K_M implies more parameters (higher KV cache) than 8 GiB BF16.
+    let inf_q4 = find_variant(&snap_36, "demo-inf-q4").unwrap().fit.unwrap();
+    let inf_bf16 = find_variant(&snap_36, "demo-inf-bf16")
+        .unwrap()
+        .fit
+        .unwrap();
+    assert!(inf_q4.kv_overhead_bytes > inf_bf16.kv_overhead_bytes);
+
+    // 2. Unified 16 GiB (12 GiB usable) and 128 GiB (96 GiB usable) boundaries.
+    let store_16 = WeightStore::new(cache_dir.path().to_path_buf(), catalog.clone())
+        .with_host_memory(Some(HostMemory {
+            kind: MemoryKind::Unified,
+            total_ram_bytes: 16 * GIB,
+            gpu_memory_bytes: Some(12 * GIB),
+            usable_bytes: 12 * GIB,
+        }));
+    let snap_16 = store_16.snapshot("");
+    assert_eq!(
+        find_variant(&snap_16, "demo-30b-q4")
+            .unwrap()
+            .fit
+            .unwrap()
+            .level,
+        MemoryFitLevel::TooLarge
+    );
+    assert_eq!(
+        find_variant(&snap_16, "demo-small-q4")
+            .unwrap()
+            .fit
+            .unwrap()
+            .level,
+        MemoryFitLevel::Fits
+    );
+
+    let store_128 = WeightStore::new(cache_dir.path().to_path_buf(), catalog.clone())
+        .with_host_memory(Some(HostMemory {
+            kind: MemoryKind::Unified,
+            total_ram_bytes: 128 * GIB,
+            gpu_memory_bytes: Some(96 * GIB),
+            usable_bytes: 96 * GIB,
+        }));
+    let snap_128 = store_128.snapshot("");
+    assert_eq!(
+        find_variant(&snap_128, "demo-30b-q6")
+            .unwrap()
+            .fit
+            .unwrap()
+            .level,
+        MemoryFitLevel::Fits
+    );
+
+    // 3. Discrete GPU (12 GiB VRAM + 64 GiB RAM): small Fits VRAM, 18.6 GiB spills to RAM (Tight);
+    //    on 8 GiB VRAM + 16 GiB RAM, 18.6 GiB exceeds both VRAM and RAM (TooLarge).
+    let store_dgpu_big_ram = WeightStore::new(cache_dir.path().to_path_buf(), catalog.clone())
+        .with_host_memory(Some(HostMemory {
+            kind: MemoryKind::DiscreteGpu,
+            total_ram_bytes: 64 * GIB,
+            gpu_memory_bytes: Some(12 * GIB),
+            usable_bytes: 12 * GIB,
+        }));
+    let snap_dgpu_big = store_dgpu_big_ram.snapshot("");
+    assert_eq!(
+        find_variant(&snap_dgpu_big, "demo-small-q4")
+            .unwrap()
+            .fit
+            .unwrap()
+            .level,
+        MemoryFitLevel::Fits
+    );
+    let spill_fit = find_variant(&snap_dgpu_big, "demo-30b-q4")
+        .unwrap()
+        .fit
+        .unwrap();
+    assert_eq!(spill_fit.level, MemoryFitLevel::Tight);
+    assert_eq!(spill_fit.budget_bytes, 12 * GIB);
+
+    let store_dgpu_small_ram = WeightStore::new(cache_dir.path().to_path_buf(), catalog.clone())
+        .with_host_memory(Some(HostMemory {
+            kind: MemoryKind::DiscreteGpu,
+            total_ram_bytes: 16 * GIB,
+            gpu_memory_bytes: Some(8 * GIB),
+            usable_bytes: 8 * GIB,
+        }));
+    let snap_dgpu_small = store_dgpu_small_ram.snapshot("");
+    assert_eq!(
+        find_variant(&snap_dgpu_small, "demo-30b-q4")
+            .unwrap()
+            .fit
+            .unwrap()
+            .level,
+        MemoryFitLevel::TooLarge
+    );
+
+    // 4. CPU-only SystemRam (32 GiB RAM -> 25.6 GiB usable): 80% Fits, 100% Tight, >100% TooLarge.
+    let usable_32 = (32 * GIB) - (32 * GIB / 5);
+    let store_cpu = WeightStore::new(cache_dir.path().to_path_buf(), catalog.clone())
+        .with_host_memory(Some(HostMemory {
+            kind: MemoryKind::SystemRam,
+            total_ram_bytes: 32 * GIB,
+            gpu_memory_bytes: None,
+            usable_bytes: usable_32,
+        }));
+    let snap_cpu = store_cpu.snapshot("");
+    assert_eq!(
+        find_variant(&snap_cpu, "demo-small-q4")
+            .unwrap()
+            .fit
+            .unwrap()
+            .level,
+        MemoryFitLevel::Fits
+    );
+    assert_eq!(
+        find_variant(&snap_cpu, "demo-30b-q4")
+            .unwrap()
+            .fit
+            .unwrap()
+            .level,
+        MemoryFitLevel::Tight
+    );
+    assert_eq!(
+        find_variant(&snap_cpu, "demo-30b-q6")
+            .unwrap()
+            .fit
+            .unwrap()
+            .level,
+        MemoryFitLevel::TooLarge
+    );
+
+    // 5. Downloaded local variant uses actual cached file size when computing fit.
+    let cached_payload = vec![0xAB; 64 * 1024];
+    seed_hf_cached_file(
+        cache_dir.path(),
+        "demo/Demo-Small-GGUF",
+        "Demo-Small-Q4_K_M.gguf",
+        "small-etag",
+        &cached_payload,
+    );
+    let snap_cached = store_36.snapshot("");
+    let cached_fit = find_variant(&snap_cached, "demo-small-q4")
+        .unwrap()
+        .fit
+        .unwrap();
+    assert_eq!(cached_fit.weights_bytes, cached_payload.len() as u64);
+
+    // 6. None host memory omits host_memory and all fit estimates cleanly.
+    let store_none =
+        WeightStore::new(cache_dir.path().to_path_buf(), catalog.clone()).with_host_memory(None);
+    let snap_none = store_none.snapshot("");
+    assert_eq!(snap_none.host_memory, None);
+    for model in &snap_none.weights {
+        for variant in &model.variants {
+            assert_eq!(variant.fit, None);
+        }
+    }
+
+    // 7. Live default host probe returns plausible non-zero memory on the current machine.
+    let live_store = WeightStore::new(cache_dir.path().to_path_buf(), catalog);
+    let live_host = live_store
+        .snapshot("")
+        .host_memory
+        .expect("live host memory probe should succeed on desktop platforms");
+    assert!(live_host.total_ram_bytes > 0);
+    assert!(live_host.usable_bytes > 0);
+    assert!(live_host.usable_bytes <= live_host.total_ram_bytes);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        assert_eq!(live_host.kind, MemoryKind::Unified);
+        assert_eq!(live_host.gpu_memory_bytes, Some(live_host.usable_bytes));
+    }
+}
+
+#[tokio::test]
+async fn list_hub_variants_populates_fit_from_card_scale_and_omits_when_host_memory_absent() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let q4_size = (18.6 * GIB as f64) as u64;
+    let q6_size = (24.6 * GIB as f64) as u64;
+
+    let mock_hf = spawn_routes([
+        (
+            "/api/models/demo/Scale-30B-GGUF/tree/main",
+            get(move || async move {
+                Json(serde_json::json!([
+                    { "type": "file", "path": "Scale-30B-Q4_K_M.gguf", "size": q4_size },
+                    { "type": "file", "path": "Scale-30B-Q6_K.gguf", "size": q6_size }
+                ]))
+            }),
+        ),
+        (
+            "/api/models/demo/Scale-30B-GGUF",
+            get(|| async {
+                Json(serde_json::json!({
+                    "tags": ["license:apache-2.0"],
+                    "gguf": {
+                        "architecture": "qwen2",
+                        "context_length": 32768,
+                        "total": 30_000_000_000_u64
+                    }
+                }))
+            }),
+        ),
+        (
+            "/api/models/demo/ShortCtx-30B-GGUF/tree/main",
+            get(move || async move {
+                Json(serde_json::json!([
+                    { "type": "file", "path": "ShortCtx-30B-Q4_K_M.gguf", "size": q4_size }
+                ]))
+            }),
+        ),
+        (
+            "/api/models/demo/ShortCtx-30B-GGUF",
+            get(|| async {
+                Json(serde_json::json!({
+                    "tags": ["license:apache-2.0"],
+                    "gguf": {
+                        "architecture": "qwen2",
+                        "context_length": 2048,
+                        "total": 30_000_000_000_u64
+                    }
+                }))
+            }),
+        ),
+    ])
+    .await;
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let host = HostMemory {
+        kind: MemoryKind::Unified,
+        total_ram_bytes: 36 * GIB,
+        gpu_memory_bytes: Some(27 * GIB),
+        usable_bytes: 27 * GIB,
+    };
+    let store = WeightStore::new(cache_dir.path().to_path_buf(), vec![])
+        .with_endpoint(Some(mock_hf.clone()))
+        .with_host_memory(Some(host));
+
+    let long_ctx = store
+        .list_hub_variants(&["demo/Scale-30B-GGUF".to_string()], None)
+        .await
+        .unwrap();
+    assert_eq!(long_ctx.variants.len(), 2);
+    let q4_fit = long_ctx.variants[0].fit.unwrap();
+    let q6_fit = long_ctx.variants[1].fit.unwrap();
+    assert_eq!(q4_fit.level, MemoryFitLevel::Fits);
+    assert_eq!(q6_fit.level, MemoryFitLevel::TooLarge);
+    assert_eq!(
+        q4_fit.estimated_bytes,
+        q4_fit.weights_bytes + q4_fit.kv_overhead_bytes
+    );
+
+    let short_ctx = store
+        .list_hub_variants(&["demo/ShortCtx-30B-GGUF".to_string()], None)
+        .await
+        .unwrap();
+    let short_fit = short_ctx.variants[0].fit.unwrap();
+    assert!(
+        short_fit.kv_overhead_bytes < q4_fit.kv_overhead_bytes,
+        "2048 context should require less KV cache than 8192-capped context"
+    );
+
+    let store_none = WeightStore::new(cache_dir.path().to_path_buf(), vec![])
+        .with_endpoint(Some(mock_hf))
+        .with_host_memory(None);
+    let no_host = store_none
+        .list_hub_variants(&["demo/Scale-30B-GGUF".to_string()], None)
+        .await
+        .unwrap();
+    assert!(no_host.variants.iter().all(|v| v.fit.is_none()));
 }

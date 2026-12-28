@@ -8,9 +8,9 @@ use std::sync::{
 use garde::Validate;
 use hf_hub::HFClient;
 use protocol::{
-    DownloadHubWeightRequest, HubAuxiliaryFile, HubWeightFilesResponse, HubWeightSearchResponse,
-    HubWeightSort, HubWeightVariant, WeightDownloadState, WeightRecord, WeightVariant,
-    WeightsFormat, WeightsResponse,
+    DownloadHubWeightRequest, HostMemory, HubAuxiliaryFile, HubWeightFilesResponse,
+    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, WeightDownloadState, WeightRecord,
+    WeightVariant, WeightsFormat, WeightsResponse,
 };
 use tokio::task::AbortHandle;
 use xet_runtime::core::XetRuntime;
@@ -25,6 +25,7 @@ use crate::{
         fetch_hub_model_card, fetch_merged_repo_gguf_variants, group_gguf_entries,
         non_empty_trimmed, parse_split_shard, search_hub_models,
     },
+    memory::{estimate_fit, probe_host_memory},
     queue::{QueuedDownloadEntry, load_persisted_queue, save_persisted_queue},
     resolved::ResolvedWeights,
     resume::{
@@ -40,6 +41,7 @@ pub struct WeightStore {
     cache_dir: PathBuf,
     endpoint: Option<String>,
     hf_home: Option<PathBuf>,
+    host_memory: Option<HostMemory>,
     catalog: Vec<CatalogWeight>,
     dynamic: Mutex<HashMap<String, VariantEntry>>,
     coordinator: Mutex<DownloadCoordinator>,
@@ -68,6 +70,7 @@ impl WeightStore {
             cache_dir,
             endpoint: None,
             hf_home: None,
+            host_memory: probe_host_memory(),
             catalog,
             dynamic: Mutex::new(HashMap::new()),
             coordinator: Mutex::new(DownloadCoordinator::default()),
@@ -100,6 +103,13 @@ impl WeightStore {
     /// `~/.cache/huggingface/token`).
     pub fn with_hf_home(mut self, hf_home: Option<PathBuf>) -> Self {
         self.hf_home = hf_home;
+        self
+    }
+
+    /// Overrides the detected host memory snapshot used to evaluate GGUF memory fit (`None` omits
+    /// host memory ceilings and per-variant fit estimates).
+    pub fn with_host_memory(mut self, host_memory: Option<HostMemory>) -> Self {
+        self.host_memory = host_memory;
         self
     }
 
@@ -151,6 +161,8 @@ impl WeightStore {
         let mut seen_aux: HashSet<(String, Vec<String>)> = HashSet::new();
         let mut variants: Vec<HubWeightVariant> = Vec::new();
         let mut auxiliary_files: Vec<HubAuxiliaryFile> = Vec::new();
+        let card_params = card.as_ref().and_then(|c| c.parameters.as_deref());
+        let card_ctx = card.as_ref().and_then(|c| c.context_length);
         {
             let coord = self.lock_coordinator();
             for (repo, partition) in per_repo {
@@ -171,6 +183,15 @@ impl WeightStore {
                         &variant.files,
                         variant.size_bytes,
                     );
+                    let fit = self.host_memory.as_ref().and_then(|host| {
+                        estimate_fit(
+                            host,
+                            variant.size_bytes,
+                            &variant.quantization,
+                            card_params,
+                            card_ctx,
+                        )
+                    });
                     variants.push(HubWeightVariant {
                         weight_id,
                         repo: repo.clone(),
@@ -178,6 +199,7 @@ impl WeightStore {
                         files: variant.files,
                         size_bytes: variant.size_bytes,
                         download,
+                        fit,
                     });
                 }
                 for aux in partition.auxiliary {
@@ -280,30 +302,49 @@ impl WeightStore {
         });
 
         let coord = self.lock_coordinator();
-        let build_variant = |variant: &CatalogVariant, active_label: &str| WeightVariant {
-            id: variant.id.clone(),
-            quantization: variant.quantization.clone(),
-            repo: variant.repo.clone(),
-            files: variant.files.clone(),
-            size_bytes: variant.size_bytes,
-            download: self.download_state_for(
-                &coord,
-                &variant.id,
-                &variant.repo,
-                &variant.files,
-                variant.size_bytes,
-            ),
-            active: active_weights_name == active_label,
-        };
+        let build_variant =
+            |variant: &CatalogVariant, active_label: &str, parameters: Option<&str>| {
+                let download = self.download_state_for(
+                    &coord,
+                    &variant.id,
+                    &variant.repo,
+                    &variant.files,
+                    variant.size_bytes,
+                );
+                let effective_size = match download {
+                    WeightDownloadState::Downloaded { size_bytes } => size_bytes,
+                    _ => variant.size_bytes,
+                };
+                let fit = self.host_memory.as_ref().and_then(|host| {
+                    estimate_fit(
+                        host,
+                        effective_size,
+                        &variant.quantization,
+                        parameters,
+                        None,
+                    )
+                });
+                WeightVariant {
+                    id: variant.id.clone(),
+                    quantization: variant.quantization.clone(),
+                    repo: variant.repo.clone(),
+                    files: variant.files.clone(),
+                    size_bytes: variant.size_bytes,
+                    download,
+                    active: active_weights_name == active_label,
+                    fit,
+                }
+            };
 
         let mut weights: Vec<WeightRecord> = Vec::new();
         let mut group_index: HashMap<String, usize> = HashMap::new();
 
         for model in &self.catalog {
+            let params = non_empty_trimmed(Some(model.parameters.as_str()));
             let variants = model
                 .variants
                 .iter()
-                .map(|variant| build_variant(variant, &model.active_label(variant)))
+                .map(|variant| build_variant(variant, &model.active_label(variant), params))
                 .collect();
             let key = model_group_key(&model.name);
             group_index.insert(key, weights.len());
@@ -318,7 +359,7 @@ impl WeightStore {
         }
 
         for entry in custom {
-            let wire_variant = build_variant(&entry.variant, &entry.active_label);
+            let wire_variant = build_variant(&entry.variant, &entry.active_label, None);
             let key = model_group_key(&entry.model_name);
             if let Some(&idx) = group_index.get(&key) {
                 if weights[idx].license.is_empty() && !entry.license.is_empty() {
@@ -349,6 +390,7 @@ impl WeightStore {
 
         WeightsResponse {
             weights_dir: self.cache_dir.display().to_string(),
+            host_memory: self.host_memory,
             weights,
         }
     }

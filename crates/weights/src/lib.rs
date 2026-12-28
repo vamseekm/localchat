@@ -10,6 +10,7 @@ mod download_job;
 mod downloader;
 mod error;
 mod hub;
+mod memory;
 mod progress;
 mod queue;
 mod resolved;

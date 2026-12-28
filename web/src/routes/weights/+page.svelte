@@ -3,8 +3,8 @@
   import { onMount } from 'svelte';
   import Hub from '$lib/weights/Hub.svelte';
   import VariantRow from '$lib/weights/VariantRow.svelte';
-  import { actionError, catalog, catalogError, monitorDownloads, refresh } from '$lib/weights/monitor';
-  import { variantRank } from '$lib/weights/format';
+  import { actionError, catalog, catalogError, hostMemory, monitorDownloads, refresh } from '$lib/weights/monitor';
+  import { formatHostMemory, variantRank } from '$lib/weights/format';
   import type { Model, Variant } from '$lib/weights/types';
   import './weights.css';
 
@@ -28,17 +28,22 @@
         a.row.size_bytes - b.row.size_bytes
     );
   });
+  let hostLabel = $derived(formatHostMemory($hostMemory));
+  let showFitColumn = $derived(Boolean($hostMemory) || localRows.some(item => Boolean(item.row.fit)));
 </script>
 
 <section class="weights">
-  <h1>Weights</h1>
+  <div class="weights-head">
+    <h1>Weights</h1>
+    {#if hostLabel}<span class="host-mem">{hostLabel}</span>{/if}
+  </div>
   {#if $actionError}<p role="alert">{$actionError}</p>{/if}
   {#if $catalogError}
     <p role="alert">{$catalogError} <button type="button" onclick={refresh}>Retry</button></p>
   {:else if localRows.length}
     <div class="local-box" aria-label="Installed weights">
       {#each localRows as item (item.row.id)}
-        <VariantRow mode="local" modelName={item.model.name} row={item.row} />
+        <VariantRow mode="local" modelName={item.model.name} row={item.row} showFit={showFitColumn} />
       {/each}
     </div>
   {/if}

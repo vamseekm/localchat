@@ -57,6 +57,12 @@ async function mockApp(page: Page) {
   const loadCalls: string[] = [];
   let unloadCalls = 0;
   const settingsPatches: Record<string, unknown>[] = [];
+  const hostMemory = {
+    kind: 'unified',
+    total_ram_bytes: 36 * 1024 ** 3,
+    gpu_memory_bytes: 27 * 1024 ** 3,
+    usable_bytes: 27 * 1024 ** 3
+  };
   const makeWeights = () => [
     {
       id: 'qwen3-14b', name: 'Qwen3 14B', parameters: '14.8B', license: 'Apache-2.0',
@@ -64,12 +70,26 @@ async function mockApp(page: Page) {
         {
           id: 'qwen3-14b:q4', quantization: 'Q4_K_M', size_bytes: 9_663_676_416,
           repo: 'unsloth/Qwen3-14B-GGUF', files: ['qwen3-14b-q4.gguf'], active: activeId === 'qwen3-14b:q4',
-          download: { state: 'downloading', downloaded_bytes: 6_184_752_906, total_bytes: 9_663_676_416, bytes_per_sec: 65_431_142 }
+          download: { state: 'downloading', downloaded_bytes: 6_184_752_906, total_bytes: 9_663_676_416, bytes_per_sec: 65_431_142 },
+          fit: {
+            level: 'fits',
+            weights_bytes: 9_663_676_416,
+            kv_overhead_bytes: 2_362_232_012,
+            estimated_bytes: 12_025_908_428,
+            budget_bytes: hostMemory.usable_bytes
+          }
         },
         {
-          id: 'qwen3-14b:q8', quantization: 'Q8_0', size_bytes: 15_700_000_000,
+          id: 'qwen3-14b:q8', quantization: 'Q8_0', size_bytes: 26_414_049_689,
           repo: 'unsloth/Qwen3-14B-GGUF', files: ['qwen3-14b-q8.gguf'], active: activeId === 'qwen3-14b:q8',
-          download: { state: 'downloaded', size_bytes: 15_700_000_000 }
+          download: { state: 'downloaded', size_bytes: 26_414_049_689 },
+          fit: {
+            level: 'too_large',
+            weights_bytes: 26_414_049_689,
+            kv_overhead_bytes: 3_650_722_201,
+            estimated_bytes: 30_064_771_890,
+            budget_bytes: hostMemory.usable_bytes
+          }
         }
       ]
     },
@@ -79,17 +99,38 @@ async function mockApp(page: Page) {
         {
           id: 'qwen3-8b:q4', quantization: 'Q4_K_M', size_bytes: 5_368_709_120,
           repo: 'unsloth/Qwen3-8B-GGUF', files: ['qwen3-8b-q4.gguf'], active: activeId === 'qwen3-8b:q4',
-          download: { state: 'downloaded', size_bytes: 5_368_709_120 }
+          download: { state: 'downloaded', size_bytes: 5_368_709_120 },
+          fit: {
+            level: 'fits',
+            weights_bytes: 5_368_709_120,
+            kv_overhead_bytes: 1_825_361_100,
+            estimated_bytes: 7_194_070_220,
+            budget_bytes: hostMemory.usable_bytes
+          }
         },
         {
           id: 'qwen3-8b:q6', quantization: 'Q6_K', size_bytes: 7_194_070_220,
           repo: 'unsloth/Qwen3-8B-GGUF', files: ['qwen3-8b-q6.gguf'], active: activeId === 'qwen3-8b:q6',
-          download: { state: 'paused', downloaded_bytes: 2_230_161_768, total_bytes: 7_194_070_220 }
+          download: { state: 'paused', downloaded_bytes: 2_230_161_768, total_bytes: 7_194_070_220 },
+          fit: {
+            level: 'tight',
+            weights_bytes: 23_085_449_216,
+            kv_overhead_bytes: 3_543_348_019,
+            estimated_bytes: 26_628_797_235,
+            budget_bytes: hostMemory.usable_bytes
+          }
         },
         {
           id: 'qwen3-8b:q8', quantization: 'Q8_0', size_bytes: 8_700_000_000,
           repo: 'unsloth/Qwen3-8B-GGUF', files: ['qwen3-8b-q8.gguf'], active: activeId === 'qwen3-8b:q8',
-          download: { state: 'queued', position: 1, downloaded_bytes: 0, total_bytes: 8_700_000_000 }
+          download: { state: 'queued', position: 1, downloaded_bytes: 0, total_bytes: 8_700_000_000 },
+          fit: {
+            level: 'fits',
+            weights_bytes: 8_700_000_000,
+            kv_overhead_bytes: 1_900_000_000,
+            estimated_bytes: 10_600_000_000,
+            budget_bytes: hostMemory.usable_bytes
+          }
         }
       ]
     }
@@ -123,18 +164,18 @@ async function mockApp(page: Page) {
       const weightsName = activeId === 'qwen3-14b:q8' ? 'Qwen3 14B · Q8_0' : 'Qwen3 8B · Q4_K_M';
       return route.fulfill({ json: { status: 'ready', weights_name: weightsName } });
     }
-    if (path === '/api/weights') return route.fulfill({ json: { weights: makeWeights() } });
+    if (path === '/api/weights') return route.fulfill({ json: { host_memory: hostMemory, weights: makeWeights() } });
     if (path === '/api/weights/unload' && req.method() === 'POST') {
       unloadCalls += 1;
       activeId = '';
       settings = { ...settings, active_weight_id: null };
-      return route.fulfill({ json: { weights: makeWeights() } });
+      return route.fulfill({ json: { host_memory: hostMemory, weights: makeWeights() } });
     }
     if (path.startsWith('/api/weights/') && path.endsWith('/load') && req.method() === 'POST') {
       activeId = decodeURIComponent(path.slice('/api/weights/'.length, -'/load'.length));
       settings = { ...settings, active_weight_id: activeId };
       loadCalls.push(activeId);
-      return route.fulfill({ json: { weights: makeWeights() } });
+      return route.fulfill({ json: { host_memory: hostMemory, weights: makeWeights() } });
     }
     if (path === '/api/weights/search') {
       const sort = new URL(req.url()).searchParams.get('sort') ?? 'trending';
@@ -212,7 +253,14 @@ async function mockApp(page: Page) {
               {
                 weight_id: 'muse-ggml-q4', repo: 'ggml-org/Muse-Glimmer-1.5-30B-GGUF',
                 files: ['Muse-Glimmer-1.5-30B-Q4_K_M.gguf'],
-                quantization: 'Q4_K_M', size_bytes: 19_220_000_000, download: { state: 'not_downloaded' }
+                quantization: 'Q4_K_M', size_bytes: 19_220_000_000, download: { state: 'not_downloaded' },
+                fit: {
+                  level: 'tight',
+                  weights_bytes: 19_220_000_000,
+                  kv_overhead_bytes: 5_900_000_000,
+                  estimated_bytes: 25_120_000_000,
+                  budget_bytes: hostMemory.usable_bytes
+                }
               }
             ],
             auxiliary_files: []
@@ -237,12 +285,26 @@ async function mockApp(page: Page) {
             {
               weight_id: 'muse-unsloth-nvfp4', repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF',
               files: ['Muse-Glimmer-1.5-30B-NVFP4.gguf'],
-              quantization: 'NVFP4', size_bytes: 16_320_875_725, download: { state: 'not_downloaded' }
+              quantization: 'NVFP4', size_bytes: 16_320_875_725, download: { state: 'not_downloaded' },
+              fit: {
+                level: 'fits',
+                weights_bytes: 16_320_875_725,
+                kv_overhead_bytes: 3_221_225_472,
+                estimated_bytes: 19_542_101_197,
+                budget_bytes: hostMemory.usable_bytes
+              }
             },
             {
               weight_id: 'muse-unsloth-q8', repo: 'unsloth/Muse-Glimmer-1.5-30B-GGUF',
               files: ['Muse-Glimmer-1.5-30B-Q8_0.gguf'],
-              quantization: 'Q8_0', size_bytes: 29_635_274_342, download: { state: 'not_downloaded' }
+              quantization: 'Q8_0', size_bytes: 29_635_274_342, download: { state: 'not_downloaded' },
+              fit: {
+                level: 'too_large',
+                weights_bytes: 29_635_274_342,
+                kv_overhead_bytes: 3_758_096_384,
+                estimated_bytes: 33_393_370_726,
+                budget_bytes: hostMemory.usable_bytes
+              }
             }
           ],
           auxiliary_files: [
@@ -404,11 +466,19 @@ test('Weights renders compact local strip, live repository table with publish ag
   await page.goto('/weights');
 
   await expect(page.getByRole('heading', { name: 'Weights', exact: true })).toBeVisible();
+  await expect(page.locator('.weights-head .host-mem')).toHaveText('27.0 GB usable · 36 GB unified');
   const bars = page.getByRole('progressbar', { name: 'Download progress' });
   await expect(bars).toHaveCount(2);
   await expect(bars.nth(0)).toHaveAttribute('aria-valuenow', '64');
   await expect(bars.nth(1)).toHaveAttribute('aria-valuenow', '31');
   await expect(page.locator('.local-box .variant').nth(1)).toContainText('Queued #1');
+
+  // Local rows show Fits, Tight, and Too large; Too large demotes Use in chat without disabling it.
+  const tooLargeRow = page.locator('.local-box .variant').filter({ hasText: 'Qwen3 14B' }).filter({ hasText: 'Q8_0' });
+  await expect(tooLargeRow).toContainText('Too large (~28.0 GB)');
+  const demotedLoad = tooLargeRow.getByRole('button', { name: 'Use in chat', exact: true });
+  await expect(demotedLoad).toBeEnabled();
+  await expect(demotedLoad).not.toHaveClass(/\bprimary\b/);
 
   // Live Trending repositories load automatically on first visit with publish ages and scale.
   const rows = page.locator('.repo-card .repo-head');
@@ -425,8 +495,15 @@ test('Weights renders compact local strip, live repository table with publish ag
   await expect(page.locator('.qgrid .variant')).toHaveCount(2);
   await expect(page.locator('.qgrid .variant').nth(0)).toContainText('NVFP4');
   await expect(page.locator('.qgrid .variant').nth(0)).toContainText('15.2 GB');
+  await expect(page.locator('.qgrid .variant').nth(0)).toContainText('Fits');
+  await expect(page.locator('.qgrid .variant').nth(0).locator('.fit')).toHaveAttribute(
+    'title',
+    '15.2 GB weights + 3.0 GB KV & runtime = 18.2 GB of 27.0 GB usable'
+  );
   await expect(page.locator('.qgrid .variant').nth(1)).toContainText('Q8_0');
   await expect(page.locator('.qgrid .variant').nth(1)).toContainText('27.6 GB');
+  await expect(page.locator('.qgrid .variant').nth(1)).toContainText('Too large (~31.1 GB)');
+  await expect(page.locator('.qgrid .variant').nth(1).getByRole('button', { name: 'Download', exact: true })).toBeEnabled();
 
   // Model card and Other files stay collapsed until toggled open.
   const cardToggle = page.getByRole('button', { name: /Model card/ });
@@ -452,13 +529,16 @@ test('Weights renders compact local strip, live repository table with publish ag
   await rows.nth(0).click();
   await expect(page.locator('.qgrid .variant')).toHaveCount(1);
   await expect(page.locator('.qgrid .variant').nth(0)).toContainText('Q4_K_M');
+  await expect(page.locator('.qgrid .variant').nth(0)).toContainText('Tight (~23.4 GB)');
 
   const layout = await page.evaluate(() => {
     const localSizes = [...document.querySelectorAll('.local-box .variant .size')].map(el => el.getBoundingClientRect().right);
+    const localFitDots = [...document.querySelectorAll('.local-box .variant .fit i')].map(el => el.getBoundingClientRect().left);
     return {
       nativeProgressCount: document.querySelectorAll('progress').length,
       localBoxBorder: getComputedStyle(document.querySelector('.local-box')!).borderTopWidth,
       alignedLocalSizes: localSizes.length >= 2 && Math.abs(localSizes[0] - localSizes[1]) < 1,
+      alignedFitDots: localFitDots.length >= 2 && localFitDots.every(x => Math.abs(x - localFitDots[0]) < 1),
       overflowX: document.documentElement.scrollWidth > window.innerWidth
     };
   });
@@ -466,6 +546,7 @@ test('Weights renders compact local strip, live repository table with publish ag
     nativeProgressCount: 0,
     localBoxBorder: '0px',
     alignedLocalSizes: true,
+    alignedFitDots: true,
     overflowX: false
   });
 
@@ -473,6 +554,38 @@ test('Weights renders compact local strip, live repository table with publish ag
   await page.setViewportSize({ width: 390, height: 844 });
   const narrowOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(narrowOverflow).toBe(false);
+
+  // Graceful omission when backend omits host_memory and variant fit metadata.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.route('**/api/weights', route =>
+    route.fulfill({
+      json: {
+        weights: [
+          {
+            id: 'qwen3-8b',
+            name: 'Qwen3 8B',
+            parameters: '8.2B',
+            license: 'Apache-2.0',
+            variants: [
+              {
+                id: 'qwen3-8b:q4',
+                quantization: 'Q4_K_M',
+                size_bytes: 5_368_709_120,
+                repo: 'unsloth/Qwen3-8B-GGUF',
+                files: ['qwen3-8b-q4.gguf'],
+                active: false,
+                download: { state: 'downloaded', size_bytes: 5_368_709_120 }
+              }
+            ]
+          }
+        ]
+      }
+    })
+  );
+  await page.reload();
+  await expect(page.locator('.weights-head .host-mem')).toHaveCount(0);
+  await expect(page.locator('.local-box .variant .fit')).toHaveCount(0);
+  await expect(page.locator('.local-box .variant').getByRole('button', { name: 'Use in chat', exact: true })).toHaveClass(/\bprimary\b/);
 });
 
 test('Settings renders multi-line system prompt, synced sliders, switches, and storage copy', async ({ page }) => {

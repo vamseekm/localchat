@@ -24,6 +24,9 @@
   --on-primary: #111111;
   --muted: #9a9a9a;
   --live: #6ee7b7;
+  --warn: #e2b765;
+  --fit-dim-title: #b5b5b5;
+  --fit-dim-text: #858585;
   --mobile-bar-height: 48px;
   --rail-width: 264px;
   --rail-collapsed: 52px;

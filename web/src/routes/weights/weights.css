@@ -8,11 +8,23 @@
   flex-direction: column;
   gap: 20px;
 }
+.weights-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
 .weights h1, .weights p { margin: 0; }
 .weights h1 {
   font-size: var(--text-title);
   font-weight: 700;
   letter-spacing: -0.025em;
+}
+.weights .host-mem {
+  font-size: var(--text-meta);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .weights .local-box {
   background: var(--surface);

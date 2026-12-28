@@ -20,11 +20,12 @@ use inference::{ActivityGuard, BoxFuture, InferenceEngine, UnloadError, WeightsT
 use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
     CreatePromptPresetRequest, DownloadHubWeightRequest, EditConversationMessageRequest,
-    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse,
-    HubWeightFilesResponse, HubWeightSearchResponse, PromptPreset, RegenerateReplyRequest,
-    ResearchPhase, Role, SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
-    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource, WeightDownloadState,
-    WeightHealthResponse, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
+    HubWeightFilesResponse, HubWeightSearchResponse, MemoryFitLevel, MemoryKind, PromptPreset,
+    RegenerateReplyRequest, ResearchPhase, Role, SendConversationMessageRequest, Settings,
+    SettingsPatch, StreamEvent, UpdateConversationRequest, UpdatePromptPresetRequest, WebSource,
+    WeightDownloadState, WeightHealthResponse, WeightsFormat, WeightsResponse,
+    sse::decode_sse_data_line,
 };
 use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
 use storage::Storage;
@@ -1180,9 +1181,16 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
 
     let weights_dir = tempfile::tempdir().unwrap();
     let data_dir = tempfile::tempdir().unwrap();
+    let host_memory = HostMemory {
+        kind: MemoryKind::Unified,
+        total_ram_bytes: 36 * 1024 * 1024 * 1024,
+        gpu_memory_bytes: Some(27 * 1024 * 1024 * 1024),
+        usable_bytes: 27 * 1024 * 1024 * 1024,
+    };
     let store = Arc::new(
         WeightStore::new(weights_dir.path().to_path_buf(), vec![])
-            .with_endpoint(Some(mock_hf.clone())),
+            .with_endpoint(Some(mock_hf.clone()))
+            .with_host_memory(Some(host_memory)),
     );
     let api = TestApi::spawn(
         ApiConfig::new()
@@ -1238,6 +1246,18 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
             .is_some_and(|c| c.summary.contains("Compact test model card."))
     );
     let target = &files.variants[0];
+    let target_fit = target
+        .fit
+        .expect("Hub variant should include a memory fit estimate");
+    assert_eq!(target_fit.level, MemoryFitLevel::Fits);
+    assert_eq!(
+        target_fit.estimated_bytes,
+        target_fit.weights_bytes + target_fit.kv_overhead_bytes
+    );
+    assert_eq!(target_fit.budget_bytes, host_memory.usable_bytes);
+
+    let weights_snap: WeightsResponse = get_json!(api, "/api/weights");
+    assert_eq!(weights_snap.host_memory, Some(host_memory));
 
     // Path traversal download request is rejected at HTTP boundary with 400 Bad Request.
     let bad_download = post_json_resp!(
@@ -1289,12 +1309,17 @@ async fn hub_weights_search_files_download_load_and_restore_end_to_end() {
 
     let loaded: WeightsResponse =
         post_ok_json!(api, &format!("/api/weights/{}/load", target.weight_id));
-    assert!(
-        loaded
-            .weights
-            .iter()
-            .flat_map(|m| m.variants.iter())
-            .any(|v| v.id == target.weight_id && v.active)
+    assert_eq!(loaded.host_memory, Some(host_memory));
+    let loaded_variant = loaded
+        .weights
+        .iter()
+        .flat_map(|m| m.variants.iter())
+        .find(|v| v.id == target.weight_id)
+        .expect("loaded variant should appear in /api/weights response");
+    assert!(loaded_variant.active);
+    assert_eq!(
+        loaded_variant.fit.map(|f| f.level),
+        Some(MemoryFitLevel::Fits)
     );
 
     // Fresh server restart with empty built-in catalog auto-restores the custom GGUF weight.

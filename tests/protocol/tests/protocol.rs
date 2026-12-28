@@ -5,15 +5,16 @@ use protocol::{
     ChatMessage, ChatRequest, Conversation, ConversationSummary, CreateConversationRequest,
     CreatePromptPresetRequest, DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING,
     DEFAULT_ENABLE_WEB_SEARCH, DownloadHubWeightRequest, EditConversationMessageRequest,
-    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HubAuxiliaryFile,
-    HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
+    EngineStatus, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
+    HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
     HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
-    IDLE_UNLOAD_MINUTES_MIN, PROMPT_PRESET_NAME_MAX_CHARS, ParsedMessage, PromptPreset,
-    RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
-    Settings, SettingsPatch, StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN,
-    THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest,
-    UpdatePromptPresetRequest, WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord,
-    WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    IDLE_UNLOAD_MINUTES_MIN, MemoryFit, MemoryFitLevel, MemoryKind, PROMPT_PRESET_NAME_MAX_CHARS,
+    ParsedMessage, PromptPreset, RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
+    TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
+    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource, WeightDownloadState,
+    WeightHealthResponse, WeightRecord, WeightVariant, WeightsFormat, WeightsResponse,
+    sse::decode_sse_data_line,
 };
 
 #[test]
@@ -82,6 +83,12 @@ fn stream_event_sse_decodes_frames_and_ignores_blanks() {
 fn weights_response_and_download_states_round_trip_json() {
     let resp = WeightsResponse {
         weights_dir: "/tmp/localchat/weights".to_string(),
+        host_memory: Some(HostMemory {
+            kind: MemoryKind::Unified,
+            total_ram_bytes: 38_654_705_664,
+            gpu_memory_bytes: Some(28_991_029_248),
+            usable_bytes: 28_991_029_248,
+        }),
         weights: vec![WeightRecord {
             id: "qwen3.5-0.8b".to_string(),
             name: "Qwen3.5 0.8B".to_string(),
@@ -101,6 +108,13 @@ fn weights_response_and_download_states_round_trip_json() {
                         bytes_per_sec: 512,
                     },
                     active: false,
+                    fit: Some(MemoryFit {
+                        level: MemoryFitLevel::Fits,
+                        estimated_bytes: 1_430_000_000,
+                        weights_bytes: 532_517_120,
+                        kv_overhead_bytes: 897_482_880,
+                        budget_bytes: 28_991_029_248,
+                    }),
                 },
                 WeightVariant {
                     id: "qwen3.5-0.8b-gguf-q8_0".to_string(),
@@ -112,6 +126,7 @@ fn weights_response_and_download_states_round_trip_json() {
                         message: "network error".to_string(),
                     },
                     active: false,
+                    fit: None,
                 },
                 WeightVariant {
                     id: "qwen4-35b-a3b-gguf-q4_k".to_string(),
@@ -128,6 +143,13 @@ fn weights_response_and_download_states_round_trip_json() {
                         total_bytes: Some(32_897_838_496),
                     },
                     active: false,
+                    fit: Some(MemoryFit {
+                        level: MemoryFitLevel::TooLarge,
+                        estimated_bytes: 37_000_000_000,
+                        weights_bytes: 32_897_838_496,
+                        kv_overhead_bytes: 4_102_161_504,
+                        budget_bytes: 28_991_029_248,
+                    }),
                 },
                 WeightVariant {
                     id: "qwen4-35b-a3b-gguf-q8_0".to_string(),
@@ -145,6 +167,7 @@ fn weights_response_and_download_states_round_trip_json() {
                         total_bytes: Some(49_003_965_856),
                     },
                     active: false,
+                    fit: None,
                 },
             ],
         }],
@@ -765,6 +788,13 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
             files: vec!["gemma-3-4b-it-Q4_K_M.gguf".to_string()],
             size_bytes: 2_490_000_000,
             download: WeightDownloadState::NotDownloaded,
+            fit: Some(MemoryFit {
+                level: MemoryFitLevel::Tight,
+                estimated_bytes: 3_750_000_000,
+                weights_bytes: 2_490_000_000,
+                kv_overhead_bytes: 1_260_000_000,
+                budget_bytes: 4_000_000_000,
+            }),
         }],
         auxiliary_files: vec![
             HubAuxiliaryFile {
@@ -964,4 +994,67 @@ fn sandbox_protocol_validates_requests_and_parses_tool_calls() {
     assert!(stripped.contains("result: 42"));
     assert!(stripped.contains("After"));
     assert!(!stripped.contains("<python_run>"));
+}
+
+#[test]
+fn host_memory_and_fit_types_round_trip_and_deserialize_legacy_payloads() {
+    for (kind, wire) in [
+        (MemoryKind::Unified, "\"unified\""),
+        (MemoryKind::DiscreteGpu, "\"discrete_gpu\""),
+        (MemoryKind::SystemRam, "\"system_ram\""),
+    ] {
+        assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<MemoryKind>(wire).unwrap(), kind);
+    }
+
+    for (level, wire) in [
+        (MemoryFitLevel::Fits, "\"fits\""),
+        (MemoryFitLevel::Tight, "\"tight\""),
+        (MemoryFitLevel::TooLarge, "\"too_large\""),
+    ] {
+        assert_eq!(serde_json::to_string(&level).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<MemoryFitLevel>(wire).unwrap(), level);
+    }
+
+    // Legacy weights payloads omitting `host_memory` and `fit` must still deserialize cleanly.
+    let legacy_weights: WeightsResponse = serde_json::from_str(
+        r#"{
+            "weights_dir": "/tmp/cache",
+            "weights": [{
+                "id": "qwen3.5-0.8b",
+                "name": "Qwen3.5 0.8B",
+                "format": "gguf",
+                "parameters": "0.8B",
+                "license": "Apache 2.0",
+                "variants": [{
+                    "id": "qwen3.5-0.8b-gguf-q4_k_m",
+                    "quantization": "Q4_K_M",
+                    "repo": "unsloth/Qwen3.5-0.8B-GGUF",
+                    "files": ["Qwen3.5-0.8B-Q4_K_M.gguf"],
+                    "size_bytes": 532517120,
+                    "download": { "state": "not_downloaded" },
+                    "active": false
+                }]
+            }]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_weights.host_memory, None);
+    assert_eq!(legacy_weights.weights[0].variants[0].fit, None);
+
+    let legacy_hub: HubWeightFilesResponse = serde_json::from_str(
+        r#"{
+            "repo": "unsloth/gemma-3-4b-it-GGUF",
+            "variants": [{
+                "weight_id": "hf--1",
+                "repo": "unsloth/gemma-3-4b-it-GGUF",
+                "quantization": "Q4_K_M",
+                "files": ["gemma-3-4b-it-Q4_K_M.gguf"],
+                "size_bytes": 2490000000,
+                "download": { "state": "not_downloaded" }
+            }]
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_hub.variants[0].fit, None);
 }

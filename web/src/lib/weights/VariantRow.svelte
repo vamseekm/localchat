@@ -1,15 +1,16 @@
-<!-- Render one local weights strip row or one Hub quantization grid cell with transfer progress. -->
+<!-- Render one local weights strip row or one Hub quantization grid cell with memory-fit and transfer progress. -->
 <script lang="ts">
-  import { act, pending } from './monitor';
-  import { bytes, repoAuthor, transferProgress } from './format';
+  import { act, hostMemory, pending } from './monitor';
+  import { bytes, fitLabel, fitSummary, repoAuthor, transferProgress } from './format';
   import type { Variant, HubRepo, Action } from './types';
 
   let {
     row,
     modelName = '',
     hubRepo,
-    mode = 'local'
-  }: { row: Variant; modelName?: string; hubRepo?: HubRepo; mode?: 'local' | 'hub' } = $props();
+    mode = 'local',
+    showFit = false
+  }: { row: Variant; modelName?: string; hubRepo?: HubRepo; mode?: 'local' | 'hub'; showFit?: boolean } = $props();
 
   let transfer = $derived(row.download);
   let progress = $derived(
@@ -22,6 +23,12 @@
   let percent = $derived(progress ? Math.round(progress.ratio * 100) : 0);
   let size = $derived(mode === 'local' && transfer.state === 'downloaded' ? transfer.size_bytes : row.size_bytes);
   let author = $derived(repoAuthor(row.repo.trim()));
+  let fit = $derived(row.fit ?? null);
+  let tooLarge = $derived(fit?.level === 'too_large');
+  let fitText = $derived(fit ? fitLabel(fit) : '');
+  let fitEst = $derived(fit && fit.level !== 'fits' ? `(~${bytes(fit.estimated_bytes)})` : '');
+  let fitTitle = $derived(fit ? fitSummary(fit, $hostMemory) : undefined);
+  let hasFitCol = $derived(mode === 'local' && (showFit || Boolean(fit)));
   const working = {
     download: 'Starting...',
     pause: 'Pausing...',
@@ -44,27 +51,55 @@
   </button>
 {/snippet}
 
-<div class="variant" class:hub={mode === 'hub'} class:local={mode === 'local'}>
+{#snippet fitIndicator()}
+  {#if fit}
+    <span
+      class="fit"
+      class:fits={fit.level === 'fits'}
+      class:tight={fit.level === 'tight'}
+      class:too-large={fit.level === 'too_large'}
+      title={fitTitle}
+      aria-label={fitTitle}
+    >
+      <i aria-hidden="true"></i>
+      <span class="fit-text"><span class="fit-word">{fitText}</span>{#if fitEst}{' '}<span class="fit-est">{fitEst}</span>{/if}</span>
+    </span>
+  {/if}
+{/snippet}
+
+<div class="variant" class:hub={mode === 'hub'} class:local={mode === 'local'} class:has-fit={hasFitCol} class:too-large={tooLarge}>
   <div class="grid">
     {#if mode === 'hub'}
-      <div class="label">
-        <strong class="quant">{row.quantization}</strong>
-        {#if row.files.length > 1}
-          <span class="meta">· {row.files.length} shards</span>
-        {/if}
+      <div class="hub-info">
+        <div class="hub-top">
+          <strong class="quant">{row.quantization}</strong>
+          {#if row.files.length > 1}
+            <span class="meta">· {row.files.length} shards</span>
+          {/if}
+        </div>
+        <div class="hub-sub">
+          <span class="size">{bytes(size)}</span>
+          {#if fit}
+            <span class="sep" aria-hidden="true">·</span>
+            {@render fitIndicator()}
+          {/if}
+        </div>
       </div>
     {:else}
       <div class="label">
         <strong class="model-name">{modelName}</strong>
         <span class="meta">{row.quantization}{author ? ' · ' + author : ''}</span>
       </div>
+      <span class="size">{bytes(size)}</span>
+      {#if hasFitCol}
+        <span class="fit-col">{@render fitIndicator()}</span>
+      {/if}
     {/if}
-    <span class="size">{bytes(size)}</span>
     <div class="actions">
       {#if row.active}
         <span class="active"><i></i>Active</span>{@render button('unload', 'Unload')}
       {:else if transfer.state === 'downloaded'}
-        {@render button('load', 'Use in chat', true)}{@render button('delete', 'Delete')}
+        {@render button('load', 'Use in chat', !tooLarge)}{@render button('delete', 'Delete')}
       {:else if transfer.state === 'downloading'}
         {@render button('pause', 'Pause')}{@render button('cancel', 'Cancel')}
       {:else if transfer.state === 'queued'}
@@ -74,9 +109,9 @@
           <span class="queued">Queued #{transfer.position}</span>{@render button('cancel', 'Cancel')}
         {/if}
       {:else if transfer.state === 'paused'}
-        {@render button('download', 'Resume', true)}{@render button('cancel', 'Cancel')}
+        {@render button('download', 'Resume', !tooLarge)}{@render button('cancel', 'Cancel')}
       {:else}
-        {@render button('download', transfer.state === 'failed' ? 'Retry' : 'Download', mode === 'local')}
+        {@render button('download', transfer.state === 'failed' ? 'Retry' : 'Download', mode === 'local' && !tooLarge)}
       {/if}
     </div>
   </div>
@@ -105,7 +140,7 @@
     background: var(--surface-inset);
     border-radius: var(--control-radius);
     box-shadow: var(--shadow-inset-sm);
-    padding: 7px 10px;
+    padding: 8px 10px;
     justify-content: center;
   }
   .grid {
@@ -117,10 +152,13 @@
     grid-template-columns: minmax(0, 1fr) 82px 176px;
     min-height: 34px;
   }
+  .variant.local.has-fit .grid {
+    grid-template-columns: minmax(0, 1fr) 72px 164px 176px;
+  }
   .variant.hub .grid {
-    grid-template-columns: minmax(0, 1fr) 68px auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 10px;
-    min-height: 30px;
+    min-height: 36px;
   }
   .label {
     min-width: 0;
@@ -128,6 +166,19 @@
     align-items: baseline;
     gap: 8px;
     overflow: hidden;
+  }
+  .hub-info {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .hub-top, .hub-sub {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
   .model-name, .quant {
     font-size: var(--text-body);
@@ -151,6 +202,43 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
+  .variant.hub .size { text-align: left; }
+  .sep { font-size: var(--text-meta); color: var(--muted); }
+  .fit-col {
+    display: flex;
+    align-items: center;
+    padding-left: 8px;
+    min-width: 0;
+  }
+  .fit {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-meta);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .fit i {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--round-radius);
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .fit.fits i { background: var(--live); opacity: 0.65; }
+  .fit.fits .fit-word { color: var(--muted); }
+  .fit.tight i { background: var(--warn); }
+  .fit.tight .fit-word { color: var(--text); }
+  .fit.tight .fit-est { color: var(--muted); }
+  .fit.too-large i { background: transparent; box-shadow: inset 0 0 0 1.5px var(--fit-dim-text); }
+  .fit.too-large .fit-word,
+  .fit.too-large .fit-est { color: var(--fit-dim-text); }
+  .variant.too-large .model-name,
+  .variant.too-large .quant { color: var(--fit-dim-title); }
+  .variant.too-large .meta,
+  .variant.too-large .size,
+  .variant.too-large .sep { color: var(--fit-dim-text); }
   .actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
   .actions button { height: 28px; padding: 0 11px; border-radius: 7px; }
   .actions button.quiet { background: var(--elevated); color: var(--text); }
@@ -194,6 +282,21 @@
     color: var(--muted);
     font-variant-numeric: tabular-nums;
   }
+  @media (width < 960px) {
+    .variant.local.has-fit .grid {
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 6px 10px;
+    }
+    .variant.local.has-fit .fit-col {
+      grid-column: 1 / -1;
+      padding-left: 0;
+    }
+    .variant.local.has-fit .fit-col:empty { display: none; }
+    .variant.local.has-fit .actions {
+      grid-column: 1 / -1;
+      justify-content: flex-start;
+    }
+  }
   @media (width < 760px) {
     .variant.local .grid,
     .variant.hub .grid {
@@ -201,6 +304,7 @@
       gap: 6px 10px;
     }
     .label { flex-wrap: wrap; gap: 2px 8px; }
+    .hub-info { grid-column: 1 / -1; }
     .actions { grid-column: 1 / -1; justify-content: flex-start; }
   }
 </style>

@@ -125,7 +125,8 @@
       repo: v.repo || repo,
       id: v.weight_id,
       active: local?.active ?? false,
-      download: local?.download ?? ($catalog ? { state: 'not_downloaded' } : v.download)
+      download: local?.download ?? ($catalog ? { state: 'not_downloaded' } : v.download),
+      fit: local?.fit ?? v.fit ?? null
     };
   }
 

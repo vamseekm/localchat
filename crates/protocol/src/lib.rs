@@ -35,8 +35,8 @@ pub use storage::{
 };
 pub use thinking::{ParsedMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG};
 pub use weights::{
-    DownloadHubWeightRequest, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
+    DownloadHubWeightRequest, HostMemory, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
     HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
-    HubWeightVariant, WeightDownloadState, WeightRecord, WeightVariant, WeightsFormat,
-    WeightsResponse,
+    HubWeightVariant, MemoryFit, MemoryFitLevel, MemoryKind, WeightDownloadState, WeightRecord,
+    WeightVariant, WeightsFormat, WeightsResponse,
 };
