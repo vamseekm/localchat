@@ -69,6 +69,9 @@ pub struct SandboxRunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(custom(validate::optional_sandbox_timeout))]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_non_blank))]
+    pub conversation_id: Option<String>,
 }
 
 /// Captured output and status returned by `POST /api/sandbox/run`.

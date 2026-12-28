@@ -1,0 +1,15 @@
+[package]
+name = "attachments-tests"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[test]]
+name = "attachments"
+path = "tests/attachments.rs"
+
+[dev-dependencies]
+attachments = { path = "../../crates/attachments" }
+protocol = { path = "../../crates/protocol" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -694,6 +694,7 @@ async fn replace_from_user_message_soft_deletes_downstream_enforces_cas_and_sync
             weights_name: Some("Edited Weights".to_string()),
             weight_id: Some("edited-weight".to_string()),
             sources: Vec::new(),
+            attachment_ids: None,
         };
 
         // Reject invalid IDs and blank contents before mutating SQLite.
@@ -806,6 +807,7 @@ async fn replace_from_user_message_soft_deletes_downstream_enforces_cas_and_sync
                 weights_name: Some("New Weights".to_string()),
                 weight_id: Some("new-weight".to_string()),
                 sources: new_sources.clone(),
+                attachment_ids: None,
             })
             .await
             .unwrap();
@@ -849,6 +851,7 @@ async fn replace_from_user_message_soft_deletes_downstream_enforces_cas_and_sync
                 weights_name: Some("Mid Weights".to_string()),
                 weight_id: None,
                 sources: Vec::new(),
+                attachment_ids: None,
             })
             .await
             .unwrap();
@@ -895,6 +898,7 @@ async fn replace_from_user_message_soft_deletes_downstream_enforces_cas_and_sync
                 weights_name: Some("Fresh Weights".to_string()),
                 weight_id: None,
                 sources: Vec::new(),
+                attachment_ids: None,
             })
             .await
             .unwrap();
@@ -919,6 +923,7 @@ async fn replace_from_user_message_soft_deletes_downstream_enforces_cas_and_sync
                 weights_name: Some("Fresh Weights".to_string()),
                 weight_id: None,
                 sources: Vec::new(),
+                attachment_ids: None,
             })
             .await
             .unwrap();
@@ -952,6 +957,7 @@ async fn replace_from_user_message_soft_deletes_downstream_enforces_cas_and_sync
                 weights_name: None,
                 weight_id: None,
                 sources: Vec::new(),
+                attachment_ids: None,
             })
             .await
             .unwrap();
@@ -995,6 +1001,7 @@ async fn replace_from_user_message_soft_deletes_downstream_enforces_cas_and_sync
                 weights_name: None,
                 weight_id: None,
                 sources: Vec::new(),
+                attachment_ids: None,
             })
             .await,
         Err(StorageError::NotFound(_))
@@ -1940,4 +1947,205 @@ async fn local_weights_persist_disambiguate_soft_delete_and_relink() {
             .any(|w| w.id == third_id && w.files.len() == 2)
     );
     assert!(!listed.iter().any(|w| w.id == second_id));
+}
+
+#[tokio::test]
+async fn attachments_lifecycle_binding_edit_fork_cleanup_and_soft_delete_cascade() {
+    use protocol::AttachmentKind;
+    use storage::NewAttachment;
+
+    let store = Storage::in_memory().await.unwrap();
+
+    // 1. Stage drafts, fetch detail, delete unstaged draft, and clean up expired drafts.
+    let draft_csv = store
+        .create_staged_attachment(NewAttachment {
+            filename: "sales.csv".to_string(),
+            kind: AttachmentKind::Csv,
+            media_type: "text/csv".to_string(),
+            size_bytes: 20,
+            extracted_chars: 20,
+            content_text: "region,val\nwest,10\n".to_string(),
+            page_count: None,
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    let detail = store.get_attachment(&draft_csv.id).await.unwrap();
+    assert_eq!(detail.summary, draft_csv);
+    assert_eq!(detail.content_text, "region,val\nwest,10\n");
+
+    let removable = store
+        .create_staged_attachment(NewAttachment {
+            filename: "temp.txt".to_string(),
+            kind: AttachmentKind::Text,
+            media_type: "text/plain".to_string(),
+            size_bytes: 5,
+            extracted_chars: 5,
+            content_text: "hello".to_string(),
+            page_count: None,
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    store.delete_staged_attachment(&removable.id).await.unwrap();
+    assert!(matches!(
+        store.get_attachment(&removable.id).await,
+        Err(StorageError::NotFound(_))
+    ));
+
+    let expired = store
+        .create_staged_attachment(NewAttachment {
+            filename: "old.md".to_string(),
+            kind: AttachmentKind::Markdown,
+            media_type: "text/markdown".to_string(),
+            size_bytes: 4,
+            extracted_chars: 4,
+            content_text: "# hi".to_string(),
+            page_count: None,
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    let cleaned = store
+        .cleanup_expired_staged_attachments(expired.created_at + 1)
+        .await
+        .unwrap();
+    assert_eq!(cleaned, 2); // Both draft_csv and expired were created before expired.created_at + 1.
+
+    // Recreate fresh drafts after cleanup.
+    let att_1 = store
+        .create_staged_attachment(NewAttachment {
+            filename: "report.pdf".to_string(),
+            kind: AttachmentKind::Pdf,
+            media_type: "application/pdf".to_string(),
+            size_bytes: 1200,
+            extracted_chars: 18,
+            content_text: "Quarterly summary.".to_string(),
+            page_count: Some(3),
+            truncated: false,
+        })
+        .await
+        .unwrap();
+    let att_2 = store
+        .create_staged_attachment(NewAttachment {
+            filename: "metrics.csv".to_string(),
+            kind: AttachmentKind::Csv,
+            media_type: "text/csv".to_string(),
+            size_bytes: 25,
+            extracted_chars: 25,
+            content_text: "k,v\nrev,100\n".to_string(),
+            page_count: None,
+            truncated: false,
+        })
+        .await
+        .unwrap();
+
+    // 2. Bind attachment-only first message: auto-titles "New chat" from first filename.
+    let conv = store.create_conversation(None, None).await.unwrap();
+    let u1 = store
+        .append_message_with_attachments(
+            &conv.id,
+            Role::User,
+            "   ",
+            None,
+            None,
+            &[],
+            std::slice::from_ref(&att_1.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(u1.content, "");
+    assert_eq!(u1.attachments.len(), 1);
+    assert_eq!(u1.attachments[0].filename, "report.pdf");
+
+    // Bound attachment cannot be deleted as staged or re-bound to another message.
+    assert!(matches!(
+        store.delete_staged_attachment(&att_1.id).await,
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        store
+            .append_message_with_attachments(
+                &conv.id,
+                Role::User,
+                "Reuse",
+                None,
+                None,
+                &[],
+                std::slice::from_ref(&att_1.id),
+            )
+            .await,
+        Err(StorageError::Conflict(_))
+    ));
+
+    let a1 = store
+        .append_message(&conv.id, Role::Assistant, "Looks solid.", None, None)
+        .await
+        .unwrap();
+    let loaded = store.get_conversation(&conv.id).await.unwrap();
+    assert_eq!(loaded.title, "report.pdf");
+    assert_eq!(loaded.messages[0].attachments.len(), 1);
+    assert_eq!(loaded.messages[0].attachments[0].page_count, Some(3));
+
+    // 3. Forking from assistant clones active attachments with fresh IDs.
+    let forked = store
+        .fork_conversation(&conv.id, a1.id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(forked.messages.len(), 2);
+    assert_eq!(forked.messages[0].attachments.len(), 1);
+    assert_ne!(forked.messages[0].attachments[0].id, att_1.id);
+    assert_eq!(forked.messages[0].attachments[0].filename, "report.pdf");
+    let forked_detail = store
+        .get_attachment(&forked.messages[0].attachments[0].id)
+        .await
+        .unwrap();
+    assert_eq!(forked_detail.content_text, "Quarterly summary.");
+
+    // 4. Editing user turn can keep existing attachments and add a newly staged one.
+    let edited = store
+        .replace_from_user_message(&UserMessageEdit {
+            conversation_id: conv.id.clone(),
+            target_message_id: u1.id,
+            expected_last_message_id: a1.id,
+            user_content: "Compare both files".to_string(),
+            assistant_content: "Compared both.".to_string(),
+            weights_name: None,
+            weight_id: None,
+            sources: Vec::new(),
+            attachment_ids: Some(vec![att_1.id.clone(), att_2.id.clone()]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(edited.title, "Compare both files");
+    assert_eq!(edited.messages[0].attachments.len(), 2);
+    assert_eq!(edited.messages[0].attachments[0].filename, "report.pdf");
+    assert_eq!(edited.messages[0].attachments[1].id, att_2.id);
+    // Original superseded attachment row is soft-deleted.
+    assert!(matches!(
+        store.get_attachment(&att_1.id).await,
+        Err(StorageError::NotFound(_))
+    ));
+    let conv_atts = store.load_conversation_attachments(&conv.id).await.unwrap();
+    assert_eq!(conv_atts.len(), 2);
+    assert_eq!(conv_atts[0].content_text, "Quarterly summary.");
+    assert_eq!(conv_atts[1].content_text, "k,v\nrev,100\n");
+
+    // 5. Deleting a conversation cascades soft deletes to all bound attachments, leaving forks intact.
+    let kept_clone_id = edited.messages[0].attachments[0].id.clone();
+    store.delete_conversation(&conv.id).await.unwrap();
+    assert!(matches!(
+        store.get_attachment(&kept_clone_id).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.get_attachment(&att_2.id).await,
+        Err(StorageError::NotFound(_))
+    ));
+    assert!(
+        store
+            .get_attachment(&forked.messages[0].attachments[0].id)
+            .await
+            .is_ok()
+    );
 }

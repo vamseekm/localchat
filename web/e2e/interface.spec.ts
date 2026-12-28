@@ -1410,6 +1410,7 @@ test('Settings Context card saves immediately with active ceiling and Chat shows
   // 2. Chat shows zero extra UI below 75% usage, then shows quiet strip + output limit note when trimmed/capped.
   await page.goto('/chat/c1');
   const box = page.getByRole('textbox', { name: 'Message' });
+  await expect(box).toBeFocused();
   await box.fill('Normal short turn');
   await box.press('Enter');
   await expect(page.getByText('Short reply')).toBeVisible();
@@ -1437,4 +1438,286 @@ test('Settings Context card saves immediately with active ceiling and Chat shows
   await page.setViewportSize({ width: 1280, height: 820 });
   await page.goto('/chat/c2');
   await expect(page.locator('.context-strip')).toHaveCount(0);
+});
+
+test('Local file attachments support picker, drop, paste, previews, edit, sandbox, and 390px layout', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 820 });
+
+  const now = Date.now();
+  let uploadSeq = 0;
+  const store = new Map<
+    string,
+    {
+      summary: {
+        id: string;
+        filename: string;
+        kind: 'csv' | 'json' | 'markdown' | 'code' | 'text' | 'pdf';
+        media_type: string;
+        size_bytes: number;
+        extracted_chars: number;
+        page_count?: number | null;
+        truncated: boolean;
+        created_at: number;
+      };
+      content_text: string;
+    }
+  >();
+  const deletedIds: string[] = [];
+  const sentPayloads: Record<string, unknown>[] = [];
+  const editPayloads: Record<string, unknown>[] = [];
+  const sandboxPayloads: Record<string, unknown>[] = [];
+  let holdNextUpload: PromiseWithResolvers<void> | undefined;
+
+  const conv = {
+    id: 'att-chat',
+    title: 'Attachment review',
+    updated_at: now,
+    messages: [] as Array<{
+      id: number;
+      role: 'user' | 'assistant';
+      content: string;
+      attachments?: Array<ReturnType<typeof store.get> extends infer V ? V extends { summary: infer S } ? S : never : never>;
+    }>
+  };
+  let nextMsgId = 10;
+
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const p = url.pathname;
+
+    if (p === '/api/settings') {
+      return route.fulfill({
+        json: {
+          active_conversation_id: conv.id,
+          enable_thinking: true,
+          enable_web_search: true,
+          enable_python: true
+        }
+      });
+    }
+    if (p === '/api/settings/selection-tickets') return route.fulfill({ json: 1 });
+    if (p === '/api/prompt-presets') return route.fulfill({ json: [] });
+    if (p === '/api/weights/status') {
+      return route.fulfill({ json: { status: 'ready', weights_name: 'Qwen3 8B · Q4_K_M' } });
+    }
+    if (p === '/api/weights') return route.fulfill({ json: { weights: [] } });
+    if (p === '/api/conversations') {
+      return route.fulfill({ json: [{ id: conv.id, title: conv.title, updated_at: conv.updated_at }] });
+    }
+    if (p === `/api/conversations/${conv.id}` && req.method() === 'GET') {
+      return route.fulfill({ json: conv });
+    }
+    if (p === '/api/attachments' && req.method() === 'POST') {
+      if (holdNextUpload) {
+        const gate = holdNextUpload;
+        holdNextUpload = undefined;
+        await gate.promise;
+      }
+      const raw = req.postData() ?? '';
+      const nameMatch = raw.match(/filename="([^"]+)"/);
+      const filename = nameMatch?.[1] ?? 'file.txt';
+      const bodyStart = raw.indexOf('\r\n\r\n');
+      const bodyEnd = raw.lastIndexOf('\r\n--');
+      const content =
+        bodyStart !== -1 && bodyEnd > bodyStart ? raw.slice(bodyStart + 4, bodyEnd) : 'sample content';
+      const ext = filename.split('.').pop()?.toLowerCase() ?? 'txt';
+      const kind =
+        ext === 'csv' ? 'csv' : ext === 'json' ? 'json' : ext === 'pdf' ? 'pdf' : ext === 'md' ? 'markdown' : 'code';
+      const id = `att-${++uploadSeq}`;
+      const summary = {
+        id,
+        filename,
+        kind: kind as 'csv' | 'json' | 'markdown' | 'code' | 'text' | 'pdf',
+        media_type: kind === 'csv' ? 'text/csv' : kind === 'pdf' ? 'application/pdf' : 'text/plain',
+        size_bytes: kind === 'pdf' ? 1_258_291 : content.length,
+        extracted_chars: content.length,
+        page_count: kind === 'pdf' ? 8 : null,
+        truncated: false,
+        created_at: now + uploadSeq
+      };
+      store.set(id, { summary, content_text: content });
+      return route.fulfill({ status: 201, json: summary });
+    }
+    if (p.startsWith('/api/attachments/') && req.method() === 'GET') {
+      const id = decodeURIComponent(p.slice('/api/attachments/'.length));
+      const item = store.get(id);
+      if (!item) return route.fulfill({ status: 404, body: 'Not found' });
+      return route.fulfill({ json: item });
+    }
+    if (p.startsWith('/api/attachments/') && req.method() === 'DELETE') {
+      const id = decodeURIComponent(p.slice('/api/attachments/'.length));
+      deletedIds.push(id);
+      store.delete(id);
+      return route.fulfill({ status: 204, body: '' });
+    }
+    if (p === `/api/conversations/${conv.id}/messages` && req.method() === 'POST') {
+      const body = req.postDataJSON();
+      sentPayloads.push(body);
+      const ids: string[] = body.attachment_ids ?? [];
+      const atts = ids.map(id => store.get(id)!.summary);
+      conv.messages.push(
+        { id: ++nextMsgId, role: 'user', content: body.content ?? '', attachments: atts },
+        {
+          id: ++nextMsgId,
+          role: 'assistant',
+          content: '```python\nprint(open("/attachments/sales.csv").read())\n```'
+        }
+      );
+      const sse = [
+        `data: ${JSON.stringify({ type: 'token', data: '```python\nprint(open("/attachments/sales.csv").read())\n```' })}`,
+        'data: {"type":"done"}'
+      ].join('\n\n') + '\n\n';
+      return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+    }
+    if (p.startsWith(`/api/conversations/${conv.id}/messages/`) && p.endsWith('/edit')) {
+      const body = req.postDataJSON();
+      editPayloads.push(body);
+      const ids: string[] = body.attachment_ids ?? [];
+      const atts = ids.map(id => store.get(id)!.summary);
+      conv.messages = [
+        { id: ++nextMsgId, role: 'user', content: body.content ?? '', attachments: atts },
+        { id: ++nextMsgId, role: 'assistant', content: 'Updated analysis.' }
+      ];
+      const sse = [
+        `data: ${JSON.stringify({ type: 'token', data: 'Updated analysis.' })}`,
+        'data: {"type":"done"}'
+      ].join('\n\n') + '\n\n';
+      return route.fulfill({ status: 200, contentType: 'text/event-stream', body: sse });
+    }
+    if (p === '/api/sandbox/run' && req.method() === 'POST') {
+      const body = req.postDataJSON();
+      sandboxPayloads.push(body);
+      return route.fulfill({
+        json: {
+          status: 'completed',
+          stdout: 'region,amount\nwest,10\n',
+          stderr: '',
+          result: null,
+          duration_ms: 4,
+          truncated: false
+        }
+      });
+    }
+    return route.fulfill({ status: 404, body: `Unhandled ${p}` });
+  });
+
+  await page.goto(`/chat/${conv.id}`);
+  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+  const attachBtn = page.getByRole('button', { name: 'Attach files' });
+  const sendBtn = page.getByRole('button', { name: 'Send', exact: true });
+  await expect(attachBtn).toBeVisible();
+  await expect(sendBtn).toBeDisabled();
+
+  // 1. Unsupported extension reports inline alert without staging a chip.
+  const fileInput = page.locator('input[type="file"]');
+  await fileInput.setInputFiles({
+    name: 'photo.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from('not-allowed')
+  });
+  await expect(page.getByRole('alert')).toContainText('Unsupported file type');
+  await expect(page.locator('.att-chip')).toHaveCount(0);
+
+  // 2. While an upload is in flight, chip shows Reading... and Send stays disabled.
+  const uploadGate = Promise.withResolvers<void>();
+  holdNextUpload = uploadGate;
+  await fileInput.setInputFiles({
+    name: 'sales.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('region,amount\nwest,10\neast,25\n')
+  });
+  await expect(page.locator('.att-chip')).toContainText('sales.csv');
+  await expect(page.locator('.att-chip')).toContainText('Reading...');
+  await expect(sendBtn).toBeDisabled();
+  uploadGate.resolve();
+  await expect(page.locator('.att-chip')).toContainText('30 B');
+  await expect(sendBtn).toBeEnabled();
+
+  // 3. Drag-and-drop PDF adds a second chip with plain page metadata ("1.2 MB · 8 pages").
+  await page.evaluate(() => {
+    const pane = document.querySelector('.chat-pane')!;
+    const dt = new DataTransfer();
+    dt.items.add(new File(['%PDF-1.4\nreport body'], 'q1-report.pdf', { type: 'application/pdf' }));
+    pane.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    pane.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  });
+  await expect(page.locator('.att-chip')).toHaveCount(2);
+  await expect(page.locator('.att-chip').nth(1)).toContainText('1.2 MB · 8 pages');
+
+  // 4. Clipboard paste of a file stages a third chip, while plain text paste still works untouched.
+  await page.evaluate(() => {
+    const textarea = document.querySelector('textarea[aria-label="Message"]')!;
+    const dt = new DataTransfer();
+    dt.items.add(new File(['{"ok":true}'], 'config.json', { type: 'application/json' }));
+    textarea.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+  });
+  await expect(page.locator('.att-chip')).toHaveCount(3);
+
+  // Remove the pasted JSON chip -> calls DELETE /api/attachments/{id}.
+  await page.getByRole('button', { name: 'Remove config.json' }).click();
+  await expect(page.locator('.att-chip')).toHaveCount(2);
+  expect(deletedIds).toEqual(['att-3']);
+
+  // Click a staged chip to preview extracted text inline before sending.
+  await page.locator('.att-chip-main', { hasText: 'sales.csv' }).click();
+  await expect(page.locator('.att-preview-body')).toContainText('region,amount');
+
+  // 5. Send attachment-only message (blank text) -> attaches both files, renders inside .user card.
+  await sendBtn.click();
+  await expect(page.locator('.user .att-row')).toHaveCount(2);
+  expect(sentPayloads).toEqual([{ content: '', attachment_ids: ['att-1', 'att-2'] }]);
+
+  // Open thread attachment preview and verify Copy button + dark matte hover surface.
+  const sentRow = page.locator('.user .att-row', { hasText: 'sales.csv' });
+  await sentRow.click();
+  await sentRow.hover();
+  await expect(page.locator('.user .att-preview-body')).toContainText('west,10');
+  expect(await sentRow.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(22, 22, 22)');
+
+  // 6. Manual Run on Python fence forwards conversation_id to POST /api/sandbox/run.
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect(page.locator('.output-body')).toContainText('west,10');
+  expect(sandboxPayloads).toEqual([
+    {
+      language: 'python',
+      code: 'print(open("/attachments/sales.csv").read())',
+      conversation_id: conv.id
+    }
+  ]);
+
+  // 7. Inline Edit carries existing attachments, lets user remove one and send updated text.
+  await page.getByRole('button', { name: 'Edit message' }).click();
+  await expect(page.locator('.edit-card .att-chip')).toHaveCount(2);
+  await page.locator('.edit-card').getByRole('button', { name: 'Remove q1-report.pdf' }).click();
+  await expect(page.locator('.edit-card .att-chip')).toHaveCount(1);
+  await page.getByRole('textbox', { name: 'Edit message' }).fill('Sum west only');
+  await page.locator('.edit-card').getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(page.getByText('Updated analysis.')).toBeVisible();
+  expect(editPayloads).toEqual([
+    {
+      content: 'Sum west only',
+      expected_last_message_id: 12,
+      attachment_ids: ['att-1']
+    }
+  ]);
+
+  // 8. Narrow 390x844 layout: paperclip + Think + Web + Python + Prompt stay on ONE row with zero overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('.mobile-bar')).toBeVisible();
+  await expect(attachBtn).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false);
+  const rowBoxes = await Promise.all([
+    attachBtn.boundingBox(),
+    page.getByRole('button', { name: 'Think', exact: true }).boundingBox(),
+    page.getByRole('button', { name: 'Web', exact: true }).boundingBox(),
+    page.getByRole('button', { name: 'Python', exact: true }).boundingBox(),
+    page.locator('.prompt-trigger').boundingBox()
+  ]);
+  for (const box of rowBoxes) {
+    expect(box, JSON.stringify(rowBoxes)).not.toBeNull();
+    expect(box!.x, JSON.stringify(rowBoxes)).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width, JSON.stringify(rowBoxes)).toBeLessThanOrEqual(390);
+    expect(Math.abs(box!.y - rowBoxes[0]!.y), JSON.stringify(rowBoxes)).toBeLessThanOrEqual(4);
+  }
 });

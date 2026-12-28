@@ -1,6 +1,25 @@
 //! Diesel table schemas and table relationships for the local SQLite database.
 
 diesel::table! {
+    attachments (id) {
+        id -> Text,
+        conversation_id -> Nullable<Text>,
+        message_id -> Nullable<BigInt>,
+        position -> Integer,
+        filename -> Text,
+        kind -> Text,
+        media_type -> Text,
+        size_bytes -> BigInt,
+        extracted_chars -> BigInt,
+        content_text -> Text,
+        page_count -> Nullable<Integer>,
+        truncated -> Bool,
+        created_at -> BigInt,
+        deleted_at -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
     conversations (id) {
         id -> Text,
         title -> Text,
@@ -74,11 +93,14 @@ diesel::table! {
     }
 }
 
+diesel::joinable!(attachments -> conversations (conversation_id));
+diesel::joinable!(attachments -> messages (message_id));
 diesel::joinable!(conversations -> prompt_presets (prompt_preset_id));
 diesel::joinable!(messages -> conversations (conversation_id));
 diesel::joinable!(settings -> conversations (active_conversation_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
+    attachments,
     conversations,
     local_weights,
     messages,

@@ -2,7 +2,7 @@
 //!
 //! All deletions are soft deletes stamped with `deleted_at` and excluded from active reads.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -17,11 +17,15 @@ use protocol::{
 use uuid::Uuid;
 
 use crate::{
+    attachments::{
+        attachment_row_to_summary, clone_attachment_row, load_conversation_attachment_summaries,
+        load_message_attachment_rows, load_validated_staged_rows, resolve_edit_attachment_rows,
+    },
     db::{AsyncSqliteConn, SETTINGS_ROW_ID, normalize_optional_text, now_millis},
     error::StorageError,
-    models::{ConversationRow, MessageRow, NewConversationRow, NewMessageRow},
+    models::{AttachmentRow, ConversationRow, MessageRow, NewConversationRow, NewMessageRow},
     prompt_presets::ensure_active_preset_exists,
-    schema::{conversations, messages, prompt_presets, settings},
+    schema::{attachments, conversations, messages, prompt_presets, settings},
     store::Storage,
 };
 
@@ -43,6 +47,7 @@ pub struct UserMessageEdit {
     pub weights_name: Option<String>,
     pub weight_id: Option<String>,
     pub sources: Vec<WebSource>,
+    pub attachment_ids: Option<Vec<String>>,
 }
 
 impl Storage {
@@ -470,7 +475,31 @@ impl Storage {
                 }
             };
 
-            // Insert the forked conversation and clone active messages preserving order, prompt, and metadata.
+            // Load active source attachments bound to the cloned messages in display order.
+            let source_msg_ids: Vec<i64> = source_messages.iter().map(|m| m.id).collect();
+            let mut attachments_by_msg: HashMap<i64, Vec<AttachmentRow>> = HashMap::new();
+            if !source_msg_ids.is_empty() {
+                let att_rows: Vec<AttachmentRow> = attachments::table
+                    .filter(attachments::conversation_id.eq(source_conversation_id))
+                    .filter(attachments::message_id.eq_any(&source_msg_ids))
+                    .filter(attachments::deleted_at.is_null())
+                    .order((
+                        attachments::message_id.asc(),
+                        attachments::position.asc(),
+                        attachments::id.asc(),
+                    ))
+                    .select(AttachmentRow::as_select())
+                    .load(tx)
+                    .await
+                    .map_err(StorageError::db_err("failed to load attachments to fork"))?;
+                for row in att_rows {
+                    if let Some(mid) = row.message_id {
+                        attachments_by_msg.entry(mid).or_default().push(row);
+                    }
+                }
+            }
+
+            // Insert the forked conversation and clone active messages and attachments preserving order.
             let now = now_millis();
             let next_weight_id = active_weight_id.or(source_weight_id);
             let new_conv = NewConversationRow {
@@ -497,11 +526,25 @@ impl Storage {
                     sources_json: msg.sources_json.as_deref(),
                     created_at: msg.created_at,
                 };
-                diesel::insert_into(messages::table)
+                let new_msg_id: i64 = diesel::insert_into(messages::table)
                     .values(&cloned)
-                    .execute(tx)
+                    .returning(messages::id)
+                    .get_result(tx)
                     .await
                     .map_err(StorageError::db_err("failed to clone forked message"))?;
+
+                if let Some(msg_atts) = attachments_by_msg.get(&msg.id) {
+                    for (pos, att) in msg_atts.iter().enumerate() {
+                        clone_attachment_row(
+                            tx,
+                            att,
+                            &new_id,
+                            new_msg_id,
+                            i32::try_from(pos).unwrap_or(i32::MAX),
+                        )
+                        .await?;
+                    }
+                }
             }
 
             // Return the newly inserted conversation with its freshly assigned message IDs.
@@ -551,6 +594,19 @@ impl Storage {
             .await
             .map_err(StorageError::db_err(
                 "failed to delete conversation messages",
+            ))?;
+
+            // Soft-delete all active attachments bound to this conversation with the same timestamp.
+            diesel::update(
+                attachments::table
+                    .filter(attachments::conversation_id.eq(id))
+                    .filter(attachments::deleted_at.is_null()),
+            )
+            .set(attachments::deleted_at.eq(Some(now)))
+            .execute(tx)
+            .await
+            .map_err(StorageError::db_err(
+                "failed to delete conversation attachments",
             ))?;
 
             // Clear active_conversation_id when settings currently point to the soft-deleted thread.
@@ -618,12 +674,51 @@ impl Storage {
         weight_id: Option<&str>,
         sources: &[WebSource],
     ) -> Result<StoredMessage, StorageError> {
-        // Trim user prompts while preserving generated assistant whitespace; reject blank messages.
+        self.append_message_with_attachments(
+            conversation_id,
+            role,
+            content,
+            weights_name,
+            weight_id,
+            sources,
+            &[],
+        )
+        .await
+    }
+
+    /// Appends one message with optional cited [`WebSource`] entries and staged `attachment_ids`
+    /// to active conversation `conversation_id`, binding staged attachments atomically and
+    /// auto-titling default `"New chat"` threads from user text or the first attachment filename.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::InvalidInput`] if both `content` and `attachment_ids` are empty,
+    /// if `attachment_ids` is non-empty for a non-user message, if any attachment ID is missing or
+    /// invalid, or if combined extracted text exceeds 5 MiB; [`StorageError::Conflict`] if any
+    /// requested attachment is already bound to a message; [`StorageError::NotFound`] if
+    /// `conversation_id` does not exist or is soft-deleted; or [`StorageError::Internal`] on
+    /// SQLite or serialization failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_message_with_attachments(
+        &self,
+        conversation_id: &str,
+        role: Role,
+        content: &str,
+        weights_name: Option<&str>,
+        weight_id: Option<&str>,
+        sources: &[WebSource],
+        attachment_ids: &[String],
+    ) -> Result<StoredMessage, StorageError> {
+        // Trim user prompts while preserving generated assistant whitespace; reject empty turns.
         let stored_content = match role {
             Role::User => content.trim(),
             Role::Assistant => content,
         };
-        if stored_content.trim().is_empty() {
+        if !attachment_ids.is_empty() && role != Role::User {
+            return Err(StorageError::InvalidInput(
+                "only user messages may carry file attachments".to_string(),
+            ));
+        }
+        if stored_content.trim().is_empty() && attachment_ids.is_empty() {
             return Err(StorageError::InvalidInput(
                 "message content must not be empty".to_string(),
             ));
@@ -631,7 +726,7 @@ impl Storage {
 
         let sources_json = encode_sources(sources)?;
 
-        // Wrap message insert and conversation metadata update in one atomic async Diesel transaction.
+        // Wrap attachment validation, message insert, binding, and conversation update atomically.
         let mut conn = self.conn.lock().await;
         conn.transaction(async |tx| {
             // Verify the parent conversation exists and is active, reading its title and weight_id.
@@ -644,6 +739,9 @@ impl Storage {
                 .optional()
                 .map_err(StorageError::db_err("failed to check conversation"))?
                 .ok_or_else(|| StorageError::conv_not_found(conversation_id))?;
+
+            // Load and validate staged attachments before creating the message row.
+            let staged_rows = load_validated_staged_rows(tx, attachment_ids).await?;
 
             // Insert the message row and capture its autoincrement ID via RETURNING.
             let now = now_millis();
@@ -662,9 +760,41 @@ impl Storage {
                 .await
                 .map_err(StorageError::db_err("failed to insert message"))?;
 
-            // Auto-title default "New chat" conversations from the first user prompt and refresh metadata.
+            // Bind each staged attachment to this message in requested order.
+            let mut bound_summaries = Vec::with_capacity(staged_rows.len());
+            for (pos, row) in staged_rows.iter().enumerate() {
+                let updated = diesel::update(
+                    attachments::table
+                        .filter(attachments::id.eq(&row.id))
+                        .filter(attachments::deleted_at.is_null())
+                        .filter(attachments::message_id.is_null()),
+                )
+                .set((
+                    attachments::conversation_id.eq(Some(conversation_id)),
+                    attachments::message_id.eq(Some(message_id)),
+                    attachments::position.eq(i32::try_from(pos).unwrap_or(i32::MAX)),
+                ))
+                .execute(tx)
+                .await
+                .map_err(StorageError::db_err("failed to bind attachment to message"))?;
+                if updated != 1 {
+                    return Err(StorageError::Conflict(format!(
+                        "attachment `{}` is no longer available",
+                        row.id
+                    )));
+                }
+                bound_summaries.push(attachment_row_to_summary(row)?);
+            }
+
+            // Auto-title default "New chat" conversations from text or first attachment filename.
             let next_title = if role == Role::User && current_title == DEFAULT_CONVERSATION_TITLE {
-                derive_title(stored_content)
+                if !stored_content.is_empty() {
+                    derive_title(stored_content)
+                } else if let Some(first) = bound_summaries.first() {
+                    derive_title(&first.filename)
+                } else {
+                    current_title
+                }
             } else {
                 current_title
             };
@@ -692,6 +822,7 @@ impl Storage {
                 content: stored_content.to_string(),
                 weights_name: weights_name.map(str::to_string),
                 sources: sources.to_vec(),
+                attachments: bound_summaries,
                 created_at: now,
             })
         })
@@ -821,6 +952,7 @@ impl Storage {
                 content: content.to_string(),
                 weights_name: weights_name.map(str::to_string),
                 sources: sources.to_vec(),
+                attachments: Vec::new(),
                 created_at: now,
             })
         })
@@ -855,7 +987,13 @@ impl Storage {
             ));
         }
         let trimmed_user = edit.user_content.trim();
-        if trimmed_user.is_empty() || edit.assistant_content.trim().is_empty() {
+        let has_explicit_attachments = edit
+            .attachment_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty());
+        if (trimmed_user.is_empty() && !has_explicit_attachments)
+            || edit.assistant_content.trim().is_empty()
+        {
             return Err(StorageError::InvalidInput(
                 "message content must not be empty".to_string(),
             ));
@@ -914,6 +1052,28 @@ impl Storage {
                 ));
             }
 
+            // Resolve the target turn's existing and requested attachments before soft-deleting.
+            let old_target_attachments =
+                load_message_attachment_rows(tx, &edit.conversation_id, edit.target_message_id)
+                    .await?;
+            let resolved_attachments = match edit.attachment_ids.as_deref() {
+                None => old_target_attachments.clone(),
+                Some(ids) => {
+                    resolve_edit_attachment_rows(
+                        tx,
+                        &edit.conversation_id,
+                        edit.target_message_id,
+                        ids,
+                    )
+                    .await?
+                }
+            };
+            if trimmed_user.is_empty() && resolved_attachments.is_empty() {
+                return Err(StorageError::InvalidInput(
+                    "message content must not be empty".to_string(),
+                ));
+            }
+
             // Detect whether any active message precedes the edited turn so auto-title updates only
             // trigger when editing the first message of the conversation.
             let has_earlier = messages::table
@@ -927,7 +1087,7 @@ impl Storage {
                 .map_err(StorageError::db_err("failed to check earlier messages"))?
                 .is_some();
 
-            // Soft-delete the target message and every later active message with one timestamp.
+            // Soft-delete the target message, every later active message, and their attachments.
             let now = now_millis();
             let affected = diesel::update(
                 messages::table
@@ -945,8 +1105,21 @@ impl Storage {
                 return Err(StorageError::Conflict(CONVERSATION_CHANGED_MSG.to_string()));
             }
 
-            // Insert the edited user message first, then its replacement assistant reply so
-            // autoincrement IDs preserve strict chronological order after kept turns.
+            diesel::update(
+                attachments::table
+                    .filter(attachments::conversation_id.eq(&edit.conversation_id))
+                    .filter(attachments::message_id.ge(edit.target_message_id))
+                    .filter(attachments::deleted_at.is_null()),
+            )
+            .set(attachments::deleted_at.eq(Some(now)))
+            .execute(tx)
+            .await
+            .map_err(StorageError::db_err(
+                "failed to soft-delete replaced message attachments",
+            ))?;
+
+            // Insert the edited user message first, bind or clone its attachments, then insert its
+            // replacement assistant reply so autoincrement IDs stay strictly chronological.
             let new_user = NewMessageRow {
                 conversation_id: &edit.conversation_id,
                 role: Role::User.as_str(),
@@ -955,11 +1128,43 @@ impl Storage {
                 sources_json: None,
                 created_at: now,
             };
-            diesel::insert_into(messages::table)
+            let new_user_id: i64 = diesel::insert_into(messages::table)
                 .values(&new_user)
-                .execute(tx)
+                .returning(messages::id)
+                .get_result(tx)
                 .await
                 .map_err(StorageError::db_err("failed to insert edited user message"))?;
+
+            for (pos, att) in resolved_attachments.iter().enumerate() {
+                let pos_i32 = i32::try_from(pos).unwrap_or(i32::MAX);
+                if att.message_id.is_none() {
+                    let updated = diesel::update(
+                        attachments::table
+                            .filter(attachments::id.eq(&att.id))
+                            .filter(attachments::deleted_at.is_null())
+                            .filter(attachments::message_id.is_null()),
+                    )
+                    .set((
+                        attachments::conversation_id.eq(Some(&edit.conversation_id)),
+                        attachments::message_id.eq(Some(new_user_id)),
+                        attachments::position.eq(pos_i32),
+                    ))
+                    .execute(tx)
+                    .await
+                    .map_err(StorageError::db_err(
+                        "failed to bind edited message attachment",
+                    ))?;
+                    if updated != 1 {
+                        return Err(StorageError::Conflict(format!(
+                            "attachment `{}` is no longer available",
+                            att.id
+                        )));
+                    }
+                } else {
+                    clone_attachment_row(tx, att, &edit.conversation_id, new_user_id, pos_i32)
+                        .await?;
+                }
+            }
 
             let new_assistant = NewMessageRow {
                 conversation_id: &edit.conversation_id,
@@ -978,11 +1183,27 @@ impl Storage {
                 ))?;
 
             // Keep manual custom titles intact; refresh only default or auto-derived first-turn titles.
+            let old_title_source = if !old_user_content.trim().is_empty() {
+                old_user_content.as_str()
+            } else {
+                old_target_attachments
+                    .first()
+                    .map(|att| att.filename.as_str())
+                    .unwrap_or("")
+            };
+            let new_title_source = if !trimmed_user.is_empty() {
+                trimmed_user
+            } else {
+                resolved_attachments
+                    .first()
+                    .map(|att| att.filename.as_str())
+                    .unwrap_or("")
+            };
             let next_title = if !has_earlier
                 && (current_title == DEFAULT_CONVERSATION_TITLE
-                    || current_title == derive_title(&old_user_content))
+                    || current_title == derive_title(old_title_source))
             {
-                derive_title(trimmed_user)
+                derive_title(new_title_source)
             } else {
                 current_title
             };
@@ -1119,7 +1340,14 @@ async fn load_conversation(
         .await
         .map_err(StorageError::db_err("failed to query messages"))?;
 
-    // Map persisted role strings and optional source JSON back into domain types.
+    // Load active attachment summaries in one bulk query (excluding content_text) when messages exist.
+    let mut attachments_by_msg = if rows.is_empty() {
+        HashMap::new()
+    } else {
+        load_conversation_attachment_summaries(conn, &conv.id).await?
+    };
+
+    // Map persisted role strings, optional source JSON, and attachments back into domain types.
     let messages = rows
         .into_iter()
         .map(|row| {
@@ -1132,12 +1360,14 @@ async fn load_conversation(
                 }
                 _ => Vec::new(),
             };
+            let msg_attachments = attachments_by_msg.remove(&row.id).unwrap_or_default();
             Ok(StoredMessage {
                 id: row.id,
                 role,
                 content: row.content,
                 weights_name: row.weights_name,
                 sources,
+                attachments: msg_attachments,
                 created_at: row.created_at,
             })
         })

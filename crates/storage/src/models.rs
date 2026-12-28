@@ -2,7 +2,9 @@
 
 use diesel::prelude::*;
 
-use crate::schema::{conversations, local_weights, messages, prompt_presets, settings};
+use crate::schema::{
+    attachments, conversations, local_weights, messages, prompt_presets, settings,
+};
 
 /// Database row for the singleton `settings` table (`id = 1`).
 #[derive(Debug, Clone, Queryable, Selectable, Insertable, AsChangeset)]
@@ -131,5 +133,62 @@ pub(crate) struct NewMessageRow<'a> {
     pub(crate) content: &'a str,
     pub(crate) weights_name: Option<&'a str>,
     pub(crate) sources_json: Option<&'a str>,
+    pub(crate) created_at: i64,
+}
+
+/// Full database row for the `attachments` table including extracted `content_text`.
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = attachments)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct AttachmentRow {
+    pub(crate) id: String,
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) message_id: Option<i64>,
+    pub(crate) position: i32,
+    pub(crate) filename: String,
+    pub(crate) kind: String,
+    pub(crate) media_type: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) extracted_chars: i64,
+    pub(crate) content_text: String,
+    pub(crate) page_count: Option<i32>,
+    pub(crate) truncated: bool,
+    pub(crate) created_at: i64,
+}
+
+/// Summary-only database projection for `attachments` excluding `content_text` so conversation
+/// loads stay fast and lightweight.
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = attachments)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub(crate) struct AttachmentSummaryRow {
+    pub(crate) id: String,
+    pub(crate) message_id: Option<i64>,
+    pub(crate) filename: String,
+    pub(crate) kind: String,
+    pub(crate) media_type: String,
+    pub(crate) size_bytes: i64,
+    pub(crate) extracted_chars: i64,
+    pub(crate) page_count: Option<i32>,
+    pub(crate) truncated: bool,
+    pub(crate) created_at: i64,
+}
+
+/// Insertable payload for creating a staged or cloned row in `attachments`.
+#[derive(Debug, Insertable)]
+#[diesel(table_name = attachments)]
+pub(crate) struct NewAttachmentRow<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) conversation_id: Option<&'a str>,
+    pub(crate) message_id: Option<i64>,
+    pub(crate) position: i32,
+    pub(crate) filename: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) media_type: &'a str,
+    pub(crate) size_bytes: i64,
+    pub(crate) extracted_chars: i64,
+    pub(crate) content_text: &'a str,
+    pub(crate) page_count: Option<i32>,
+    pub(crate) truncated: bool,
     pub(crate) created_at: i64,
 }

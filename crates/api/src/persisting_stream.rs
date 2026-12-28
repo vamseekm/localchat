@@ -31,6 +31,7 @@ pub(crate) enum PersistTarget {
         target_message_id: i64,
         expected_last_message_id: i64,
         user_content: String,
+        attachment_ids: Option<Vec<String>>,
     },
 }
 
@@ -127,6 +128,7 @@ impl PersistingStream {
                 target_message_id,
                 expected_last_message_id,
                 user_content,
+                attachment_ids,
             } => Box::pin(
                 self.storage
                     .spawn_replace_from_user_message(UserMessageEdit {
@@ -138,6 +140,7 @@ impl PersistingStream {
                         weights_name: Some(self.weights_name.clone()),
                         weight_id: self.weight_id.clone(),
                         sources,
+                        attachment_ids: attachment_ids.clone(),
                     })
                     .map(|res| res.map(|_| ())),
             ),

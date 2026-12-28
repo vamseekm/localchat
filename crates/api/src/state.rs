@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures::Stream;
 use inference::{ActivityGuard, InferenceEngine, WeightsTarget};
 use protocol::{ChatMessage, EngineStatus, GenerationParams, StreamEvent, WeightsResponse};
-use sandbox::SandboxRunner;
+use sandbox::{SandboxFile, SandboxRunner};
 use storage::Storage;
 use tools::ToolRegistry;
 use weights::{WeightError, WeightStore};
@@ -100,6 +100,7 @@ impl AppState {
         messages: Vec<ChatMessage>,
         params: GenerationParams,
         enable_web_search: bool,
+        sandbox_files: Vec<SandboxFile>,
         guard: ActivityGuard,
     ) -> Result<ChatEventStream, String> {
         let initial_rx: ChatEventStream =
@@ -120,6 +121,7 @@ impl AppState {
             initial_rx,
             messages,
             params,
+            sandbox_files,
         );
         Ok(Box::pin(GuardedStream {
             inner,

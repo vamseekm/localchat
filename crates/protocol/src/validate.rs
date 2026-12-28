@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::{
+    attachments::ATTACHMENT_MAX_FILES_PER_MESSAGE,
     sandbox::{SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS, SANDBOX_MIN_TIMEOUT_MS},
     storage::{
         CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN,
@@ -326,4 +327,76 @@ pub(crate) fn optional_sandbox_timeout(value: &Option<u64>, _context: &()) -> ga
         ));
     }
     Ok(())
+}
+
+/// Validates a list of attachment IDs on a message, enforcing at most
+/// [`ATTACHMENT_MAX_FILES_PER_MESSAGE`] unique non-blank trimmed identifiers.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `ids` exceeds the per-message file cap, contains a blank or
+/// untrimmed ID, or includes duplicate IDs.
+pub(crate) fn attachment_ids(ids: &[String], _context: &()) -> garde::Result {
+    if ids.len() > ATTACHMENT_MAX_FILES_PER_MESSAGE {
+        return Err(garde::Error::new(
+            "at most 5 files may be attached per message",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || trimmed != id {
+            return Err(garde::Error::new("attachment id must not be blank"));
+        }
+        if !seen.insert(trimmed) {
+            return Err(garde::Error::new("duplicate attachment id"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an optional list of attachment IDs on message edits when present.
+///
+/// # Errors
+/// Propagates any [`garde::Error`] from [`attachment_ids`] when `ids` is `Some`.
+pub(crate) fn optional_attachment_ids(ids: &Option<Vec<String>>, context: &()) -> garde::Result {
+    if let Some(ids) = ids {
+        attachment_ids(ids, context)?;
+    }
+    Ok(())
+}
+
+/// Requires either non-blank message `content` or at least one attachment ID.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `content` is blank and `attachment_ids` is empty.
+pub(crate) fn message_content_or_attachments(
+    attachment_ids: &[String],
+) -> impl FnOnce(&str, &()) -> garde::Result + '_ {
+    move |content, _context| {
+        if content.trim().is_empty() && attachment_ids.is_empty() {
+            return Err(garde::Error::new(
+                "must provide a message or at least one attachment",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validates edited message `content` alongside optional `attachment_ids`: requires non-blank
+/// `content` unless `attachment_ids` explicitly supplies at least one attachment.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `content` is blank and `attachment_ids` is `None` or empty.
+pub(crate) fn edit_content_or_attachments(
+    attachment_ids: &Option<Vec<String>>,
+) -> impl FnOnce(&str, &()) -> garde::Result + '_ {
+    move |content, _context| {
+        let has_attachments = attachment_ids.as_ref().is_some_and(|ids| !ids.is_empty());
+        if content.trim().is_empty() && !has_attachments {
+            return Err(garde::Error::new(
+                "must provide a message or at least one attachment",
+            ));
+        }
+        Ok(())
+    }
 }

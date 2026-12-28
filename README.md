@@ -9,7 +9,8 @@ Use `localchat` for everyday writing, trip and meal planning, private notes, ver
 ## Features
 
 - **Single-binary offline GGUF chat**: Embedded SvelteKit web interface compiled directly into one Rust executable with in-process `llama.cpp` inference, Apple Silicon Metal GPU acceleration on macOS, configurable context length (`4K` to `128K`), max output token limits, KV cache quantization (`FP16`, `Q8_0`, `Q4_0`) with Flash Attention, and graceful long-chat sliding-window trimming without altering saved history.
-- **Full conversation control**: Toggle `Think` for collapsible reasoning sections, edit any past user prompt inline to branch from an earlier point, fork a conversation from any message, or regenerate the latest reply in one click.
+- **Local file attachments**: Attach up to 5 local code, plain text, Markdown, JSON, CSV, or PDF files per message using the composer paperclip button, drag-and-drop, or clipboard paste. Files are validated and extracted locally (`2 MB` for text/data, `10 MB` and `200` pages for PDF), stored in SQLite, previewable inline, and exposed read-only under `/attachments/` for data analysis in the embedded Python sandbox.
+- **Full conversation control**: Toggle `Think` for collapsible reasoning sections, edit any past user prompt inline (including keeping, removing, or adding attachments) to branch from an earlier point, fork a conversation from any message, or regenerate the latest reply in one click.
 - **Model-agnostic chat and tool calling**: Renders Jinja chat templates directly from GGUF metadata for native thinking mode and tool calling across open-weights model families.
 
 ### On-demand web search with citations
@@ -20,7 +21,7 @@ Toggle `Web` in the composer when a question needs current facts. `localchat` se
 
 ### Embedded Python sandbox for verified math and code
 
-Toggle `Python` for automatic `run_python` execution, or click **Run** on any Python code block in a reply. Code executes inside a pure-Rust `monty` VM with no external Python install and no access to your host files or network, so budgets, compound interest, and quick scripts return verified numbers.
+Toggle `Python` for automatic `run_python` execution, or click **Run** on any Python code block in a reply. Code executes inside a pure-Rust `monty` VM with no external Python install and no access to your host files or network (attached data files such as CSV and JSON are exposed read-only under `/attachments/`), so budgets, data summaries, and quick scripts return verified numbers.
 
 ![localchat chat showing the embedded Python sandbox expanded with a compound savings calculation, exact printed output, and a plain-English summary](docs/localchat-python-sandbox.png)
 
@@ -109,7 +110,7 @@ No. `localchat` compiles `llama.cpp` directly into a single Rust binary with an 
 Yes. Once you download or link local GGUF weights, chat inference, thinking mode, prompt presets, and the embedded Python sandbox all run locally with no network access. Network calls happen only when you browse or download weights from Hugging Face or turn on `Web` search.
 
 **Does the Python sandbox need a local Python install or access my files?**
-No. Python snippets run inside an embedded pure-Rust `monty` VM with strict time and resource limits and no access to your host filesystem or network.
+No. Python snippets run inside an embedded pure-Rust `monty` VM with strict time and resource limits, no network access, and no host filesystem access. Only data files you explicitly attach to the active conversation are mounted read-only in memory under `/attachments/`.
 
 **Where are conversations and downloaded weights stored?**
 Conversations, drafts, prompt presets, and settings are stored in a single local SQLite database (`localchat.db`) inside your app data folder (configurable with `--data-dir` or `LOCALCHAT_DATA_DIR`). Downloaded GGUF weights reuse your standard Hugging Face cache (`HF_HUB_CACHE` / `HF_HOME`), and linked local `.gguf` files stay in place on disk without copying or deletion on unlink.

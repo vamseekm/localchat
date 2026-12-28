@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/protocol",
+    "crates/attachments",
     "crates/storage",
     "crates/weights",
     "crates/inference",
@@ -11,6 +12,7 @@ members = [
     "crates/api",
     "crates/backend",
     "tests/protocol",
+    "tests/attachments",
     "tests/storage",
     "tests/weights",
     "tests/inference",

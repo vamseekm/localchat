@@ -50,7 +50,13 @@ pub(crate) async fn handle(
         return single_error_sse(message);
     }
 
-    match state.start_chat_stream(req.messages, params, enable_web_search, turn_guard) {
+    match state.start_chat_stream(
+        req.messages,
+        params,
+        enable_web_search,
+        Vec::new(),
+        turn_guard,
+    ) {
         Ok(rx) => sse_response(rx.map(|event| Ok::<Event, Infallible>(to_axum_event(&event)))),
         Err(message) => single_error_sse(message),
     }

@@ -224,3 +224,44 @@ test('Delete follows the selected conversation state', async ({ page, request })
     await page.unrouteAll({ behavior: 'wait' });
   }
 });
+
+test('Attached file persists across reload and soft-deletes with its conversation', async ({ page, request }) => {
+  const createResp = await request.post('/api/conversations', { data: {} });
+  expect(createResp.ok()).toBe(true);
+  const convId: string = (await createResp.json()).id;
+
+  await page.goto('/chat/' + convId);
+  await expect(page.getByRole('textbox', { name: 'Message' })).toBeFocused();
+
+  const fileInput = page.locator('input[type="file"]');
+  await fileInput.setInputFiles({
+    name: 'metrics.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('metric,value\nlatency_ms,42\n')
+  });
+
+  const chip = page.locator('.att-chip');
+  await expect(chip).toContainText('metrics.csv');
+  await expect(chip).toContainText('27 B');
+
+  const send = page.getByRole('button', { name: 'Send', exact: true });
+  await expect(send).toBeEnabled();
+  await send.click();
+
+  await expect(page.locator('.user .att-row')).toContainText('metrics.csv');
+
+  // Reloading from SQLite restores the attachment row, auto-title, and extracted preview text.
+  await page.reload();
+  const row = page.locator('.user .att-row', { hasText: 'metrics.csv' });
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect(page.locator('.user .att-preview-body')).toContainText('latency_ms,42');
+
+  // Fetch bound attachment ID, then delete conversation and verify soft-delete cascade.
+  const conv = await (await request.get('/api/conversations/' + convId)).json();
+  expect(conv.title).toBe('metrics.csv');
+  const attId: string = conv.messages[0].attachments[0].id;
+  expect((await request.get('/api/attachments/' + attId)).status()).toBe(200);
+  expect((await request.delete('/api/conversations/' + convId)).status()).toBe(204);
+  expect((await request.get('/api/attachments/' + attId)).status()).toBe(404);
+});

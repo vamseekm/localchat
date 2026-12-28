@@ -1,12 +1,15 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     routing::{delete, get, patch, post},
 };
 use inference::{InferenceEngine, LlamaCppEngine};
+use protocol::ATTACHMENT_MAX_PDF_UPLOAD_BYTES;
 use sandbox::{MontySandbox, SandboxRunner};
 use storage::Storage;
 use tools::ToolRegistry;
@@ -82,8 +85,19 @@ impl ApiServer {
         let restore_state = Arc::clone(&state);
 
         // Wire all `/api/*` routes against the shared application state.
+        let attachment_body_limit = ATTACHMENT_MAX_PDF_UPLOAD_BYTES + 64 * 1024;
         let router = Router::new()
             .route("/api/health", get(api::health::get::handle))
+            .route(
+                "/api/attachments",
+                post(api::attachments::post::handle)
+                    .layer(DefaultBodyLimit::max(attachment_body_limit)),
+            )
+            .route(
+                "/api/attachments/{id}",
+                get(api::attachments::_id::get::handle)
+                    .delete(api::attachments::_id::delete::handle),
+            )
             .route("/api/chat", post(api::chat::post::handle))
             .route("/api/sandbox/run", post(api::sandbox::run::post::handle))
             .route("/api/weights", get(api::weights::get::handle))
@@ -176,9 +190,10 @@ impl ApiServer {
             )
             .with_state(state);
 
-        // Return the background startup restore task so callers can bind HTTP before auto-resuming
-        // persisted downloads and loading the last active weights.
+        // Return the background startup restore task so callers can bind HTTP before cleaning up
+        // expired staged drafts, auto-resuming persisted downloads, and loading active weights.
         let restore: StartupTask = Box::pin(async move {
+            cleanup_expired_staged_attachments(&restore_state).await;
             restore_state.weights.resume_queued_downloads();
             restore_saved_weights(restore_state).await;
         });
@@ -199,6 +214,20 @@ async fn resolve_storage(config: &ApiConfig) -> Result<Arc<Storage>, String> {
         StorageSource::InMemory => Storage::in_memory().await,
     };
     storage.map(Arc::new).map_err(|err| err.to_string())
+}
+
+/// Soft-deletes unattached staged file drafts older than 24 hours on startup.
+async fn cleanup_expired_staged_attachments(state: &AppState) {
+    const STAGED_ATTACHMENT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let cutoff_ms = now_ms.saturating_sub(STAGED_ATTACHMENT_TTL_MS);
+    let _ = state
+        .storage
+        .cleanup_expired_staged_attachments(cutoff_ms)
+        .await;
 }
 
 /// Configures the persisted idle auto-unload timeout and auto-loads the saved `active_weight_id`

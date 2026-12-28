@@ -8,6 +8,20 @@
     closeNarrowDrawer,
     type ShellSlots
   } from '$lib/shared/shell';
+  import { copyText } from '$lib/shared/clipboard';
+  import {
+    ACCEPT_ATTACHMENTS,
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    deleteStagedAttachment,
+    formatAttachmentBytes,
+    formatAttachmentMeta,
+    getAttachmentDetail,
+    uploadAttachment,
+    validateClientFile,
+    type AttachmentDetail,
+    type AttachmentKind,
+    type AttachmentSummary
+  } from '$lib/chat/attachments.js';
   import { formatContextNotice, readReply, type ContextUsage } from '$lib/chat/protocol.js';
   import {
     conversationPromptBody,
@@ -29,9 +43,13 @@
     role: 'user' | 'assistant';
     content: string;
     sources?: WebSource[];
+    attachments?: AttachmentSummary[];
     hitOutputLimit?: boolean;
     outputTokens?: number;
   };
+  type StagedAttachment =
+    | { key: string; status: 'uploading'; filename: string; sizeBytes: number; controller: AbortController }
+    | { key: string; status: 'ready'; summary: AttachmentSummary };
   type Conversation = Summary & {
     prompt_preset_id?: string | null;
     system_prompt?: string | null;
@@ -81,10 +99,22 @@
   let savingPrompt = $state(false);
   let editingIndex = $state<number | null>(null);
   let editDraft = $state('');
+  let stagedAttachments = $state<StagedAttachment[]>([]);
+  let editAttachments = $state<StagedAttachment[]>([]);
+  let editOriginalAttachmentIds = $state<string[]>([]);
+  let composerPreviewId = $state<string | null>(null);
+  let editPreviewId = $state<string | null>(null);
+  let threadOpenPreviews = $state<Record<string, boolean>>({});
+  let attachmentDetails = $state<Record<string, AttachmentDetail>>({});
+  let loadingPreviews = $state<Record<string, boolean>>({});
+  let copiedAttachmentId = $state('');
+  let dragDepth = $state(0);
+  let uploadTarget = $state<'composer' | 'edit'>('composer');
 
   let prompt = $state<HTMLTextAreaElement>();
   let customPromptInput = $state<HTMLTextAreaElement>();
   let editTextarea = $state<HTMLTextAreaElement>();
+  let fileInput = $state<HTMLInputElement>();
   let thread = $state<HTMLElement>();
   let renameInput = $state<HTMLInputElement>();
   let weightsMenuRef = $state<HTMLElement>();
@@ -94,6 +124,8 @@
   let creation: { action: 'new' | 'send'; key: string } | undefined;
   let pendingFork: { sourceId: string; messageId: number; key: string } | undefined;
   let pendingForkDraft: { id: string; content: string } | undefined;
+  let copyAttachmentTimer: ReturnType<typeof setTimeout> | undefined;
+  let uploadSeq = 0;
 
   let canChangeConversation = $derived(phase === 'idle' || phase === 'streaming');
   let activeTitle = $derived(rows.find(row => row.id === id)?.title ?? 'New chat');
@@ -143,6 +175,47 @@
       phase === 'failed' ||
       phase === 'saving'
   );
+  let composerUploading = $derived(stagedAttachments.some(item => item.status === 'uploading'));
+  let composerReadyAttachments = $derived(
+    stagedAttachments
+      .filter((item): item is Extract<StagedAttachment, { status: 'ready' }> => item.status === 'ready')
+      .map(item => item.summary)
+  );
+  let editUploading = $derived(editAttachments.some(item => item.status === 'uploading'));
+  let editReadyAttachments = $derived(
+    editAttachments
+      .filter((item): item is Extract<StagedAttachment, { status: 'ready' }> => item.status === 'ready')
+      .map(item => item.summary)
+  );
+  let attachDisabled = $derived(
+    phase === 'loading' ||
+      phase === 'failed' ||
+      phase === 'preparing' ||
+      phase === 'saving' ||
+      stagedAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE
+  );
+  let editAttachDisabled = $derived(
+    phase !== 'idle' || editAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE
+  );
+  let canSend = $derived(
+    (Boolean(draft.trim()) || composerReadyAttachments.length > 0) &&
+      !composerUploading &&
+      phase === 'idle' &&
+      !savingThink &&
+      !savingWebSearch &&
+      !savingAuto &&
+      !savingPrompt
+  );
+  let canSendEdit = $derived(
+    (Boolean(editDraft.trim()) || editReadyAttachments.length > 0) &&
+      !editUploading &&
+      phase === 'idle' &&
+      !savingThink &&
+      !savingWebSearch &&
+      !savingAuto &&
+      !savingPrompt
+  );
+  let draggingFiles = $derived(dragDepth > 0);
 
   $effect(() => {
     shell.railBody = railBody;
@@ -151,6 +224,7 @@
   });
 
   onDestroy(() => {
+    clearTimeout(copyAttachmentTimer);
     shell.railBody = null;
     shell.mobileAction = null;
     shell.mobileTitle = '';
@@ -200,11 +274,32 @@
     });
   }
 
+  /** Abort in-flight uploads and soft-delete abandoned unstaged drafts outside `keepIds`. */
+  function discardUnstaged(list: StagedAttachment[], keepIds: readonly string[] = []) {
+    for (const item of list) {
+      if (item.status === 'uploading') {
+        item.controller.abort();
+      } else if (!keepIds.includes(item.summary.id)) {
+        void deleteStagedAttachment(item.summary.id).catch(() => {});
+      }
+    }
+  }
+
   /** Cancel old callbacks before loading another route. */
   function leave() {
     session.abort();
     stream?.abort();
     stream = undefined;
+    discardUnstaged(stagedAttachments);
+    discardUnstaged(editAttachments, editOriginalAttachmentIds);
+    stagedAttachments = [];
+    editAttachments = [];
+    editOriginalAttachmentIds = [];
+    composerPreviewId = null;
+    editPreviewId = null;
+    threadOpenPreviews = {};
+    loadingPreviews = {};
+    dragDepth = 0;
     weightsMenuOpen = false;
     promptMenuOpen = false;
     customPromptOpen = false;
@@ -466,6 +561,193 @@
     }
   }
 
+  /** Open the hidden file picker for either the main composer or the active inline edit card. */
+  function openFilePicker(target: 'composer' | 'edit') {
+    if (target === 'composer' ? attachDisabled : editAttachDisabled) return;
+    uploadTarget = target;
+    fileInput?.click();
+  }
+
+  /** Validate and upload selected, dropped, or pasted files into the composer or edit tray. */
+  function enqueueFiles(files: FileList | File[], target: 'composer' | 'edit') {
+    const incoming = Array.from(files);
+    if (!incoming.length) return;
+    const { signal: sessionSignal } = session;
+    let firstError = '';
+    const getList = () => (target === 'composer' ? stagedAttachments : editAttachments);
+    const setList = (next: StagedAttachment[]) => {
+      if (target === 'composer') stagedAttachments = next;
+      else editAttachments = next;
+    };
+
+    for (const file of incoming) {
+      const current = getList();
+      const validationError = validateClientFile(file, current.length);
+      if (validationError) {
+        if (!firstError) firstError = validationError;
+        continue;
+      }
+
+      const key = `upload-${++uploadSeq}`;
+      const controller = new AbortController();
+      setList([
+        ...current,
+        { key, status: 'uploading', filename: file.name, sizeBytes: file.size, controller }
+      ]);
+
+      void uploadAttachment(file, controller.signal)
+        .then(summary => {
+          if (controller.signal.aborted || sessionSignal.aborted) {
+            void deleteStagedAttachment(summary.id).catch(() => {});
+            return;
+          }
+          const latest = getList();
+          const idx = latest.findIndex(item => item.key === key);
+          if (idx === -1) {
+            void deleteStagedAttachment(summary.id).catch(() => {});
+            return;
+          }
+          const updated = latest.slice();
+          updated[idx] = { key: summary.id, status: 'ready', summary };
+          setList(updated);
+        })
+        .catch(err => {
+          if (controller.signal.aborted || sessionSignal.aborted) return;
+          setList(getList().filter(item => item.key !== key));
+          error = err instanceof HttpError ? err.message : String(err);
+        });
+    }
+
+    if (firstError) error = firstError;
+    else error = '';
+  }
+
+  /** Handle files picked from the hidden `<input type="file">` control. */
+  function handleFileInputChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    if (input.files?.length) {
+      enqueueFiles(input.files, uploadTarget);
+    }
+    input.value = '';
+  }
+
+  /** Remove an uploading or ready attachment chip from the composer or inline edit tray. */
+  function removeAttachment(key: string, target: 'composer' | 'edit') {
+    const list = target === 'composer' ? stagedAttachments : editAttachments;
+    const item = list.find(entry => entry.key === key);
+    if (!item) return;
+
+    if (item.status === 'uploading') {
+      item.controller.abort();
+    } else {
+      const attId = item.summary.id;
+      if (target === 'composer' && composerPreviewId === attId) composerPreviewId = null;
+      if (target === 'edit' && editPreviewId === attId) editPreviewId = null;
+      const isOriginalBound =
+        target === 'edit' && editOriginalAttachmentIds.includes(attId);
+      if (!isOriginalBound) {
+        void deleteStagedAttachment(attId).catch(() => {});
+      }
+    }
+
+    const next = list.filter(entry => entry.key !== key);
+    if (target === 'composer') stagedAttachments = next;
+    else editAttachments = next;
+  }
+
+  /** Fetch and toggle an inline read-only text preview for a composer, edit, or thread attachment. */
+  async function toggleAttachmentPreview(
+    summary: AttachmentSummary,
+    scope: 'composer' | 'edit' | 'thread'
+  ) {
+    const attId = summary.id;
+    let opening = false;
+    if (scope === 'composer') {
+      opening = composerPreviewId !== attId;
+      composerPreviewId = opening ? attId : null;
+    } else if (scope === 'edit') {
+      opening = editPreviewId !== attId;
+      editPreviewId = opening ? attId : null;
+    } else {
+      opening = !threadOpenPreviews[attId];
+      threadOpenPreviews[attId] = opening;
+    }
+
+    if (!opening || attachmentDetails[attId] || loadingPreviews[attId]) return;
+    const { signal } = session;
+    loadingPreviews[attId] = true;
+    try {
+      const detail = await getAttachmentDetail(attId, signal);
+      if (!signal.aborted) attachmentDetails[attId] = detail;
+    } catch (e) {
+      if (!signal.aborted) error = e instanceof HttpError ? e.message : String(e);
+    } finally {
+      if (!signal.aborted) delete loadingPreviews[attId];
+    }
+  }
+
+  /** Copy extracted attachment text from an open read-only preview panel. */
+  async function copyAttachmentText(attId: string, text: string) {
+    if (!(await copyText(text))) return;
+    copiedAttachmentId = attId;
+    clearTimeout(copyAttachmentTimer);
+    copyAttachmentTimer = setTimeout(() => { copiedAttachmentId = ''; }, 1500);
+  }
+
+  /** Return true when a drag event carries local files from the OS. */
+  function hasDraggedFiles(event: DragEvent) {
+    const types = event.dataTransfer?.types;
+    return Boolean(types && Array.from(types).includes('Files'));
+  }
+
+  function handleDragEnter(event: DragEvent) {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+  }
+
+  function handleDragOver(event: DragEvent) {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  }
+
+  function handleDragLeave(event: DragEvent) {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+  }
+
+  function handleDrop(event: DragEvent) {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth = 0;
+    const files = event.dataTransfer?.files;
+    if (files?.length) {
+      enqueueFiles(files, editingIndex !== null ? 'edit' : 'composer');
+    }
+  }
+
+  /** Intercept clipboard pastes containing local files while leaving plain text paste untouched. */
+  function handlePaste(event: ClipboardEvent, target: 'composer' | 'edit') {
+    const data = event.clipboardData;
+    if (!data) return;
+    let files: File[] = [];
+    if (data.files?.length) {
+      files = Array.from(data.files);
+    } else if (data.items?.length) {
+      for (const item of Array.from(data.items)) {
+        if (item.kind === 'file') {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+    }
+    if (!files.length) return;
+    event.preventDefault();
+    enqueueFiles(files, target);
+  }
+
   /** Create, rename, or delete a thread and restore the corresponding route. */
   async function change(action: 'new' | 'rename' | 'delete', targetId = id) {
     if (!canChangeConversation) return;
@@ -617,8 +899,13 @@
     if (phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt) return;
     const target = messages[index];
     if (!target || target.role !== 'user' || target.id === undefined) return;
+    discardUnstaged(editAttachments, editOriginalAttachmentIds);
+    const existing = target.attachments ?? [];
     editingIndex = index;
     editDraft = target.content;
+    editAttachments = existing.map(summary => ({ key: summary.id, status: 'ready', summary }));
+    editOriginalAttachmentIds = existing.map(summary => summary.id);
+    editPreviewId = null;
     error = '';
     await focusEditTextarea();
   }
@@ -626,8 +913,12 @@
   /** Close the inline edit card without changing history and return focus to the composer. */
   function cancelEdit() {
     if (phase === 'preparing') return;
+    discardUnstaged(editAttachments, editOriginalAttachmentIds);
     editingIndex = null;
     editDraft = '';
+    editAttachments = [];
+    editOriginalAttachmentIds = [];
+    editPreviewId = null;
     prompt?.focus();
   }
 
@@ -692,6 +983,7 @@
       }
       for (let idx = start; idx < messages.length; idx++) {
         messages[idx].id = detail.messages[idx].id;
+        messages[idx].attachments = detail.messages[idx].attachments;
       }
     } catch {
       // Leave ids unset when syncing fails so later actions stay safely gated or fall back cleanly.
@@ -701,7 +993,19 @@
   /** Show the user turn immediately and accept tokens only for this session. */
   async function send() {
     const content = draft.trim();
-    if (!content || phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt) return;
+    const outgoingAttachments = composerReadyAttachments.slice();
+    const outgoingIds = outgoingAttachments.map(att => att.id);
+    if (
+      (!content && !outgoingIds.length) ||
+      composerUploading ||
+      phase !== 'idle' ||
+      savingThink ||
+      savingWebSearch ||
+      savingAuto ||
+      savingPrompt
+    ) {
+      return;
+    }
     const { signal } = session;
     const reply = new AbortController();
     const previousLastId = messages.at(-1)?.id;
@@ -726,15 +1030,26 @@
       }
       await select(id, reply.signal, 'send');
       if (reply.signal.aborted) return;
-      // Commit the draft to the visible thread only when dispatch starts.
+      // Commit the draft and staged attachments to the visible thread only when dispatch starts.
       phase = 'streaming';
       draft = '';
-      messages.push({ role: 'user', content }, { role: 'assistant', content: '', sources: [] });
+      stagedAttachments = [];
+      composerPreviewId = null;
+      messages.push(
+        {
+          role: 'user',
+          content,
+          ...(outgoingAttachments.length ? { attachments: outgoingAttachments } : {})
+        },
+        { role: 'assistant', content: '', sources: [] }
+      );
       const targetIndex = messages.length - 1;
       void scrollDown();
+      const body: { content: string; attachment_ids?: string[] } = { content };
+      if (outgoingIds.length) body.attachment_ids = outgoingIds;
       const response = await fetch(path() + '/messages', {
         method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-        body: JSON.stringify({ content }), signal: reply.signal
+        body: JSON.stringify(body), signal: reply.signal
       });
       await streamInto(response, targetIndex, reply.signal, signal);
     } catch (e) { if (!reply.signal.aborted && !signal.aborted) error = String(e); }
@@ -827,8 +1142,13 @@
   async function editAndResend(targetIndex: number) {
     const editedText = editDraft.trim();
     const target = messages[targetIndex];
+    const nextEditAttachments = editReadyAttachments.slice();
+    const nextEditIds = nextEditAttachments.map(att => att.id);
+    const prevOriginalIds = editOriginalAttachmentIds.slice();
+    const sendAttachmentIds = prevOriginalIds.length > 0 || nextEditIds.length > 0;
     if (
-      !editedText ||
+      (!editedText && !nextEditIds.length) ||
+      editUploading ||
       phase !== 'idle' ||
       savingThink ||
       savingWebSearch ||
@@ -864,15 +1184,27 @@
       replaced = true;
       editingIndex = null;
       editDraft = '';
+      editAttachments = [];
+      editOriginalAttachmentIds = [];
+      editPreviewId = null;
       messages = [
         ...previousMessages.slice(0, targetIndex),
-        { role: 'user', content: editedText },
+        {
+          role: 'user',
+          content: editedText,
+          ...(nextEditAttachments.length ? { attachments: nextEditAttachments } : {})
+        },
         { role: 'assistant', content: '', sources: [] }
       ];
       const assistantIndex = messages.length - 1;
       void scrollDown();
-      const body: { content: string; expected_last_message_id?: number } = { content: editedText };
+      const body: {
+        content: string;
+        expected_last_message_id?: number;
+        attachment_ids?: string[];
+      } = { content: editedText };
       if (previousLastId !== undefined) body.expected_last_message_id = previousLastId;
+      if (sendAttachmentIds) body.attachment_ids = nextEditIds;
       const response = await fetch(
         `${path()}/messages/${encodeURIComponent(String(target.id))}/edit`,
         {
@@ -892,11 +1224,17 @@
         if (replaced) {
           const hadTokens = Boolean(messages.at(-1)?.content.trim());
           if (!hadTokens) {
-            // Preserve prior messages and reopen the inline editor with the draft on pre-token stop or error.
+            // Preserve prior messages and reopen the inline editor with the draft and attachments on pre-token stop or error.
             messages = previousMessages;
             contextUsage = previousContextUsage;
             editingIndex = targetIndex;
             editDraft = editedText;
+            editAttachments = nextEditAttachments.map(summary => ({
+              key: summary.id,
+              status: 'ready',
+              summary
+            }));
+            editOriginalAttachmentIds = prevOriginalIds;
             reopenEditor = true;
           } else {
             try { await refresh(signal); } catch (e) { if (!signal.aborted) error = String(e); }
@@ -965,6 +1303,119 @@
     <path d="M5 5v6" />
     <path d="M11 5v1.5A2.5 2.5 0 0 1 8.5 9H5" />
   </svg>
+{/snippet}
+
+{#snippet attachIcon()}
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M11.6 5.4 6.5 10.5a1.8 1.8 0 0 1-2.55-2.55l5.4-5.4a3.1 3.1 0 0 1 4.4 4.4l-5.7 5.7a4.35 4.35 0 0 1-6.15-6.15l5.1-5.1" />
+  </svg>
+{/snippet}
+
+{#snippet fileIcon(kind?: AttachmentKind)}
+  {#if kind === 'csv'}
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <rect x="2.25" y="2.5" width="11.5" height="11" rx="1.6" />
+      <path d="M2.25 6.25h11.5M6.25 6.25v7.25M10.25 6.25v7.25" />
+    </svg>
+  {:else if kind === 'code' || kind === 'json'}
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M5.5 4.5 2.5 8l3 3.5M10.5 4.5 13.5 8l-3 3.5M8.8 3.5 7.2 12.5" />
+    </svg>
+  {:else}
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M4 2.25h5.2L12.5 5.5v8.25H4a1.25 1.25 0 0 1-1.25-1.25v-9A1.25 1.25 0 0 1 4 2.25Z" />
+      <path d="M9 2.25V5.75h3.5M5.5 8.5h5M5.5 11h3.5" />
+    </svg>
+  {/if}
+{/snippet}
+
+{#snippet attachmentPreviewPanel(summary: AttachmentSummary, onClose?: () => void)}
+  {@const detail = attachmentDetails[summary.id]}
+  {@const loading = Boolean(loadingPreviews[summary.id])}
+  {@const isMono = summary.kind === 'code' || summary.kind === 'csv' || summary.kind === 'json'}
+  <div class="att-preview" role="region" aria-label={`Preview of ${summary.filename}`}>
+    <div class="att-preview-head" class:compact={!onClose}>
+      {#if onClose}
+        <span class="att-preview-title">
+          <span class="att-preview-name">{summary.filename}</span>
+          <span class="att-meta">{formatAttachmentMeta(summary)}</span>
+        </span>
+      {/if}
+      <div class="att-preview-actions">
+        {#if detail}
+          <button
+            type="button"
+            class="copy-btn"
+            onclick={() => void copyAttachmentText(summary.id, detail.content_text)}
+          >
+            {copiedAttachmentId === summary.id ? 'Copied' : 'Copy'}
+          </button>
+        {/if}
+        {#if onClose}
+          <button type="button" class="copy-btn" onclick={onClose}>Close</button>
+        {/if}
+      </div>
+    </div>
+    {#if loading && !detail}
+      <div class="att-preview-status">Reading...</div>
+    {:else if detail}
+      <pre class="att-preview-body" class:mono={isMono}>{detail.content_text}</pre>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet stagedTray(items: StagedAttachment[], target: 'composer' | 'edit')}
+  {@const openPreviewId = target === 'composer' ? composerPreviewId : editPreviewId}
+  {@const openSummary = openPreviewId
+    ? items.find(
+        (item): item is Extract<StagedAttachment, { status: 'ready' }> =>
+          item.status === 'ready' && item.summary.id === openPreviewId
+      )?.summary
+    : undefined}
+  {#if items.length > 0}
+    <div class="attachment-tray" role="list" aria-label="Attached files">
+      {#each items as item (item.key)}
+        <div class="att-chip" role="listitem" class:uploading={item.status === 'uploading'}>
+          {#if item.status === 'uploading'}
+            <span class="att-chip-main static">
+              <i class="live"></i>
+              <span class="att-name" title={item.filename}>{item.filename}</span>
+              <span class="att-meta">Reading...</span>
+            </span>
+          {:else}
+            <button
+              type="button"
+              class="att-chip-main"
+              class:active={openPreviewId === item.summary.id}
+              aria-expanded={openPreviewId === item.summary.id}
+              title={`${item.summary.filename} (${formatAttachmentBytes(item.summary.size_bytes)})`}
+              onclick={() => void toggleAttachmentPreview(item.summary, target)}
+            >
+              {@render fileIcon(item.summary.kind)}
+              <span class="att-name">{item.summary.filename}</span>
+              <span class="att-meta">{formatAttachmentMeta(item.summary)}</span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="att-remove"
+            aria-label={`Remove ${item.status === 'uploading' ? item.filename : item.summary.filename}`}
+            onclick={() => removeAttachment(item.key, target)}
+          >
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <path d="M3 3l6 6M9 3 3 9" />
+            </svg>
+          </button>
+        </div>
+      {/each}
+    </div>
+    {#if openSummary}
+      {@render attachmentPreviewPanel(openSummary, () => {
+        if (target === 'composer') composerPreviewId = null;
+        else editPreviewId = null;
+      })}
+    {/if}
+  {/if}
 {/snippet}
 
 {#snippet mobileAction()}
@@ -1086,7 +1537,8 @@
 {/snippet}
 
 {#snippet composerBlock()}
-  <div class="composer">
+  <div class="composer" class:drop-active={draggingFiles && editingIndex === null}>
+    {@render stagedTray(stagedAttachments, 'composer')}
     <textarea
       aria-label="Message"
       placeholder="Type a prompt..."
@@ -1094,12 +1546,23 @@
       readonly={phase === 'preparing'}
       bind:value={draft}
       bind:this={prompt}
+      onpaste={e => handlePaste(e, 'composer')}
       onkeydown={e => {
         if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); void send(); }
       }}
     ></textarea>
     <div class="composer-bar">
       <div class="composer-left">
+        <button
+          type="button"
+          class="attach-btn"
+          aria-label="Attach files"
+          title="Attach files"
+          disabled={attachDisabled}
+          onclick={() => openFilePicker('composer')}
+        >
+          {@render attachIcon()}
+        </button>
         <button
           type="button"
           class="think"
@@ -1328,7 +1791,7 @@
           <button
             type="button"
             class="send"
-            disabled={!draft.trim() || phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt}
+            disabled={!canSend}
             onclick={send}
           >
             Send
@@ -1342,7 +1805,25 @@
   </div>
 {/snippet}
 
-<section class="chat-pane" class:empty-stage={emptyCanvas} aria-label="Chat">
+<input
+  class="file-input"
+  type="file"
+  multiple
+  accept={ACCEPT_ATTACHMENTS}
+  aria-label="Choose files to attach"
+  bind:this={fileInput}
+  onchange={handleFileInputChange}
+/>
+
+<section
+  class="chat-pane"
+  class:empty-stage={emptyCanvas}
+  aria-label="Chat"
+  ondragenter={handleDragEnter}
+  ondragover={handleDragOver}
+  ondragleave={handleDragLeave}
+  ondrop={handleDrop}
+>
   {#if emptyCanvas}
     <div class="centered-stage">
       <div class="column centered-col">
@@ -1365,13 +1846,15 @@
           {@const isDimmed = editingIndex !== null && i > editingIndex}
           {#if message.role === 'user'}
             {#if editingIndex === i}
-              <div class="edit-card">
+              <div class="edit-card" class:drop-active={draggingFiles}>
+                {@render stagedTray(editAttachments, 'edit')}
                 <textarea
                   aria-label="Edit message"
                   rows="1"
                   readonly={phase === 'preparing'}
                   bind:this={editTextarea}
                   bind:value={editDraft}
+                  onpaste={e => handlePaste(e, 'edit')}
                   onkeydown={e => {
                     if (e.key === 'Escape') {
                       e.preventDefault();
@@ -1386,6 +1869,16 @@
                 <div class="edit-actions">
                   <button
                     type="button"
+                    class="attach-btn edit-attach"
+                    aria-label="Attach files to edited message"
+                    title="Attach files"
+                    disabled={editAttachDisabled}
+                    onclick={() => openFilePicker('edit')}
+                  >
+                    {@render attachIcon()}
+                  </button>
+                  <button
+                    type="button"
                     class="edit-cancel"
                     disabled={phase === 'preparing'}
                     onclick={cancelEdit}
@@ -1395,7 +1888,7 @@
                   <button
                     type="button"
                     class="send"
-                    disabled={!editDraft.trim() || phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt}
+                    disabled={!canSendEdit}
                     onclick={() => void editAndResend(i)}
                   >
                     Send
@@ -1407,7 +1900,39 @@
               </div>
             {:else}
               <div class="user-turn" class:dimmed={isDimmed} inert={isDimmed}>
-                <div class="user">{message.content}</div>
+                <div class="user">
+                  {#if message.attachments?.length}
+                    <div class="user-attachments" class:with-text={Boolean(message.content)}>
+                      {#each message.attachments as att (att.id)}
+                        {@const isOpen = Boolean(threadOpenPreviews[att.id])}
+                        <div class="user-att-item">
+                          <button
+                            type="button"
+                            class="att-row"
+                            class:expanded={isOpen}
+                            aria-expanded={isOpen}
+                            onclick={() => void toggleAttachmentPreview(att, 'thread')}
+                          >
+                            {@render fileIcon(att.kind)}
+                            <span class="att-name">{att.filename}</span>
+                            <span class="att-meta">{formatAttachmentMeta(att)}</span>
+                            <svg class="att-chev" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                              {#if isOpen}<path d="M2.5 4.5L6 8l3.5-3.5" />{:else}<path d="M4.5 2.5L8 6l-3.5 3.5" />{/if}
+                            </svg>
+                          </button>
+                          {#if isOpen}
+                            {@render attachmentPreviewPanel(att)}
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                    {#if message.content}
+                      <div class="user-text">{message.content}</div>
+                    {/if}
+                  {:else}
+                    {message.content}
+                  {/if}
+                </div>
                 <div class="user-actions">
                   <button
                     type="button"
@@ -1439,6 +1964,7 @@
                 live={phase === 'streaming' && i === messages.length - 1}
                 sources={message.sources}
                 researchStatus={phase === 'streaming' && i === messages.length - 1 ? researchStatus : null}
+                conversationId={id}
                 canRegenerate={i === messages.length - 1 && i > 0 && messages[i - 1]?.role === 'user'}
                 regenerateDisabled={phase !== 'idle' || savingThink || savingWebSearch || savingAuto || savingPrompt}
                 onRegenerate={regenerate}
@@ -1679,6 +2205,17 @@
     align-items: flex-end;
     gap: 4px;
   }
+  .file-input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    border: 0;
+  }
+
   .user {
     max-width: 100%;
     background: var(--surface);
@@ -1686,6 +2223,46 @@
     box-shadow: var(--shadow-raise-md);
     padding: 12px 16px;
     line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .user-attachments {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    white-space: normal;
+  }
+  .user-attachments.with-text {
+    margin-bottom: 10px;
+  }
+  .user-att-item {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .att-row {
+    width: 100%;
+    min-height: 32px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    text-align: left;
+    font-size: var(--text-meta);
+  }
+  .att-row:hover { color: var(--text); }
+  .att-row.expanded {
+    color: var(--text);
+    box-shadow: var(--shadow-inset-sm), inset 0 0 0 1px var(--hairline-focus);
+  }
+  .att-chev { flex: none; margin-left: 2px; color: var(--muted); }
+  .user-text {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
@@ -1729,6 +2306,9 @@
     align-items: center;
     justify-content: flex-end;
     gap: 8px;
+  }
+  .edit-attach {
+    margin-right: auto;
   }
   .edit-cancel {
     height: 34px;
@@ -1824,7 +2404,156 @@
     background: var(--surface);
     box-shadow: var(--shadow-raise-lg);
   }
-  .composer:has(textarea:focus-visible) { box-shadow: var(--shadow-raise-lg), inset 0 0 0 1px var(--hairline-focus); }
+  .composer:has(textarea:focus-visible),
+  .composer.drop-active,
+  .edit-card.drop-active {
+    box-shadow: var(--shadow-raise-lg), inset 0 0 0 1px var(--hairline-focus);
+  }
+
+  .attachment-tray {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .att-chip {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+    max-width: 100%;
+    border-radius: var(--control-radius);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-sm);
+    color: var(--muted);
+  }
+  .att-chip-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    max-width: 260px;
+    min-height: 32px;
+    padding: 4px 6px 4px 10px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: transparent;
+    color: var(--muted);
+    font-size: var(--text-meta);
+    text-align: left;
+  }
+  .att-chip-main.static { cursor: default; }
+  .att-chip-main:not(.static):hover { color: var(--text); }
+  .att-chip-main.active { color: var(--text); }
+  .att-name {
+    color: var(--text);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+  .att-meta {
+    color: var(--muted);
+    font-size: var(--text-meta);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex: none;
+  }
+  .att-remove {
+    width: 24px;
+    height: 24px;
+    margin-right: 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .att-remove:hover { background: var(--elevated); color: var(--text); }
+
+  .att-preview {
+    border-radius: var(--control-radius);
+    background: var(--surface-inset);
+    box-shadow: var(--shadow-inset-md);
+    overflow: hidden;
+    text-align: left;
+  }
+  .att-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px 7px 12px;
+    background: var(--surface-deep);
+    font-size: var(--text-meta);
+  }
+  .att-preview-head.compact {
+    justify-content: flex-end;
+    padding: 5px 8px;
+  }
+  .att-preview-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+  .att-preview-name {
+    color: var(--text);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .att-preview-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+  }
+  .att-preview-status {
+    padding: 10px 12px;
+    color: var(--muted);
+    font-size: var(--text-meta);
+  }
+  .att-preview-body {
+    margin: 0;
+    padding: 10px 12px;
+    max-height: 190px;
+    overflow: auto;
+    font-family: inherit;
+    font-size: var(--text-meta);
+    line-height: 1.55;
+    color: var(--text);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .att-preview-body.mono {
+    font-family: var(--font-mono);
+    white-space: pre;
+    overflow-wrap: normal;
+  }
+
+  .attach-btn {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .attach-btn:hover:enabled { background: var(--elevated); color: var(--text); }
+  .attach-btn:disabled { opacity: 0.45; cursor: default; }
   textarea {
     width: 100%;
     min-height: 24px;
@@ -2055,10 +2784,12 @@
     .edit-card { padding: 12px 12px 10px 14px; }
     footer { padding: 6px 14px 16px; }
     .composer-bar { flex-wrap: wrap; row-gap: 8px; }
-    .composer-left { flex: 1 0 100%; }
+    .composer-left { flex: 1 0 100%; gap: 2px; }
     .composer-right { flex: 1 0 100%; justify-content: flex-end; }
-    .think { padding: 0 9px; gap: 6px; }
-    .prompt-trigger { max-width: 118px; padding: 0 9px; gap: 6px; }
+    .attach-btn { width: 30px; height: 30px; }
+    .think { padding: 0 7px; gap: 5px; }
+    .prompt-trigger { max-width: 108px; padding: 0 7px; gap: 5px; }
+    .att-chip-main { max-width: calc(100vw - 104px); }
     .prompt-popover { left: 0; right: 0; width: auto; max-width: none; }
     .weights-menu { max-width: calc(100% - 88px); }
     .weights-trigger { max-width: 100%; }

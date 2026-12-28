@@ -12,7 +12,7 @@ use protocol::{
     THINK_CLOSE_TAG, THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG,
     TOOL_RESPONSE_CLOSE_TAG, TOOL_RESPONSE_OPEN_TAG,
 };
-use sandbox::SandboxRunner;
+use sandbox::{SandboxFile, SandboxRunner};
 
 /// Maximum automatic `run_python` tool executions permitted within a single user turn.
 const MAX_TOOL_STEPS: usize = 4;
@@ -30,6 +30,7 @@ pub(crate) fn wrap_python_tool_loop(
     initial_rx: ChatEventStream,
     messages: Vec<ChatMessage>,
     params: GenerationParams,
+    sandbox_files: Vec<SandboxFile>,
 ) -> ChatEventStream {
     if !params.enable_python {
         return initial_rx;
@@ -40,6 +41,7 @@ pub(crate) fn wrap_python_tool_loop(
         sandbox,
         messages,
         params,
+        sandbox_files,
         rx: Some(initial_rx),
         pass_raw: String::new(),
         flushed_len: 0,
@@ -55,6 +57,7 @@ struct HybridLoopState {
     sandbox: Arc<dyn SandboxRunner>,
     messages: Vec<ChatMessage>,
     params: GenerationParams,
+    sandbox_files: Vec<SandboxFile>,
     rx: Option<ChatEventStream>,
     pass_raw: String,
     flushed_len: usize,
@@ -105,7 +108,8 @@ async fn next_hybrid_event(mut state: HybridLoopState) -> Option<(StreamEvent, H
 
                     let preamble =
                         ParsedMessage::strip_thinking(&state.pass_raw[..state.flushed_len]);
-                    let record = run_python_tool(&state.sandbox, call.code).await;
+                    let record =
+                        run_python_tool(&state.sandbox, call.code, &state.sandbox_files).await;
                     let mut tag = record.to_tag();
                     tag.push('\n');
                     state.pending.push_back(StreamEvent::Token(tag));
@@ -209,15 +213,20 @@ fn flush_visible_and_extract_tool(state: &mut HybridLoopState) -> Option<(Python
     }
 }
 
-/// Runs `code` inside `sandbox` and converts either a structured response or a host [`SandboxError`]
-/// into a [`PythonRunRecord`].
-async fn run_python_tool(sandbox: &Arc<dyn SandboxRunner>, code: String) -> PythonRunRecord {
+/// Runs `code` inside `sandbox` with read-only `sandbox_files` and converts either a structured
+/// response or a host [`SandboxError`] into a [`PythonRunRecord`].
+async fn run_python_tool(
+    sandbox: &Arc<dyn SandboxRunner>,
+    code: String,
+    sandbox_files: &[SandboxFile],
+) -> PythonRunRecord {
     let request = SandboxRunRequest {
         language: SandboxLanguage::Python,
         code: code.clone(),
         timeout_ms: None,
+        conversation_id: None,
     };
-    match sandbox.run(request).await {
+    match sandbox.run(request, sandbox_files.to_vec()).await {
         Ok(response) => PythonRunRecord::from_response(code, &response),
         Err(err) => {
             let fallback = SandboxRunResponse {

@@ -23,14 +23,19 @@ export function isRunnablePython(language) {
   return RUNNABLE_LANGUAGES.has(language.trim().toLowerCase());
 }
 
-/** Run Python source code in the embedded backend sandbox with optional cancellation.
+/** Run Python source code in the embedded backend sandbox with optional cancellation and
+ * conversation attachment mounts.
  * @param {string} code
  * @param {AbortSignal} [signal]
+ * @param {string} [conversationId]
  * @returns {Promise<SandboxRunResponse>} */
-export async function runPython(code, signal) {
+export async function runPython(code, signal, conversationId) {
+  const body = conversationId
+    ? { language: 'python', code, conversation_id: conversationId }
+    : { language: 'python', code };
   const response = await requestJson('/api/sandbox/run', {
     method: 'POST',
-    body: { language: 'python', code },
+    body,
     signal
   });
   if (!response) throw new Error('Missing sandbox response.');

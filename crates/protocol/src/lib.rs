@@ -1,9 +1,10 @@
 //! Target-agnostic wire contract shared between the `localchat` server (`api`, `storage`, `weights`,
 //! `inference`, `research`, `sandbox`) and its browser client.
 //!
-//! Exports JSON DTOs for chat, health, weights, research, settings, conversation, and sandbox
-//! endpoints, plus the [`sse`] line-parsing module.
+//! Exports JSON DTOs for attachments, chat, health, weights, research, settings, conversation,
+//! and sandbox endpoints, plus the [`sse`] line-parsing module.
 
+mod attachments;
 mod chat;
 mod research;
 mod sandbox;
@@ -13,6 +14,12 @@ mod thinking;
 mod validate;
 mod weights;
 
+pub use attachments::{
+    ATTACHMENT_MAX_EXTRACTED_BYTES, ATTACHMENT_MAX_FILENAME_CHARS,
+    ATTACHMENT_MAX_FILES_PER_MESSAGE, ATTACHMENT_MAX_PDF_PAGES, ATTACHMENT_MAX_PDF_UPLOAD_BYTES,
+    ATTACHMENT_MAX_TEXT_UPLOAD_BYTES, ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES, ATTACHMENT_SANDBOX_DIR,
+    AttachmentDetail, AttachmentKind, AttachmentSummary,
+};
 pub use chat::{
     ChatMessage, ChatRequest, ContextUsage, EngineStatus, HealthResponse, Role, StreamEvent,
     WeightHealthResponse,

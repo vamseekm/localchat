@@ -44,6 +44,32 @@ test('posts Python source to /api/sandbox/run and forwards abort signal', async 
   assert.deepEqual(await runPython('print(6 * 7)', controller.signal), payload);
 });
 
+test('forwards optional conversation_id to /api/sandbox/run when provided', async t => {
+  const payload = {
+    status: 'completed',
+    stdout: '25\n',
+    stderr: '',
+    result: null,
+    duration_ms: 2,
+    truncated: false
+  };
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async (/** @type {string} */ path, /** @type {RequestInit} */ options) => {
+      assert.equal(path, '/api/sandbox/run');
+      assert.deepEqual(JSON.parse(String(options.body)), {
+        language: 'python',
+        code: 'print(25)',
+        conversation_id: 'conv-42'
+      });
+      return Response.json(payload);
+    }
+  );
+
+  assert.deepEqual(await runPython('print(25)', undefined, 'conv-42'), payload);
+});
+
 test('formats concise previews and full outputs across terminal statuses', () => {
   const ok = {
     status: /** @type {const} */ ('completed'),

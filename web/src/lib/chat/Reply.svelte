@@ -24,6 +24,7 @@
     live,
     sources = [],
     researchStatus = null,
+    conversationId = '',
     canRegenerate = false,
     regenerateDisabled = false,
     onRegenerate,
@@ -37,6 +38,7 @@
     live: boolean;
     sources?: WebSource[];
     researchStatus?: ResearchStatus | null;
+    conversationId?: string;
     canRegenerate?: boolean;
     regenerateDisabled?: boolean;
     onRegenerate?: () => void;
@@ -94,7 +96,7 @@
     runStates[key] = { status: 'running' };
 
     try {
-      const response = await runPython(code, controller.signal);
+      const response = await runPython(code, controller.signal, conversationId || undefined);
       if (controller.signal.aborted || runGenerations.get(key) !== generation) return;
       const formatted = formatRunOutput(response);
       runStates[key] = { status: 'done', text: formatted.text, isError: formatted.isError };

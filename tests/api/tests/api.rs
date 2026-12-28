@@ -849,6 +849,7 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
         &msg_path,
         &SendConversationMessageRequest {
             content: "Explain SQLite WAL mode".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert_eq!(events, mock_reply_events());
@@ -888,6 +889,7 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
         &msg_path,
         &SendConversationMessageRequest {
             content: " \t ".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert_eq!(blank_msg.status(), StatusCode::BAD_REQUEST);
@@ -926,6 +928,7 @@ async fn settings_and_conversations_endpoints_persist_streamed_and_stopped_repli
         &format!("/api/conversations/{}/messages", partial_conv.id),
         &SendConversationMessageRequest {
             content: "Count forever".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     let mut bytes = stream_resp.bytes_stream();
@@ -1456,6 +1459,7 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
         &format!("/api/conversations/{}/messages", conv.id),
         &SendConversationMessageRequest {
             content: "How does Rust prevent data races?".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
 
@@ -1556,6 +1560,7 @@ async fn sandbox_run_endpoint_validates_and_executes_python() {
             language: SandboxLanguage::Python,
             code: "   ".to_string(),
             timeout_ms: None,
+            conversation_id: None,
         }
     );
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
@@ -1567,6 +1572,7 @@ async fn sandbox_run_endpoint_validates_and_executes_python() {
             language: SandboxLanguage::Python,
             code: "import math\nprint(math.factorial(6))\n2 ** 16".to_string(),
             timeout_ms: Some(2_000),
+            conversation_id: None,
         }
     );
     assert_eq!(ok.status, SandboxRunStatus::Completed);
@@ -1608,6 +1614,7 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
         &format!("/api/conversations/{}/messages", conv.id),
         &SendConversationMessageRequest {
             content: "Compute 6*7 and 2**10".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     let combined: String = events
@@ -1686,6 +1693,7 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
         &format!("/api/conversations/{}/messages", conv_off.id),
         &SendConversationMessageRequest {
             content: "Hello".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     let text_off: String = events_off
@@ -1724,6 +1732,7 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
         &format!("/api/conversations/{}/messages", conv_xml.id),
         &SendConversationMessageRequest {
             content: "what is 334343^5".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     let text_xml: String = events_xml
@@ -2269,6 +2278,7 @@ async fn idle_unloaded_weights_auto_reload_on_next_chat_but_manual_unload_does_n
         &format!("/api/conversations/{}/messages", conv.id),
         &SendConversationMessageRequest {
             content: "Wake up after idle unload".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert_eq!(events, mock_reply_events());
@@ -2311,6 +2321,7 @@ async fn idle_unloaded_weights_auto_reload_on_next_chat_but_manual_unload_does_n
         &format!("/api/conversations/{}/messages", conv.id),
         &SendConversationMessageRequest {
             content: "Should not auto-reload".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert_eq!(engine.load_call_count(), 4);
@@ -2561,6 +2572,7 @@ async fn regenerate_endpoint_replaces_reply_validates_inputs_and_applies_updated
         &format!("/api/conversations/{}/messages", created.id),
         &SendConversationMessageRequest {
             content: "Explain SQLite WAL".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert!(matches!(initial_events.last(), Some(StreamEvent::Done)));
@@ -2947,6 +2959,7 @@ async fn edit_user_message_endpoint_truncates_downstream_validates_inputs_and_sy
         |content: &str, expected_last_message_id: Option<i64>| EditConversationMessageRequest {
             content: content.to_string(),
             expected_last_message_id,
+            attachment_ids: None,
         };
 
     // 404 on unknown conversation; 400 on non-positive message_id, blank content, or invalid CAS id.
@@ -3004,6 +3017,7 @@ async fn edit_user_message_endpoint_truncates_downstream_validates_inputs_and_sy
             &msg_path,
             &SendConversationMessageRequest {
                 content: prompt.to_string(),
+                attachment_ids: Vec::new(),
             }
         );
         assert!(matches!(events.last(), Some(StreamEvent::Done)));
@@ -3241,6 +3255,7 @@ async fn edit_user_message_preserves_history_on_unloaded_or_pre_token_abort_and_
         &EditConversationMessageRequest {
             content: "Changed while unloaded".to_string(),
             expected_last_message_id: Some(a2.id),
+            attachment_ids: None,
         }
     );
     assert!(matches!(err_events.as_slice(), [StreamEvent::Error(_)]));
@@ -3268,6 +3283,7 @@ async fn edit_user_message_preserves_history_on_unloaded_or_pre_token_abort_and_
         &EditConversationMessageRequest {
             content: "Aborted before tokens".to_string(),
             expected_last_message_id: Some(a2.id),
+            attachment_ids: None,
         }
     );
     assert_eq!(pre_resp.status(), StatusCode::OK);
@@ -3308,6 +3324,7 @@ async fn edit_user_message_preserves_history_on_unloaded_or_pre_token_abort_and_
         &EditConversationMessageRequest {
             content: "Edited with partial reply".to_string(),
             expected_last_message_id: Some(a2.id),
+            attachment_ids: None,
         }
     );
     assert_eq!(post_resp.status(), StatusCode::OK);
@@ -3390,6 +3407,7 @@ async fn edit_user_message_preserves_history_on_unloaded_or_pre_token_abort_and_
         &EditConversationMessageRequest {
             content: "Wake up on edit".to_string(),
             expected_last_message_id: Some(idle_a.id),
+            attachment_ids: None,
         }
     );
     assert_eq!(idle_events, mock_reply_events());
@@ -3434,6 +3452,7 @@ async fn edit_user_message_surfaces_concurrent_cas_conflict_via_sse_error_and_su
                 .json(&EditConversationMessageRequest {
                     content: "Losing edit".to_string(),
                     expected_last_message_id: Some(last_id),
+                    attachment_ids: None,
                 })
                 .send()
                 .await
@@ -3513,6 +3532,7 @@ async fn edit_user_message_surfaces_concurrent_cas_conflict_via_sse_error_and_su
         &EditConversationMessageRequest {
             content: "Compute 9 * 9".to_string(),
             expected_last_message_id: Some(old_a.id),
+            attachment_ids: None,
         }
     );
     assert!(matches!(tool_events.last(), Some(StreamEvent::Done)));
@@ -3558,6 +3578,7 @@ async fn fork_endpoint_validates_clones_replays_keys_and_supports_independent_fo
         &format!("/api/conversations/{}/messages", source.id),
         &SendConversationMessageRequest {
             content: "SQLite WAL overview".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert!(matches!(first_events.last(), Some(StreamEvent::Done)));
@@ -3566,6 +3587,7 @@ async fn fork_endpoint_validates_clones_replays_keys_and_supports_independent_fo
         &format!("/api/conversations/{}/messages", source.id),
         &SendConversationMessageRequest {
             content: "Compare checkpoints".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert!(matches!(second_events.last(), Some(StreamEvent::Done)));
@@ -3744,6 +3766,7 @@ async fn fork_endpoint_validates_clones_replays_keys_and_supports_independent_fo
         &format!("/api/conversations/{}/messages", user_fork.id),
         &SendConversationMessageRequest {
             content: "Edited follow-up prompt".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert!(matches!(send_events.last(), Some(StreamEvent::Done)));
@@ -3757,6 +3780,7 @@ async fn fork_endpoint_validates_clones_replays_keys_and_supports_independent_fo
         &EditConversationMessageRequest {
             content: "Rewritten opening on fork".to_string(),
             expected_last_message_id: None,
+            attachment_ids: None,
         }
     );
     assert!(matches!(edit_events.last(), Some(StreamEvent::Done)));
@@ -3922,6 +3946,7 @@ async fn prompt_presets_and_conversation_system_prompt_resolution_end_to_end() {
         &msg_path,
         &SendConversationMessageRequest {
             content: "Check this diff".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert_eq!(events, mock_reply_events());
@@ -4049,6 +4074,7 @@ async fn prompt_presets_and_conversation_system_prompt_resolution_end_to_end() {
         &EditConversationMessageRequest {
             content: "Check this edited diff".to_string(),
             expected_last_message_id: None,
+            attachment_ids: None,
         }
     );
     assert_eq!(edit_events, mock_reply_events());
@@ -4082,6 +4108,7 @@ async fn prompt_presets_and_conversation_system_prompt_resolution_end_to_end() {
         &format!("/api/conversations/{}/messages", forked.id),
         &SendConversationMessageRequest {
             content: "Follow up on fork".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
     assert_eq!(
@@ -4654,6 +4681,7 @@ async fn context_settings_sync_weights_fit_forward_params_and_persist_streams_wi
         &format!("/api/conversations/{}/messages", conv.id),
         &SendConversationMessageRequest {
             content: "Compute 2+2 and reply.".to_string(),
+            attachment_ids: Vec::new(),
         }
     );
 
@@ -4682,4 +4710,280 @@ async fn context_settings_sync_weights_fit_forward_params_and_persist_streams_wi
     assert_eq!(reloaded.messages.len(), 2);
     assert!(reloaded.messages[1].content.contains("Trimmed reply"));
     assert!(reloaded.messages[1].content.contains("<python_run>"));
+}
+
+fn multipart_file_body(boundary: &str, field_name: &str, filename: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+async fn upload_attachment(api: &TestApi, filename: &str, bytes: &[u8]) -> reqwest::Response {
+    let boundary = "----localchat-test-boundary-42";
+    let body = multipart_file_body(boundary, "file", filename, bytes);
+    api.client
+        .post(api.url("/api/attachments"))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow() {
+    use protocol::{
+        AttachmentDetail, AttachmentKind, AttachmentSummary, SandboxLanguage, SandboxRunRequest,
+        SandboxRunResponse, SandboxRunStatus,
+    };
+
+    struct AttachmentCaptureEngine {
+        seen_messages: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+        seen_params: Arc<Mutex<Vec<GenerationParams>>>,
+        turn: AtomicUsize,
+    }
+
+    impl InferenceEngine for AttachmentCaptureEngine {
+        fn status(&self) -> WeightHealthResponse {
+            WeightHealthResponse {
+                status: EngineStatus::Ready,
+                weights_name: "Test Weights".to_string(),
+                error: None,
+                max_context_length: Some(32_768),
+            }
+        }
+
+        fn load_weights(&self, _target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async { Ok("Test Weights".to_string()) })
+        }
+
+        fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn acquire_activity_guard(&self) -> ActivityGuard {
+            ActivityGuard::default()
+        }
+
+        fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+
+        fn was_idle_unloaded(&self) -> bool {
+            false
+        }
+
+        fn stream_chat(
+            &self,
+            messages: Vec<ChatMessage>,
+            params: GenerationParams,
+        ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+            self.seen_messages.lock().unwrap().push(messages);
+            self.seen_params.lock().unwrap().push(params);
+            let step = self.turn.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::unbounded();
+            if step == 0 {
+                // Trigger automatic Python tool call reading `/attachments/sales.csv`.
+                let _ = tx.unbounded_send(StreamEvent::Token(
+                    "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"import csv\\nwith open('/attachments/sales.csv') as f:\\n    print(sum(int(r['amount']) for r in csv.DictReader(f)))\"}}</tool_call>".to_string(),
+                ));
+            } else {
+                let _ = tx.unbounded_send(StreamEvent::Token("Total is 35.".to_string()));
+            }
+            let _ = tx.unbounded_send(StreamEvent::Done);
+            Ok(rx)
+        }
+    }
+
+    let seen_messages = Arc::new(Mutex::new(Vec::new()));
+    let seen_params = Arc::new(Mutex::new(Vec::new()));
+    let engine = Arc::new(AttachmentCaptureEngine {
+        seen_messages: Arc::clone(&seen_messages),
+        seen_params: Arc::clone(&seen_params),
+        turn: AtomicUsize::new(0),
+    });
+
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_engine(engine)
+            .with_tools(Arc::new(ToolRegistry::new())),
+    )
+    .await;
+
+    // 1. Reject unsupported file types (415) and missing files (404).
+    let bad_ext = upload_attachment(&api, "photo.png", b"png-bytes").await;
+    assert_eq!(bad_ext.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        api.get_status("/api/attachments/missing").await,
+        StatusCode::NOT_FOUND
+    );
+
+    // 2. Upload CSV + removable text draft, inspect detail, and delete unstaged draft.
+    let csv_resp = upload_attachment(&api, "sales.csv", b"region,amount\nwest,10\neast,25\n").await;
+    assert_eq!(csv_resp.status(), StatusCode::CREATED);
+    let csv_summary: AttachmentSummary = csv_resp.json().await.unwrap();
+    assert_eq!(csv_summary.filename, "sales.csv");
+    assert_eq!(csv_summary.kind, AttachmentKind::Csv);
+
+    let csv_detail: AttachmentDetail =
+        get_json!(api, &format!("/api/attachments/{}", csv_summary.id));
+    assert_eq!(csv_detail.summary, csv_summary);
+    assert_eq!(csv_detail.content_text, "region,amount\nwest,10\neast,25\n");
+
+    let temp_resp = upload_attachment(&api, "draft.txt", b"temporary").await;
+    assert_eq!(temp_resp.status(), StatusCode::CREATED);
+    let temp_summary: AttachmentSummary = temp_resp.json().await.unwrap();
+    assert_eq!(
+        api.delete_status(&format!("/api/attachments/{}", temp_summary.id))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api.get_status(&format!("/api/attachments/{}", temp_summary.id))
+            .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // 3. Send attachment-only message: binds CSV, auto-titles conversation, injects prompt, runs sandbox.
+    let conv: Conversation = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest::default()
+    )
+    .json()
+    .await
+    .unwrap();
+    let events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/messages", conv.id),
+        &SendConversationMessageRequest {
+            content: String::new(),
+            attachment_ids: vec![csv_summary.id.clone()],
+        }
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done)));
+    let combined: String = events
+        .iter()
+        .filter_map(|ev| match ev {
+            StreamEvent::Token(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(combined.contains("<python_run>"));
+    assert!(combined.contains("35"));
+    assert!(combined.contains("Total is 35."));
+
+    // Stored message text stays pure while prompt sent to engine included XML and sandbox note.
+    let saved: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    assert_eq!(saved.title, "sales.csv");
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(saved.messages[0].content, "");
+    assert_eq!(saved.messages[0].attachments.len(), 1);
+    assert_eq!(saved.messages[0].attachments[0].id, csv_summary.id);
+
+    let first_prompt = seen_messages.lock().unwrap()[0][0].content.clone();
+    assert!(first_prompt.starts_with("User attached file: sales.csv\n\n<attached_file "));
+    assert!(first_prompt.contains("sandbox_path=\"/attachments/sales.csv\""));
+    let first_sys = seen_params.lock().unwrap()[0]
+        .system_prompt
+        .clone()
+        .unwrap_or_default();
+    assert!(first_sys.contains("/attachments/sales.csv"));
+
+    // Deleting a bound attachment returns 409 Conflict.
+    assert_eq!(
+        api.delete_status(&format!("/api/attachments/{}", csv_summary.id))
+            .await,
+        StatusCode::CONFLICT
+    );
+
+    // 4. Manual POST /api/sandbox/run with conversation_id reads `/attachments/sales.csv` read-only.
+    let run_resp: SandboxRunResponse = post_json!(
+        api,
+        "/api/sandbox/run",
+        &SandboxRunRequest {
+            language: SandboxLanguage::Python,
+            code: "import os\nprint(os.listdir('/attachments'))\nprint(open('/attachments/sales.csv').read().splitlines()[1])".to_string(),
+            timeout_ms: None,
+            conversation_id: Some(conv.id.clone()),
+        }
+    );
+    assert_eq!(run_resp.status, SandboxRunStatus::Completed);
+    assert_eq!(run_resp.stdout, "['sales.csv']\nwest,10\n");
+
+    // 5. Regenerate keeps attachment context intact.
+    let regen_events = post_sse!(
+        api,
+        &format!("/api/conversations/{}/regenerate", conv.id),
+        &RegenerateReplyRequest {
+            expected_message_id: Some(saved.messages[1].id),
+        }
+    );
+    assert!(matches!(regen_events.last(), Some(StreamEvent::Done)));
+
+    // 6. Edit keeping existing attachment + adding a newly uploaded JSON file.
+    let json_summary: AttachmentSummary = upload_attachment(&api, "meta.json", b"{\"v\":2}")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let after_regen: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    let edit_events = post_sse!(
+        api,
+        &format!(
+            "/api/conversations/{}/messages/{}/edit",
+            conv.id, after_regen.messages[0].id
+        ),
+        &EditConversationMessageRequest {
+            content: "Compare sales and meta".to_string(),
+            expected_last_message_id: Some(after_regen.messages[1].id),
+            attachment_ids: Some(vec![csv_summary.id.clone(), json_summary.id.clone()]),
+        }
+    );
+    assert!(matches!(edit_events.last(), Some(StreamEvent::Done)));
+    let after_edit: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
+    assert_eq!(after_edit.messages[0].content, "Compare sales and meta");
+    assert_eq!(after_edit.messages[0].attachments.len(), 2);
+    assert_eq!(after_edit.messages[0].attachments[0].filename, "sales.csv");
+    assert_eq!(after_edit.messages[0].attachments[1].id, json_summary.id);
+
+    // 7. Fork clones attachments independently, and deleting source cascades soft delete.
+    let fork_resp = post_json_resp!(
+        api,
+        &format!("/api/conversations/{}/fork", conv.id),
+        &ForkConversationRequest {
+            message_id: after_edit.messages[1].id,
+            title: None,
+        }
+    );
+    assert_eq!(fork_resp.status(), StatusCode::CREATED);
+    let forked: Conversation = fork_resp.json().await.unwrap();
+    assert_eq!(forked.messages[0].attachments.len(), 2);
+    let forked_att_id = forked.messages[0].attachments[0].id.clone();
+    assert_ne!(forked_att_id, after_edit.messages[0].attachments[0].id);
+
+    let source_att_id = after_edit.messages[0].attachments[0].id.clone();
+    assert_eq!(
+        api.delete_status(&format!("/api/conversations/{}", conv.id))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api.get_status(&format!("/api/attachments/{source_att_id}"))
+            .await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.get_status(&format!("/api/attachments/{forked_att_id}"))
+            .await,
+        StatusCode::OK
+    );
 }

@@ -4,22 +4,29 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use garde::Validate;
-use monty::MontyRun;
+use monty::{MontyRun, RunProgress};
 use monty_types::{
     CompileOptions, ExcType, MontyException, MontyObject, OsPolicy, PrintWriter,
     PrintWriterCallback, ResourceLimits, ResourceTracker, SleepMode,
 };
-use protocol::{SandboxLanguage, SandboxRunRequest, SandboxRunResponse, SandboxRunStatus};
+use protocol::{
+    ATTACHMENT_SANDBOX_DIR, SandboxLanguage, SandboxRunRequest, SandboxRunResponse,
+    SandboxRunStatus,
+};
 
 use crate::{
     error::SandboxError,
-    interface::{BoxFuture, SandboxRunner},
+    interface::{BoxFuture, SandboxFile, SandboxRunner},
     limits::SandboxLimits,
+    vfs::ReadOnlyAttachmentsFs,
 };
 
 /// Grace period added to the outer async timeout so `monty`'s internal wall-clock check reports
 /// `TimeoutError` cleanly before the async guard intervenes.
 const OUTER_TIMEOUT_GRACE: Duration = Duration::from_millis(250);
+
+/// Maximum number of host OS-call suspensions allowed during one sandbox run (`1,024`).
+const MAX_OS_CALLS: usize = 1_024;
 
 /// Embedded pure-Rust Python sandbox executing scripts through `monty` with wall-clock, recursion,
 /// sleep, and output caps.
@@ -50,6 +57,7 @@ impl SandboxRunner for MontySandbox {
     fn run(
         &self,
         request: SandboxRunRequest,
+        files: Vec<SandboxFile>,
     ) -> BoxFuture<'_, Result<SandboxRunResponse, SandboxError>> {
         let limits = self.limits;
         Box::pin(async move {
@@ -63,8 +71,9 @@ impl SandboxRunner for MontySandbox {
             let started = Instant::now();
 
             // Run the pure-Rust VM on a blocking thread under a belt-and-suspenders outer timeout.
-            let handle =
-                tokio::task::spawn_blocking(move || execute_python(request.code, timeout, limits));
+            let handle = tokio::task::spawn_blocking(move || {
+                execute_python(request.code, files, timeout, limits)
+            });
 
             match tokio::time::timeout(timeout + OUTER_TIMEOUT_GRACE, handle).await {
                 Ok(Ok(response)) => Ok(response),
@@ -88,8 +97,14 @@ impl SandboxRunner for MontySandbox {
 }
 
 /// Compiles and runs `code` inside `monty` with strict duration, recursion, sleep, and output
-/// bounds, translating Python exceptions into structured [`SandboxRunResponse`] payloads.
-fn execute_python(code: String, timeout: Duration, limits: SandboxLimits) -> SandboxRunResponse {
+/// bounds plus optional read-only `/attachments` file access, translating Python exceptions into
+/// structured [`SandboxRunResponse`] payloads.
+fn execute_python(
+    code: String,
+    files: Vec<SandboxFile>,
+    timeout: Duration,
+    limits: SandboxLimits,
+) -> SandboxRunResponse {
     let started = Instant::now();
 
     // Parse and compile the Python script before allocating a VM heap.
@@ -110,10 +125,21 @@ fn execute_python(code: String, timeout: Duration, limits: SandboxLimits) -> San
         .max_recursion_depth(limits.max_recursion_depth);
     let tracker = ResourceTracker::new(resource_limits);
 
+    let vfs = ReadOnlyAttachmentsFs::new(files);
     let mut capture = BoundedOutput::new(limits.max_output_bytes);
-    let outcome = runner.run(Vec::new(), tracker, PrintWriter::Callback(&mut capture));
-    let (stdout, stderr, truncated) = capture.into_parts();
 
+    // Use direct execution when no files are mounted; step through OS calls when `/attachments`
+    // files are present so read-only virtual files stay strictly isolated from the host.
+    let outcome = if vfs.is_empty() {
+        runner
+            .run(Vec::new(), tracker, PrintWriter::Callback(&mut capture))
+            .map_err(SandboxOutcomeError::Exception)
+    } else {
+        runner.set_cwd(ATTACHMENT_SANDBOX_DIR);
+        execute_with_vfs(runner, tracker, &vfs, &mut capture)
+    };
+
+    let (stdout, stderr, mut truncated) = capture.into_parts();
     match outcome {
         Ok(value) => {
             let (result, result_truncated) = format_result(&value, limits.max_output_bytes);
@@ -126,8 +152,82 @@ fn execute_python(code: String, timeout: Duration, limits: SandboxLimits) -> San
                 truncated: truncated || result_truncated,
             }
         }
-        Err(exc) => exception_response(exc, stdout, stderr, truncated, started, limits),
+        Err(SandboxOutcomeError::Limit(message)) => {
+            let stderr =
+                append_bounded_stderr(stderr, &message, limits.max_output_bytes, &mut truncated);
+            SandboxRunResponse {
+                status: SandboxRunStatus::LimitExceeded,
+                stdout,
+                stderr,
+                result: None,
+                duration_ms: elapsed_millis(started),
+                truncated,
+            }
+        }
+        Err(SandboxOutcomeError::Exception(exc)) => {
+            exception_response(exc, stdout, stderr, truncated, started, limits)
+        }
     }
+}
+
+enum SandboxOutcomeError {
+    Exception(MontyException),
+    Limit(String),
+}
+
+/// Steps `runner` across read-only [`ReadOnlyAttachmentsFs`] OS calls up to [`MAX_OS_CALLS`].
+fn execute_with_vfs(
+    runner: MontyRun,
+    tracker: ResourceTracker,
+    vfs: &ReadOnlyAttachmentsFs,
+    capture: &mut BoundedOutput,
+) -> Result<MontyObject, SandboxOutcomeError> {
+    let mut progress = runner
+        .start(Vec::new(), tracker, PrintWriter::Callback(capture))
+        .map_err(SandboxOutcomeError::Exception)?;
+    let mut os_calls = 0usize;
+
+    loop {
+        match progress {
+            RunProgress::Complete(value) => return Ok(value),
+            RunProgress::OsCall(os_call) => {
+                os_calls += 1;
+                if os_calls > MAX_OS_CALLS {
+                    return Err(SandboxOutcomeError::Limit(
+                        "RuntimeError: sandbox filesystem call limit exceeded".to_string(),
+                    ));
+                }
+                progress = os_call
+                    .resume_with(PrintWriter::Callback(capture), |call| vfs.handle(call))
+                    .map_err(SandboxOutcomeError::Exception)?;
+            }
+            RunProgress::FunctionCall(_)
+            | RunProgress::NameLookup(_)
+            | RunProgress::ResolveFutures(_) => {
+                return Err(SandboxOutcomeError::Exception(MontyException::new(
+                    ExcType::RuntimeError,
+                    Some("unsupported host suspension in sandbox".to_string()),
+                )));
+            }
+        }
+    }
+}
+
+/// Appends `message` to `stderr` within `max_bytes`, updating `truncated` if clipped.
+fn append_bounded_stderr(
+    mut stderr: String,
+    message: &str,
+    max_bytes: usize,
+    truncated: &mut bool,
+) -> String {
+    if !stderr.is_empty() && !stderr.ends_with('\n') {
+        stderr.push('\n');
+    }
+    let remaining = max_bytes.saturating_sub(stderr.len());
+    let (slice, was_clipped) = clip_utf8(message, remaining);
+    stderr.push_str(slice);
+    *truncated |= was_clipped;
+    stderr
 }
 
 /// Converts a Python [`MontyException`] into a [`SandboxRunResponse`] with classified status and

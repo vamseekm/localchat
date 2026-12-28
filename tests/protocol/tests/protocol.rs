@@ -382,6 +382,7 @@ fn settings_and_conversations_round_trip_json() {
                 url: "https://www.sqlite.org/wal.html".to_string(),
                 snippet: None,
             }],
+            attachments: Vec::new(),
             created_at: 1_700_000_001_000,
         }],
     };
@@ -552,6 +553,7 @@ fn garde_validates_all_inbound_io_request_payloads() {
     assert!(
         SendConversationMessageRequest {
             content: "   ".to_string(),
+            attachment_ids: Vec::new(),
         }
         .validate()
         .is_err()
@@ -559,9 +561,42 @@ fn garde_validates_all_inbound_io_request_payloads() {
     assert!(
         SendConversationMessageRequest {
             content: "Hi".to_string(),
+            attachment_ids: Vec::new(),
         }
         .validate()
         .is_ok()
+    );
+    assert!(
+        SendConversationMessageRequest {
+            content: String::new(),
+            attachment_ids: vec!["att-1".to_string()],
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        SendConversationMessageRequest {
+            content: "Hi".to_string(),
+            attachment_ids: vec!["att-1".to_string(), "att-1".to_string()],
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SendConversationMessageRequest {
+            content: "Hi".to_string(),
+            attachment_ids: vec!["   ".to_string()],
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        SendConversationMessageRequest {
+            content: "Hi".to_string(),
+            attachment_ids: (1..=6).map(|i| format!("att-{i}")).collect(),
+        }
+        .validate()
+        .is_err()
     );
 
     let default_regen = RegenerateReplyRequest::default();
@@ -600,6 +635,7 @@ fn garde_validates_all_inbound_io_request_payloads() {
     let plain_edit = EditConversationMessageRequest {
         content: "Revised prompt".to_string(),
         expected_last_message_id: None,
+        attachment_ids: None,
     };
     assert!(plain_edit.validate().is_ok());
     let encoded_plain_edit = serde_json::to_string(&plain_edit).unwrap();
@@ -612,6 +648,7 @@ fn garde_validates_all_inbound_io_request_payloads() {
     let keyed_edit = EditConversationMessageRequest {
         content: "Revised prompt".to_string(),
         expected_last_message_id: Some(42),
+        attachment_ids: None,
     };
     assert!(keyed_edit.validate().is_ok());
     let encoded_keyed_edit = serde_json::to_string(&keyed_edit).unwrap();
@@ -623,6 +660,25 @@ fn garde_validates_all_inbound_io_request_payloads() {
         EditConversationMessageRequest {
             content: "   \t\n ".to_string(),
             expected_last_message_id: Some(1),
+            attachment_ids: None,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        EditConversationMessageRequest {
+            content: String::new(),
+            expected_last_message_id: Some(1),
+            attachment_ids: Some(vec!["att-1".to_string()]),
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        EditConversationMessageRequest {
+            content: "   ".to_string(),
+            expected_last_message_id: Some(1),
+            attachment_ids: Some(Vec::new()),
         }
         .validate()
         .is_err()
@@ -631,6 +687,7 @@ fn garde_validates_all_inbound_io_request_payloads() {
         EditConversationMessageRequest {
             content: "Valid".to_string(),
             expected_last_message_id: Some(0),
+            attachment_ids: None,
         }
         .validate()
         .is_err()
@@ -639,6 +696,7 @@ fn garde_validates_all_inbound_io_request_payloads() {
         EditConversationMessageRequest {
             content: "Valid".to_string(),
             expected_last_message_id: Some(-3),
+            attachment_ids: None,
         }
         .validate()
         .is_err()
@@ -1042,14 +1100,27 @@ fn sandbox_protocol_validates_requests_and_parses_tool_calls() {
         language: SandboxLanguage::Python,
         code: "print(2 + 2)".to_string(),
         timeout_ms: Some(1_000),
+        conversation_id: Some("conv-1".to_string()),
     };
     assert!(valid.validate().is_ok());
 
     assert!(
         SandboxRunRequest {
             language: SandboxLanguage::Python,
+            code: "print(1)".to_string(),
+            timeout_ms: None,
+            conversation_id: Some("   ".to_string()),
+        }
+        .validate()
+        .is_err()
+    );
+
+    assert!(
+        SandboxRunRequest {
+            language: SandboxLanguage::Python,
             code: "   ".to_string(),
             timeout_ms: None,
+            conversation_id: None,
         }
         .validate()
         .is_err()
@@ -1059,6 +1130,7 @@ fn sandbox_protocol_validates_requests_and_parses_tool_calls() {
             language: SandboxLanguage::Python,
             code: "x".repeat(SANDBOX_MAX_CODE_BYTES + 1),
             timeout_ms: None,
+            conversation_id: None,
         }
         .validate()
         .is_err()
@@ -1068,6 +1140,7 @@ fn sandbox_protocol_validates_requests_and_parses_tool_calls() {
             language: SandboxLanguage::Python,
             code: "1 + 1".to_string(),
             timeout_ms: Some(50),
+            conversation_id: None,
         }
         .validate()
         .is_err()
@@ -1077,6 +1150,7 @@ fn sandbox_protocol_validates_requests_and_parses_tool_calls() {
             language: SandboxLanguage::Python,
             code: "1 + 1".to_string(),
             timeout_ms: Some(20_000),
+            conversation_id: None,
         }
         .validate()
         .is_err()
@@ -1314,4 +1388,73 @@ fn local_weight_protocol_types_and_path_validation() {
             "expected invalid local path `{bad_path}` to fail"
         );
     }
+}
+
+#[test]
+fn attachment_protocol_roundtrips_and_validates_kinds() {
+    use protocol::{
+        ATTACHMENT_MAX_EXTRACTED_BYTES, ATTACHMENT_MAX_FILENAME_CHARS,
+        ATTACHMENT_MAX_FILES_PER_MESSAGE, ATTACHMENT_MAX_PDF_PAGES,
+        ATTACHMENT_MAX_PDF_UPLOAD_BYTES, ATTACHMENT_MAX_TEXT_UPLOAD_BYTES,
+        ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES, ATTACHMENT_SANDBOX_DIR, AttachmentDetail,
+        AttachmentKind, AttachmentSummary,
+    };
+
+    assert_eq!(ATTACHMENT_MAX_FILES_PER_MESSAGE, 5);
+    assert_eq!(ATTACHMENT_MAX_TEXT_UPLOAD_BYTES, 2 * 1024 * 1024);
+    assert_eq!(ATTACHMENT_MAX_PDF_UPLOAD_BYTES, 10 * 1024 * 1024);
+    assert_eq!(ATTACHMENT_MAX_EXTRACTED_BYTES, 2 * 1024 * 1024);
+    assert_eq!(ATTACHMENT_MAX_TOTAL_EXTRACTED_BYTES, 5 * 1024 * 1024);
+    assert_eq!(ATTACHMENT_MAX_PDF_PAGES, 200);
+    assert_eq!(ATTACHMENT_MAX_FILENAME_CHARS, 180);
+    assert_eq!(ATTACHMENT_SANDBOX_DIR, "/attachments");
+
+    for (kind, expected, is_data) in [
+        (AttachmentKind::Code, "code", true),
+        (AttachmentKind::Text, "text", true),
+        (AttachmentKind::Markdown, "markdown", true),
+        (AttachmentKind::Json, "json", true),
+        (AttachmentKind::Csv, "csv", true),
+        (AttachmentKind::Pdf, "pdf", false),
+    ] {
+        assert_eq!(kind.as_str(), expected);
+        assert_eq!(kind.is_sandbox_data_file(), is_data);
+        assert_eq!(expected.parse::<AttachmentKind>().unwrap(), kind);
+        assert_eq!(
+            expected
+                .to_ascii_uppercase()
+                .parse::<AttachmentKind>()
+                .unwrap(),
+            kind
+        );
+    }
+    assert!("image".parse::<AttachmentKind>().is_err());
+
+    let detail = AttachmentDetail {
+        summary: AttachmentSummary {
+            id: "att-1".to_string(),
+            filename: "sales.csv".to_string(),
+            kind: AttachmentKind::Csv,
+            media_type: "text/csv".to_string(),
+            size_bytes: 128,
+            extracted_chars: 128,
+            page_count: None,
+            truncated: false,
+            created_at: 1_700_000_000_000,
+        },
+        content_text: "region,total\nwest,42\n".to_string(),
+    };
+    let encoded = serde_json::to_string(&detail).unwrap();
+    assert!(!encoded.contains("page_count"));
+    assert_eq!(
+        serde_json::from_str::<AttachmentDetail>(&encoded).unwrap(),
+        detail
+    );
+
+    // Legacy StoredMessage JSON without `attachments` deserializes cleanly.
+    let legacy_msg: StoredMessage = serde_json::from_str(
+        r#"{"id":1,"role":"user","content":"Hello","weights_name":null,"created_at":1}"#,
+    )
+    .unwrap();
+    assert!(legacy_msg.attachments.is_empty());
 }

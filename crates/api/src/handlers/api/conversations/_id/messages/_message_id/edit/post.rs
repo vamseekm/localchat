@@ -5,9 +5,10 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use protocol::{ChatMessage, EditConversationMessageRequest, Role};
+use protocol::{EditConversationMessageRequest, Role};
 
 use crate::{
+    attachment_context::{append_sandbox_system_note, assemble_turn_context, to_sandbox_files},
     http_error::ApiError,
     persisting_stream::{PersistTarget, PersistingStream},
     sse::{single_error_sse, sse_response},
@@ -16,15 +17,16 @@ use crate::{
 };
 
 /// Handles `POST /api/conversations/{id}/messages/{message_id}/edit`, streaming a fresh reply from
-/// the edited user prompt using current active weights and settings, and atomically soft-deleting
-/// the original user prompt plus all downstream turns only when non-empty reply tokens commit.
+/// the edited user prompt (with preserved or updated attachments) using current active weights and
+/// settings, and atomically soft-deleting the original user prompt plus all downstream turns only
+/// when non-empty reply tokens commit.
 ///
 /// # Error responses
-/// - `400 Bad Request` if `message_id <= 0`, if `garde` validation rejects the request body, or if
-///   `message_id` refers to an assistant message.
+/// - `400 Bad Request` if `message_id <= 0`, if `garde` validation rejects the request body, if
+///   `message_id` refers to an assistant message, or if requested attachments are invalid.
 /// - `404 Not Found` if conversation `id` or active message `message_id` does not exist.
-/// - `409 Conflict` if `expected_last_message_id` does not match the latest active message in the
-///   conversation.
+/// - `409 Conflict` if `expected_last_message_id` does not match the latest active message or if a
+///   requested attachment belongs to another message.
 /// - Single SSE [`protocol::StreamEvent::Error`] frame if inference weights are not ready, leaving
 ///   SQLite unchanged.
 pub(crate) async fn handle(
@@ -80,12 +82,35 @@ pub(crate) async fn handle(
         ));
     };
 
+    // Resolve and validate kept/added attachments for the edited turn before streaming begins.
+    let user_content = req.content.trim().to_string();
+    let target_attachments = state
+        .storage
+        .resolve_edit_attachments(&id, message_id, req.attachment_ids.as_deref())
+        .await?;
+    if user_content.is_empty() && target_attachments.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "must provide a message or at least one attachment",
+        ));
+    }
+    let all_attachments = state.storage.load_conversation_attachments(&id).await?;
+
     // Resolve the effective per-conversation system prompt atomically before streaming.
     let mut params = settings.generation_params();
     params.system_prompt = state
         .storage
         .resolve_conversation_system_prompt(&id)
         .await?;
+
+    let (prompt_messages, mounted) = assemble_turn_context(
+        &conversation.messages[..target_idx],
+        &all_attachments,
+        Some((&user_content, &target_attachments)),
+        params.context_length,
+    );
+    append_sandbox_system_note(&mut params.system_prompt, params.enable_python, &mounted);
+    let sandbox_files = to_sandbox_files(&mounted);
 
     // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
     let turn_guard = state.engine.acquire_activity_guard();
@@ -96,20 +121,6 @@ pub(crate) async fn handle(
         return Ok(single_error_sse(message));
     }
 
-    // Build prompt context from all earlier turns plus the trimmed edited user prompt.
-    let user_content = req.content.trim().to_string();
-    let mut prompt_messages: Vec<ChatMessage> = conversation.messages[..target_idx]
-        .iter()
-        .map(|msg| ChatMessage {
-            role: msg.role,
-            content: msg.content.clone(),
-        })
-        .collect();
-    prompt_messages.push(ChatMessage {
-        role: Role::User,
-        content: user_content.clone(),
-    });
-
     // Start streaming and commit soft-delete + edited turn + reply atomically only on flush.
     let weights_name = state
         .active_weights_name()
@@ -118,6 +129,7 @@ pub(crate) async fn handle(
         prompt_messages,
         params,
         settings.enable_web_search,
+        sandbox_files,
         turn_guard,
     ) {
         Ok(rx) => sse_response(PersistingStream::new(
@@ -128,6 +140,7 @@ pub(crate) async fn handle(
                 target_message_id: message_id,
                 expected_last_message_id,
                 user_content,
+                attachment_ids: req.attachment_ids,
             },
             weights_name,
             settings.active_weight_id,

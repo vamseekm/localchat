@@ -8,13 +8,14 @@ All `lib.rs` and `mod.rs` files are pure facades exporting only types and module
 | Production crate | Responsibility | Mirror test crate |
 | --- | --- | --- |
 | `crates/protocol` | Wire DTOs, `<think>` parser, `garde` validators, `sse` parser (`native` + `wasm32`) | `tests/protocol` (`protocol-tests`) |
-| `crates/storage` | Async SQLite (`diesel` + `diesel-async`) settings, conversations, soft deletes | `tests/storage` (`storage-tests`) |
+| `crates/attachments` | Local file validation, UTF-8/PDF text extraction (`pdf-extract`), prompt injection, and `/attachments` sandbox projection | `tests/attachments` (`attachments-tests`) |
+| `crates/storage` | Async SQLite (`diesel` + `diesel-async`) settings, conversations, attachments, soft deletes | `tests/storage` (`storage-tests`) |
 | `crates/weights` | Hugging Face catalog (`hf-hub 1.0` + Xet) and local GGUF cache manager | `tests/weights` (`weights-tests`) |
 | `crates/inference` | Embedded GGUF (`llama-cpp-2`) inference engine (`LlamaCppEngine`) | `tests/inference` (`inference-tests`) |
 | `crates/research` | DuckDuckGo web search and SSRF-guarded page reading | `tests/research` (`research-tests`) |
 | `crates/tools` | Reusable LLM `Tool` trait, `ToolRegistry`, `ToolPrompt`, and `WebSearchTool` | `tests/tools` (`tools-tests`) |
 | `crates/sandbox` | Pure-Rust embedded Python sandbox (`monty 1.7.0`) | `tests/sandbox` (`sandbox-tests`) |
-| `crates/api` | Pure Axum HTTP/SSE adapter wiring routes to `storage`, `weights`, `inference`, `tools`, and `sandbox` | `tests/api` (`api-tests`) |
+| `crates/api` | Pure Axum HTTP/SSE adapter wiring routes to `attachments`, `storage`, `weights`, `inference`, `tools`, and `sandbox` | `tests/api` (`api-tests`) |
 | `crates/backend` | Self-contained `localchat` server binary + embedded static web assets (`WebAssets`) | `tests/backend` (`backend-tests`) |
 | `web/` | SvelteKit browser application | `web/tests/` |
 
@@ -43,6 +44,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 - Seeded README screenshots: `just screenshots` runs `web/scripts/capture-screenshots.mjs` with in-memory `/api/**` fixtures (`web/scripts/screenshot-fixtures.mjs`, tested by `web/tests/screenshots/fixtures.test.js`) to regenerate the six `docs/localchat-*.png` files without touching `localchat.db` or external networks.
 - Mirror tests:
   - `cargo test -p protocol-tests`
+  - `cargo test -p attachments-tests`
   - `cargo test -p storage-tests`
   - `cargo test -p weights-tests`
   - `cargo test -p inference-tests`

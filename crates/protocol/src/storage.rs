@@ -3,7 +3,7 @@ use std::str::FromStr;
 use garde::Validate;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{chat::Role, research::WebSource, validate};
+use crate::{attachments::AttachmentSummary, chat::Role, research::WebSource, validate};
 
 /// Default title assigned to new untitled conversations.
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New chat";
@@ -319,6 +319,8 @@ pub struct StoredMessage {
     pub weights_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<WebSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentSummary>,
     pub created_at: i64,
 }
 
@@ -410,8 +412,12 @@ pub struct UpdateConversationRequest {
 /// Request body accepted by `POST /api/conversations/{id}/messages`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
 pub struct SendConversationMessageRequest {
-    #[garde(custom(validate::non_blank))]
+    #[serde(default)]
+    #[garde(custom(validate::message_content_or_attachments(&self.attachment_ids)))]
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(custom(validate::attachment_ids))]
+    pub attachment_ids: Vec<String>,
 }
 
 /// Optional request body accepted by `POST /api/conversations/{id}/regenerate`.
@@ -425,11 +431,15 @@ pub struct RegenerateReplyRequest {
 /// Request body accepted by `POST /api/conversations/{id}/messages/{message_id}/edit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
 pub struct EditConversationMessageRequest {
-    #[garde(custom(validate::non_blank))]
+    #[serde(default)]
+    #[garde(custom(validate::edit_content_or_attachments(&self.attachment_ids)))]
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(range(min = 1))]
     pub expected_last_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(custom(validate::optional_attachment_ids))]
+    pub attachment_ids: Option<Vec<String>>,
 }
 
 /// Request body accepted by `POST /api/conversations/{id}/fork`.

@@ -5,9 +5,10 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use protocol::{ChatMessage, RegenerateReplyRequest, Role};
+use protocol::{RegenerateReplyRequest, Role};
 
 use crate::{
+    attachment_context::{append_sandbox_system_note, assemble_turn_context, to_sandbox_files},
     http_error::ApiError,
     persisting_stream::{PersistTarget, PersistingStream},
     sse::{single_error_sse, sse_response},
@@ -16,8 +17,8 @@ use crate::{
 };
 
 /// Handles `POST /api/conversations/{id}/regenerate`, streaming a fresh replacement for the latest
-/// assistant reply using current active weights and settings, and atomically soft-deleting the old
-/// reply only when non-empty replacement tokens commit to SQLite.
+/// assistant reply using current active weights, attachments, and settings, and atomically
+/// soft-deleting the old reply only when non-empty replacement tokens commit to SQLite.
 ///
 /// # Error responses
 /// - `400 Bad Request` if `garde` validation rejects the request body, if the conversation does
@@ -65,12 +66,18 @@ pub(crate) async fn handle(
         ));
     }
 
-    // Resolve the effective per-conversation system prompt atomically before streaming.
+    // Load active attachments and resolve the effective per-conversation system prompt atomically.
+    let conv_attachments = state.storage.load_conversation_attachments(&id).await?;
     let mut params = settings.generation_params();
     params.system_prompt = state
         .storage
         .resolve_conversation_system_prompt(&id)
         .await?;
+
+    let (prompt_messages, mounted) =
+        assemble_turn_context(prompt_rows, &conv_attachments, None, params.context_length);
+    append_sandbox_system_note(&mut params.system_prompt, params.enable_python, &mounted);
+    let sandbox_files = to_sandbox_files(&mounted);
 
     // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
     let turn_guard = state.engine.acquire_activity_guard();
@@ -81,15 +88,8 @@ pub(crate) async fn handle(
         return Ok(single_error_sse(message));
     }
 
-    // Build prompt context excluding the superseded assistant reply and start streaming.
+    // Start streaming replacement reply excluding the superseded assistant turn.
     let expected_message_id = last.id;
-    let prompt_messages: Vec<ChatMessage> = prompt_rows
-        .iter()
-        .map(|msg| ChatMessage {
-            role: msg.role,
-            content: msg.content.clone(),
-        })
-        .collect();
     let weights_name = state
         .active_weights_name()
         .unwrap_or_else(|| state.engine.status().weights_name);
@@ -97,6 +97,7 @@ pub(crate) async fn handle(
         prompt_messages,
         params,
         settings.enable_web_search,
+        sandbox_files,
         turn_guard,
     ) {
         Ok(rx) => sse_response(PersistingStream::new(

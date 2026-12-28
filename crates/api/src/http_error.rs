@@ -1,3 +1,4 @@
+use attachments::AttachmentError;
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -78,5 +79,20 @@ impl From<UnloadError> for ApiError {
             UnloadError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, err.to_string())
+    }
+}
+
+impl From<AttachmentError> for ApiError {
+    /// Maps a domain [`AttachmentError`] into a plain-text HTTP `400`, `413`, `415`, `422`, or
+    /// `500` response.
+    fn from(err: AttachmentError) -> Self {
+        let (status, msg) = match err {
+            AttachmentError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
+            AttachmentError::UnsupportedMediaType(msg) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, msg),
+            AttachmentError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg),
+            AttachmentError::Unprocessable(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
+            AttachmentError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+        };
+        Self::new(status, msg)
     }
 }
