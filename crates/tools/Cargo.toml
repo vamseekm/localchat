@@ -10,4 +10,6 @@ repository.workspace = true
 futures.workspace = true
 protocol = { path = "../protocol" }
 research = { path = "../research" }
+sandbox = { path = "../sandbox" }
+serde_json.workspace = true
 tokio = { version = "1", features = ["rt", "sync"] }

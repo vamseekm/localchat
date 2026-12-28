@@ -355,6 +355,7 @@ struct llama_rs_chat_session {
     std::string prompt;
     std::string emitted_reasoning;
     std::string emitted_content;
+    bool supports_tools = false;
     bool finished = false;
 };
 
@@ -467,6 +468,7 @@ extern "C" struct llama_rs_chat_session * llama_rs_chat_session_init(
             caps.contains("supports_tools") &&
             caps["supports_tools"].is_boolean() &&
             caps["supports_tools"].get<bool>();
+        session->supports_tools = supports_tools;
 
         common_chat_templates_inputs inputs;
         inputs.use_jinja = true;
@@ -615,6 +617,14 @@ extern "C" bool llama_rs_chat_session_grammar_lazy(const struct llama_rs_chat_se
         return false;
     }
     return session->params.grammar_lazy;
+}
+
+extern "C" bool llama_rs_chat_session_supports_tools(
+    const struct llama_rs_chat_session * session) {
+    if (!session) {
+        return false;
+    }
+    return session->supports_tools;
 }
 
 extern "C" size_t llama_rs_chat_session_preserved_tokens_count(

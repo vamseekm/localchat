@@ -68,12 +68,12 @@ impl ApiServer {
             initial_settings.context_length,
             initial_settings.kv_cache_quant,
         );
-        let tools = config
-            .tools
-            .unwrap_or_else(|| Arc::new(ToolRegistry::with_default_web_research()));
         let sandbox: Arc<dyn SandboxRunner> = config
             .sandbox
             .unwrap_or_else(|| Arc::new(MontySandbox::new()));
+        let tools = config
+            .tools
+            .unwrap_or_else(|| Arc::new(ToolRegistry::with_default_tools(Arc::clone(&sandbox))));
 
         let state = Arc::new(AppState {
             engine,

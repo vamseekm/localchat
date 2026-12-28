@@ -177,6 +177,9 @@ extern "C" {
     pub fn llama_rs_chat_session_grammar_lazy(session: *const llama_rs_chat_session) -> bool;
 }
 extern "C" {
+    pub fn llama_rs_chat_session_supports_tools(session: *const llama_rs_chat_session) -> bool;
+}
+extern "C" {
     pub fn llama_rs_chat_session_preserved_tokens_count(
         session: *const llama_rs_chat_session,
     ) -> usize;

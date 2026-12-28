@@ -24,8 +24,9 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::vocab::LlamaVocab;
 use protocol::{
-    CONTEXT_LENGTH_MIN, ChatMessage, GenerationParams, KvCacheQuant, StreamEvent, THINK_CLOSE_TAG,
-    THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, WeightHealthResponse,
+    CONTEXT_LENGTH_MIN, GenerationParams, InferenceEvent, InferenceMessage, KvCacheQuant,
+    THINK_CLOSE_TAG, THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, ToolCall,
+    WeightHealthResponse,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -54,9 +55,9 @@ fn global_llama_backend() -> Result<&'static LlamaBackend> {
 
 /// One generation request dispatched to the loaded weights' dedicated worker thread.
 struct GenerationJob {
-    messages: Vec<ChatMessage>,
+    messages: Vec<InferenceMessage>,
     params: GenerationParams,
-    tx: UnboundedSender<StreamEvent>,
+    tx: UnboundedSender<InferenceEvent>,
     activity: ActivityGuard,
 }
 
@@ -211,10 +212,10 @@ impl InferenceEngine for LlamaCppEngine {
     }
 
     /// Dispatches token generation onto the loaded weights' dedicated worker thread and streams
-    /// [`StreamEvent`] frames over an unbounded channel.
+    /// [`InferenceEvent`] frames over an unbounded channel.
     ///
-    /// Runtime generation failures after streaming starts are sent as [`StreamEvent::Error`] on the
-    /// channel. Dropping the returned receiver stops generation cleanly while preserving valid
+    /// Runtime generation failures after streaming starts are sent as [`InferenceEvent::Error`] on
+    /// the channel. Dropping the returned receiver stops generation cleanly while preserving valid
     /// cached prompt prefix state.
     ///
     /// # Errors
@@ -225,9 +226,9 @@ impl InferenceEngine for LlamaCppEngine {
     /// Panics if the internal engine state mutex is poisoned.
     fn stream_chat(
         &self,
-        messages: Vec<ChatMessage>,
+        messages: Vec<InferenceMessage>,
         params: GenerationParams,
-    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+    ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
         let (loaded, guard) = self.lifecycle.acquire_ready()?;
         let (tx, rx) = mpsc::unbounded();
         let job = GenerationJob {
@@ -291,15 +292,15 @@ fn weights_worker_loop(
         );
 
         // Drop `activity` BEFORE sending the terminal event so an immediate `unload_weights()`
-        // after `StreamEvent::Done` or `Error` never races with active lease counts.
+        // after `InferenceEvent::Done` or `Error` never races with active lease counts.
         drop(activity);
         match outcome {
             Ok(true) => {
-                let _ = tx.unbounded_send(StreamEvent::Done);
+                let _ = tx.unbounded_send(InferenceEvent::Done);
             }
             Ok(false) => {}
             Err(err) => {
-                let _ = tx.unbounded_send(StreamEvent::Error(err.to_string()));
+                let _ = tx.unbounded_send(InferenceEvent::Error(err.to_string()));
             }
         }
         if shutdown.load(Ordering::Acquire) {
@@ -312,8 +313,8 @@ fn weights_worker_loop(
 }
 
 /// Runs prompt windowing, context reuse/reallocation, prefix rewind, prefill, and autoregressive
-/// sampling for `messages`, pushing [`StreamEvent::Context`] and UTF-8-safe [`StreamEvent::Token`]
-/// frames to `tx`.
+/// sampling for `messages`, pushing [`InferenceEvent::Context`], UTF-8-safe
+/// [`InferenceEvent::Token`], and optional [`InferenceEvent::ToolCalls`] frames to `tx`.
 ///
 /// Returns `Ok(true)` when generation completed normally or `Ok(false)` when `tx` closed early or
 /// worker shutdown was requested.
@@ -326,9 +327,9 @@ fn run_generation<'a>(
     weights: &'a LlamaModel,
     slot: &mut Option<LiveContext<'a>>,
     tracker: &mut PrefixCacheTracker<SeqState>,
-    messages: &[ChatMessage],
+    messages: &[InferenceMessage],
     params: &GenerationParams,
-    tx: &UnboundedSender<StreamEvent>,
+    tx: &UnboundedSender<InferenceEvent>,
     shutdown: &AtomicBool,
 ) -> Result<bool> {
     let cancelled = || tx.is_closed() || shutdown.load(Ordering::Acquire);
@@ -359,7 +360,7 @@ fn run_generation<'a>(
             slice,
             params.system_prompt.as_deref(),
             params.enable_thinking,
-            params.enable_python,
+            &params.tools,
         )?;
         let tokens = tokenize_prompt(&vocab, session.prompt(), bos_text.as_deref());
         if tokens.is_empty() {
@@ -373,7 +374,7 @@ fn run_generation<'a>(
     let omitted_messages = selection.omitted_messages;
     let prompt_token_ids: Vec<i32> = prompt_tokens.iter().map(|token| token.0).collect();
 
-    // Collect control tokens and stop strings required by the streaming parser and tool loop.
+    // Collect control tokens and stop strings required by the streaming parser and fallback tools.
     let mut preserved_tokens: HashSet<String> = session
         .preserved_tokens()
         .into_iter()
@@ -381,7 +382,7 @@ fn run_generation<'a>(
         .collect();
     preserved_tokens.insert(THINK_OPEN_TAG.to_string());
     preserved_tokens.insert(THINK_CLOSE_TAG.to_string());
-    if params.enable_python {
+    if !params.tools.is_empty() {
         preserved_tokens.insert(TOOL_CALL_OPEN_TAG.to_string());
         preserved_tokens.insert(TOOL_CALL_CLOSE_TAG.to_string());
     }
@@ -423,7 +424,7 @@ fn run_generation<'a>(
 
     // Publish initial prompt token usage and omission count before prefill/token streaming.
     if tx
-        .unbounded_send(StreamEvent::Context(window.usage(
+        .unbounded_send(InferenceEvent::Context(window.usage(
             prompt_token_count,
             0,
             omitted_messages,
@@ -522,7 +523,7 @@ struct TurnDecodeContext<'a> {
     checkpoint_boundary: Option<usize>,
     preserved_tokens: &'a HashSet<String>,
     additional_stops: &'a [String],
-    tx: &'a UnboundedSender<StreamEvent>,
+    tx: &'a UnboundedSender<InferenceEvent>,
     shutdown: &'a AtomicBool,
 }
 
@@ -639,6 +640,7 @@ fn execute_turn_decode(
     let output_cap = turn.params.max_output_tokens.unwrap_or(u32::MAX);
     let mut generated_tokens: u32 = 0;
     let mut hit_output_limit = false;
+    let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
 
     while pos < max_pos {
         if cancelled() {
@@ -676,10 +678,21 @@ fn execute_turn_decode(
                     raw_tail.drain(..boundary);
                 }
             }
-            if let Some(emitted) = session.feed_formatted(&text, token.0)?
-                && turn.tx.unbounded_send(StreamEvent::Token(emitted)).is_err()
+            let step = session.feed_formatted(&text, token.0)?;
+            if let Some(emitted) = step.token
+                && turn
+                    .tx
+                    .unbounded_send(InferenceEvent::Token(emitted))
+                    .is_err()
             {
                 return Ok(false);
+            }
+            if !step.tool_calls.is_empty() {
+                // Stop decoding immediately after a fallback `<tool_call>` closes so weights
+                // cannot hallucinate a `<tool_response>` turn.
+                generated_tokens = generated_tokens.saturating_add(1);
+                pending_tool_calls.extend(step.tool_calls);
+                break;
             }
         }
 
@@ -709,22 +722,47 @@ fn execute_turn_decode(
         last_idx = 0;
     }
 
-    // Phase 4: Flush remaining buffered UTF-8 bytes, finalize chat parsing, and emit final usage.
-    if let Some(tail) = utf8.finish()
-        && !tail.is_empty()
-        && let Some(emitted) = session.feed_formatted(&tail, -1)?
-        && turn.tx.unbounded_send(StreamEvent::Token(emitted)).is_err()
-    {
-        return Ok(false);
+    // Phase 4: Flush remaining buffered UTF-8 bytes, finalize chat parsing, emit structured tool
+    // calls before Context and Done, and report final context usage.
+    if pending_tool_calls.is_empty() {
+        if let Some(tail) = utf8.finish()
+            && !tail.is_empty()
+        {
+            let step = session.feed_formatted(&tail, -1)?;
+            if let Some(emitted) = step.token
+                && turn
+                    .tx
+                    .unbounded_send(InferenceEvent::Token(emitted))
+                    .is_err()
+            {
+                return Ok(false);
+            }
+            pending_tool_calls.extend(step.tool_calls);
+        }
+        if pending_tool_calls.is_empty() {
+            let final_step = session.finish_formatted()?;
+            if let Some(emitted) = final_step.token
+                && turn
+                    .tx
+                    .unbounded_send(InferenceEvent::Token(emitted))
+                    .is_err()
+            {
+                return Ok(false);
+            }
+            pending_tool_calls.extend(final_step.tool_calls);
+        }
     }
-    if let Some(emitted) = session.finish_formatted()?
-        && turn.tx.unbounded_send(StreamEvent::Token(emitted)).is_err()
+    if !pending_tool_calls.is_empty()
+        && turn
+            .tx
+            .unbounded_send(InferenceEvent::ToolCalls(pending_tool_calls))
+            .is_err()
     {
         return Ok(false);
     }
     Ok(turn
         .tx
-        .unbounded_send(StreamEvent::Context(turn.window.usage(
+        .unbounded_send(InferenceEvent::Context(turn.window.usage(
             turn.prompt_token_count,
             generated_tokens,
             turn.omitted_messages,
@@ -905,7 +943,7 @@ fn compute_turn_boundary(
     template_str: Option<&str>,
     bos_text: Option<&str>,
     eos_text: Option<&str>,
-    selected_messages: &[ChatMessage],
+    selected_messages: &[InferenceMessage],
     params: &GenerationParams,
     prompt_token_ids: &[i32],
 ) -> Option<usize> {
@@ -916,7 +954,7 @@ fn compute_turn_boundary(
         selected_messages,
         params.system_prompt.as_deref(),
         params.enable_thinking,
-        params.enable_python,
+        &params.tools,
     )
     .ok()?;
     let prefix_tokens = tokenize_prompt(vocab, &prefix_str, bos_text);

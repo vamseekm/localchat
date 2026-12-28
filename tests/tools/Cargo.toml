@@ -13,5 +13,7 @@ path = "tests/tools.rs"
 futures.workspace = true
 protocol = { path = "../../crates/protocol" }
 research = { path = "../../crates/research" }
+sandbox = { path = "../../crates/sandbox" }
+serde_json.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tools = { path = "../../crates/tools" }

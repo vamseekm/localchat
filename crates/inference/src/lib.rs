@@ -5,7 +5,7 @@
 //! alias, [`UnloadError`], [`ActivityGuard`], [`WeightsLifecycle`], [`ContextWindow`] /
 //! [`ContextSelection`] context-window planning, [`ContextPoolConfig`] / [`PrefixReusePlan`] /
 //! [`PartialCheckpoint`] / [`PartialCheckpointStore`] / [`PrefixCacheTracker`] KV-cache reuse
-//! planning, [`ChatSession`] / [`ChatDelta`] / [`ChatToolCall`] template-and-stream parser, and
+//! planning, [`ChatSession`] / [`ChatDelta`] / [`ChatStep`] template-and-stream parser, and
 //! [`LlamaCppEngine`].
 
 mod chat_session;
@@ -18,7 +18,7 @@ mod prompt;
 mod state;
 mod utf8;
 
-pub use chat_session::{ChatDelta, ChatSession, ChatToolCall};
+pub use chat_session::{ChatDelta, ChatSession, ChatStep};
 pub use context::{ContextSelection, ContextWindow};
 pub use error::UnloadError;
 pub use interface::{BoxFuture, InferenceEngine, WeightsTarget};

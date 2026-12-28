@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures::channel::mpsc::UnboundedReceiver;
-use protocol::{ChatMessage, GenerationParams, StreamEvent, WeightHealthResponse, WeightsFormat};
+use protocol::{
+    GenerationParams, InferenceEvent, InferenceMessage, WeightHealthResponse, WeightsFormat,
+};
 
 use crate::{ActivityGuard, UnloadError};
 
@@ -64,7 +66,7 @@ pub trait InferenceEngine: Send + Sync {
     /// or the previous load failed.
     fn stream_chat(
         &self,
-        messages: Vec<ChatMessage>,
+        messages: Vec<InferenceMessage>,
         params: GenerationParams,
-    ) -> Result<UnboundedReceiver<StreamEvent>, String>;
+    ) -> Result<UnboundedReceiver<InferenceEvent>, String>;
 }

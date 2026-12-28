@@ -1,3 +1,5 @@
+//! Shared runtime state and unified chat-stream adapter for `/api/*` HTTP handlers.
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -5,13 +7,17 @@ use std::time::Duration;
 
 use futures::Stream;
 use inference::{ActivityGuard, InferenceEngine, WeightsTarget};
-use protocol::{ChatMessage, EngineStatus, GenerationParams, StreamEvent, WeightsResponse};
+use protocol::{
+    ChatMessage, EngineStatus, GenerationParams, PYTHON_TOOL_NAME, StreamEvent,
+    WEB_SEARCH_TOOL_NAME, WeightsResponse,
+};
 use sandbox::{SandboxFile, SandboxRunner};
 use storage::Storage;
 use tools::ToolRegistry;
 use weights::{WeightError, WeightStore};
 
-use crate::tool_loop::{ChatEventStream, wrap_python_tool_loop};
+/// Boxed [`StreamEvent`] stream returned by [`AppState::start_chat_stream`].
+pub(crate) type ChatEventStream = Pin<Box<dyn Stream<Item = StreamEvent> + Send>>;
 
 /// Shared runtime state injected into all `/api/*` HTTP route handlers.
 pub(crate) struct AppState {
@@ -34,6 +40,12 @@ impl AppState {
         let health = self.engine.status();
         matches!(health.status, EngineStatus::Ready | EngineStatus::Loading)
             .then_some(health.weights_name)
+    }
+
+    /// Returns `true` when `enable_python` is enabled in settings and the active [`ToolRegistry`]
+    /// has the built-in `run_python` tool registered.
+    pub(crate) fn python_tool_enabled(&self, enable_python: bool) -> bool {
+        enable_python && self.tools.contains(PYTHON_TOOL_NAME)
     }
 
     /// Resolves a verified cached catalog weight into an [`WeightsTarget`] ready to load.
@@ -89,9 +101,9 @@ impl AppState {
             .map_err(|err| format!("Failed to reload idle weights: {err}"))
     }
 
-    /// Starts either direct local inference or a tool-enabled chat stream combining optional web
-    /// research (`enable_web_search`) and bounded embedded Python execution (`params.enable_python`),
-    /// keeping `guard` pinned until the returned stream finishes or drops.
+    /// Starts a unified native tool-calling chat stream over [`ToolRegistry::run_chat`] with
+    /// optional `web_search` and `run_python` tools enabled, keeping `guard` pinned until the
+    /// returned stream finishes or drops.
     ///
     /// # Errors
     /// Returns the inference engine's readiness error when weights are not ready.
@@ -100,29 +112,25 @@ impl AppState {
         messages: Vec<ChatMessage>,
         params: GenerationParams,
         enable_web_search: bool,
+        enable_python: bool,
         sandbox_files: Vec<SandboxFile>,
         guard: ActivityGuard,
     ) -> Result<ChatEventStream, String> {
-        let initial_rx: ChatEventStream =
-            if !enable_web_search || self.engine.status().status != EngineStatus::Ready {
-                Box::pin(self.engine.stream_chat(messages.clone(), params.clone())?)
-            } else {
-                let engine = Arc::clone(&self.engine);
-                Box::pin(
-                    self.tools
-                        .run_chat(messages.clone(), params.clone(), move |msgs, p| {
-                            engine.stream_chat(msgs, p)
-                        }),
-                )
-            };
-        let inner = wrap_python_tool_loop(
-            Arc::clone(&self.engine),
-            Arc::clone(&self.sandbox),
-            initial_rx,
+        let mut enabled_tools = Vec::new();
+        if enable_web_search {
+            enabled_tools.push(WEB_SEARCH_TOOL_NAME);
+        }
+        if enable_python {
+            enabled_tools.push(PYTHON_TOOL_NAME);
+        }
+        let engine = Arc::clone(&self.engine);
+        let inner: ChatEventStream = Box::pin(self.tools.run_chat(
             messages,
             params,
+            &enabled_tools,
             sandbox_files,
-        );
+            move |msgs, p| engine.stream_chat(msgs, p),
+        )?);
         Ok(Box::pin(GuardedStream {
             inner,
             guard: Some(guard),

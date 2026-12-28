@@ -3,8 +3,7 @@
 
 use anyhow::Result;
 use protocol::{
-    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, ChatMessage, ContextUsage, MAX_OUTPUT_TOKENS_MIN,
-    PythonToolCall, Role, TOOL_RESPONSE_CLOSE_TAG, TOOL_RESPONSE_OPEN_TAG,
+    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, ContextUsage, InferenceMessage, MAX_OUTPUT_TOKENS_MIN,
 };
 
 /// Result of fitting a conversation into a [`ContextWindow`] via [`ContextWindow::select_window`].
@@ -63,7 +62,8 @@ impl ContextWindow {
     }
 
     /// Selects the longest suffix of `messages` that fits within [`Self::prompt_budget`],
-    /// binary-searching clean user-turn boundaries without breaking an active Python tool chain.
+    /// binary-searching clean user-turn boundaries without breaking an active multi-step tool
+    /// chain.
     ///
     /// When even the latest active turn exceeds [`Self::prompt_budget`], allows it as long as at
     /// least [`MAX_OUTPUT_TOKENS_MIN`] tokens remain inside [`Self::context_limit`].
@@ -73,11 +73,11 @@ impl ContextWindow {
     /// active latest turn exceeds `context_limit - 128` tokens.
     pub fn select_window<T, F>(
         &self,
-        messages: &[ChatMessage],
+        messages: &[InferenceMessage],
         mut render: F,
     ) -> Result<ContextSelection<T>>
     where
-        F: FnMut(&[ChatMessage]) -> Result<(T, u32)>,
+        F: FnMut(&[InferenceMessage]) -> Result<(T, u32)>,
     {
         if messages.is_empty() {
             anyhow::bail!("cannot build context window for empty conversation");
@@ -199,17 +199,15 @@ impl ContextWindow {
 
 /// Collects candidate slice start indices (`> 0`) for sliding-window trimming.
 ///
-/// Prefers real `Role::User` boundaries (excluding active `<tool_response>` turns) up to the
-/// start of the active trailing turn so a Python `<tool_call>` + `<tool_response>` exchange stays
-/// bound to its triggering user prompt. Falls back to `1..messages.len()` only for stateless
-/// payloads containing no user turn boundaries.
-fn trim_candidates(messages: &[ChatMessage]) -> Vec<usize> {
+/// Prefers [`InferenceMessage::User`] turn boundaries up to the start of the active trailing turn
+/// so structured `Assistant` tool-call and `Tool` result chains stay bound to their triggering
+/// user prompt. Falls back to `1..messages.len()` only for stateless payloads containing no user
+/// turn boundaries.
+fn trim_candidates(messages: &[InferenceMessage]) -> Vec<usize> {
     let user_starts: Vec<usize> = messages
         .iter()
         .enumerate()
-        .filter_map(|(idx, msg)| {
-            (msg.role == Role::User && !is_active_tool_response(messages, idx)).then_some(idx)
-        })
+        .filter_map(|(idx, msg)| matches!(msg, InferenceMessage::User { .. }).then_some(idx))
         .collect();
 
     if let Some(&active_start) = user_starts.last() {
@@ -220,22 +218,6 @@ fn trim_candidates(messages: &[ChatMessage]) -> Vec<usize> {
     }
 
     (1..messages.len()).collect()
-}
-
-/// Returns `true` when `messages[idx]` is a `<tool_response>` turn paired with an immediately
-/// preceding assistant `<tool_call>` message.
-fn is_active_tool_response(messages: &[ChatMessage], idx: usize) -> bool {
-    if idx == 0 || messages[idx].role != Role::User {
-        return false;
-    }
-    let prev = &messages[idx - 1];
-    if prev.role != Role::Assistant {
-        return false;
-    }
-    let trimmed = messages[idx].content.trim();
-    trimmed.starts_with(TOOL_RESPONSE_OPEN_TAG)
-        && trimmed.ends_with(TOOL_RESPONSE_CLOSE_TAG)
-        && PythonToolCall::find_first(&prev.content).is_some()
 }
 
 /// Rounds `value` up to the next multiple of `step` without overflowing `u32`.

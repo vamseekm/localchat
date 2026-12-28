@@ -7,9 +7,9 @@ Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/mo
 - `crates/attachments`: Local file attachment domain crate (`pdf-extract`) exporting `AttachmentError`, `AttachmentExtractor`, `ExtractedAttachment`, `AttachmentPrompt`, `PromptAttachment`, `PromptMessage`, `SandboxAttachment`, and `SandboxProjection` (zero HTTP, storage, weights, sandbox, or inference coupling).
 - `crates/storage`: Async embedded SQLite (`diesel` + `diesel-async`) persistence crate exporting `Storage`, `StorageError`, `NewLocalWeight`, `NewAttachment`, `StoredAttachment`, and `UserMessageEdit` (zero HTTP server or UI coupling).
 - `crates/weights`: Local GGUF weights crate owning `CatalogWeight`, `CatalogVariant`, `InspectedLocalWeight`, `WeightStore`, `ResolvedWeights`, and `WeightError` (zero HTTP server coupling).
-- `crates/inference`: Embedded in-process GGUF inference crate (`llama-cpp-2`) exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, `UnloadError`, `ActivityGuard`, `WeightsLifecycle`, `ContextWindow`, `ContextSelection`, `ContextPoolConfig`, `PrefixReusePlan`, `PartialCheckpoint`, `PartialCheckpointStore`, `PrefixCacheTracker`, `ChatSession`, `ChatDelta`, `ChatToolCall`, and `LlamaCppEngine`.
+- `crates/inference`: Embedded in-process GGUF inference crate (`llama-cpp-2`) exporting `InferenceEngine`, `WeightsTarget`, `BoxFuture`, `UnloadError`, `ActivityGuard`, `WeightsLifecycle`, `ContextWindow`, `ContextSelection`, `ContextPoolConfig`, `PrefixReusePlan`, `PartialCheckpoint`, `PartialCheckpointStore`, `PrefixCacheTracker`, `ChatSession`, `ChatDelta`, `ChatStep`, and `LlamaCppEngine`.
 - `crates/research`: Online research domain crate exporting `ResearchClient`, `SearchResult`, `PageContent`, `ResearchError`, `WebTransport`, `TransportResponse`, and `TransportFuture` (DuckDuckGo web search with official Instant Answer and Wikipedia fallbacks, plus SSRF-guarded page reading; zero HTTP server coupling).
-- `crates/tools`: Reusable LLM tools domain crate exporting `Tool`, `ToolCall`, `ToolOutput`, `ToolFuture`, `ToolError`, `ToolPrompt`, `ToolChatStream`, `ToolRegistry`, and `WebSearchTool` (zero HTTP server or storage coupling).
+- `crates/tools`: Reusable LLM tools domain crate exporting `Tool`, `ToolContext`, `ToolOutput`, `ToolFuture`, `ToolError`, `ToolChatStream`, `ToolRegistry`, `WebSearchTool`, and `PythonTool` (zero HTTP server, storage, weights, or inference coupling).
 - `crates/sandbox`: Pure-Rust embedded Python sandbox crate (`monty`) exporting `SandboxRunner`, `SandboxFile`, `MontySandbox`, `SandboxLimits`, `SandboxError`, and `BoxFuture` (zero HTTP, storage, weights, or inference coupling).
 - `crates/api`: Pure HTTP/SSE adapter crate wiring Axum handlers (`crates/api/src/handlers/api/.../<verb>.rs`) to `attachments`, `storage`, `weights`, `inference`, `tools`, and `sandbox`, exporting `ApiConfig`, `ApiServer`, and `StartupTask` (no `reqwest`, `dirs`, `anyhow`, or `tokio` dependencies).
 - `crates/backend`: Thin self-contained server binary owning CLI flags, embedded static web asset serving (`WebAssets`), TCP listener setup, and graceful shutdown.
@@ -22,7 +22,7 @@ Extends [`_ks/code/rust/rules/modular-architecture.md`](../../code/rust/rules/mo
 - `weights`: depends on `protocol` (never `storage`, `inference`, `api`, `backend`, or `ui`).
 - `inference`: depends on `protocol` (never `storage`, `weights`, `research`, `sandbox`, `api`, `backend`, or `ui`).
 - `research`: pure HTTP/HTML search and page-reading crate (never `storage`, `weights`, `inference`, `tools`, `sandbox`, `api`, `backend`, or `ui`).
-- `tools`: depends on `protocol` and `research` (never `storage`, `weights`, `inference`, `api`, `backend`, or `ui`).
+- `tools`: depends on `protocol`, `research`, and `sandbox` (never `storage`, `weights`, `inference`, `api`, `backend`, or `ui`).
 - `sandbox`: depends on `protocol` (never `storage`, `weights`, `inference`, `research`, `tools`, `api`, `backend`, or `ui`).
 - `api`: depends on `protocol`, `attachments`, `storage`, `weights`, `inference`, `tools`, and `sandbox` (never `backend` or `ui`).
 - `backend`: depends on `api` (never duplicates domain or API logic).

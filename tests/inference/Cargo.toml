@@ -14,5 +14,6 @@ anyhow.workspace = true
 futures.workspace = true
 inference = { path = "../../crates/inference" }
 protocol = { path = "../../crates/protocol" }
+serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

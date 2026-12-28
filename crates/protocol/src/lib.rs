@@ -1,8 +1,8 @@
 //! Target-agnostic wire contract shared between the `localchat` server (`api`, `storage`, `weights`,
-//! `inference`, `research`, `sandbox`) and its browser client.
+//! `inference`, `research`, `tools`, `sandbox`) and its browser client.
 //!
 //! Exports JSON DTOs for attachments, chat, health, weights, research, settings, conversation,
-//! and sandbox endpoints, plus the [`sse`] line-parsing module.
+//! tools, and sandbox endpoints, plus the [`sse`] line-parsing module.
 
 mod attachments;
 mod chat;
@@ -11,6 +11,7 @@ mod sandbox;
 pub mod sse;
 mod storage;
 mod thinking;
+mod tools;
 mod validate;
 mod weights;
 
@@ -26,11 +27,9 @@ pub use chat::{
 };
 pub use research::{ResearchPhase, ResearchStatus, WebSource};
 pub use sandbox::{
-    PYTHON_RUN_CLOSE_TAG, PYTHON_RUN_OPEN_TAG, PYTHON_TOOL_NAME, PythonRunRecord, PythonToolCall,
-    SANDBOX_DEFAULT_TIMEOUT_MS, SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS,
-    SANDBOX_MIN_TIMEOUT_MS, SandboxLanguage, SandboxRunRequest, SandboxRunResponse,
-    SandboxRunStatus, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOOL_RESPONSE_CLOSE_TAG,
-    TOOL_RESPONSE_OPEN_TAG,
+    PYTHON_RUN_CLOSE_TAG, PYTHON_RUN_OPEN_TAG, PythonRunRecord, SANDBOX_DEFAULT_TIMEOUT_MS,
+    SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS, SANDBOX_MIN_TIMEOUT_MS, SandboxLanguage,
+    SandboxRunRequest, SandboxRunResponse, SandboxRunStatus,
 };
 pub use storage::{
     CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, Conversation, ConversationSummary,
@@ -44,6 +43,10 @@ pub use storage::{
     TEMPERATURE_MIN, TOP_P_MAX, TOP_P_MIN, UpdateConversationRequest, UpdatePromptPresetRequest,
 };
 pub use thinking::{ParsedMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG};
+pub use tools::{
+    InferenceEvent, InferenceMessage, PYTHON_TOOL_NAME, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG,
+    ToolCall, ToolDefinition, WEB_SEARCH_TOOL_NAME,
+};
 pub use weights::{
     DownloadHubWeightRequest, HostMemory, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
     HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,

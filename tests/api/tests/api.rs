@@ -21,17 +21,69 @@ use protocol::{
     ChatMessage, ChatRequest, ContextUsage, Conversation, ConversationSummary,
     CreateConversationRequest, CreatePromptPresetRequest, DownloadHubWeightRequest,
     EditConversationMessageRequest, EngineStatus, ForkConversationRequest, GenerationParams,
-    HealthResponse, HostMemory, HubWeightFilesResponse, HubWeightSearchResponse, KvCacheQuant,
-    LinkLocalWeightRequest, MemoryFitLevel, MemoryKind, PromptPreset, RegenerateReplyRequest,
-    ResearchPhase, Role, SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent,
-    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource, WeightDownloadState,
-    WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
+    HealthResponse, HostMemory, HubWeightFilesResponse, HubWeightSearchResponse, InferenceEvent,
+    InferenceMessage, KvCacheQuant, LinkLocalWeightRequest, MemoryFitLevel, MemoryKind,
+    PYTHON_TOOL_NAME, PromptPreset, RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role,
+    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent, ToolCall, ToolDefinition,
+    UpdateConversationRequest, UpdatePromptPresetRequest, WEB_SEARCH_TOOL_NAME, WebSource,
+    WeightDownloadState, WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse,
+    sse::decode_sse_data_line,
 };
 use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
+use sandbox::MontySandbox;
 use storage::Storage;
 use tokio::net::TcpListener;
-use tools::ToolRegistry;
+use tools::{PythonTool, Tool, ToolContext, ToolError, ToolFuture, ToolOutput, ToolRegistry};
 use weights::{CatalogVariant, CatalogWeight, WeightStore};
+
+fn python_only_registry() -> Arc<ToolRegistry> {
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(PythonTool::new(Arc::new(MontySandbox::new()))));
+    Arc::new(registry)
+}
+
+fn pre_token_status_registry() -> Arc<ToolRegistry> {
+    struct DraftSourceSearchTool;
+    impl Tool for DraftSourceSearchTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: WEB_SEARCH_TOOL_NAME.to_string(),
+                description: "Emits research status and one draft source.".to_string(),
+                parameters_json:
+                    r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"#
+                        .to_string(),
+            }
+        }
+        fn name(&self) -> &'static str {
+            WEB_SEARCH_TOOL_NAME
+        }
+        fn execute<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+            ctx: &'a mut ToolContext,
+            status_tx: &'a mpsc::UnboundedSender<StreamEvent>,
+        ) -> ToolFuture<'a, Result<ToolOutput, ToolError>> {
+            Box::pin(async move {
+                let _ = status_tx.unbounded_send(StreamEvent::ResearchStatus(ResearchStatus {
+                    phase: ResearchPhase::Searching,
+                    detail: "waiting for tokens".to_string(),
+                }));
+                ctx.register_source(WebSource {
+                    title: "Draft Source".to_string(),
+                    url: "https://example.com/draft".to_string(),
+                    snippet: None,
+                });
+                Ok(ToolOutput {
+                    model_content: "[1] Draft Source".to_string(),
+                    stream_token: None,
+                })
+            })
+        }
+    }
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(DraftSourceSearchTool));
+    Arc::new(registry)
+}
 
 const COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -396,9 +448,9 @@ impl InferenceEngine for MockEngine {
 
     fn stream_chat(
         &self,
-        _messages: Vec<ChatMessage>,
+        _messages: Vec<InferenceMessage>,
         params: GenerationParams,
-    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+    ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
         *self.last_params.lock().unwrap() = Some(params);
         let status = self.status.lock().unwrap().clone();
         if status.status != EngineStatus::Ready {
@@ -415,7 +467,7 @@ impl InferenceEngine for MockEngine {
                 loop {
                     if tx.is_closed()
                         || tx
-                            .unbounded_send(StreamEvent::Token(format!("tok{idx}")))
+                            .unbounded_send(InferenceEvent::Token(format!("tok{idx}")))
                             .is_err()
                     {
                         cancelled.store(true, Ordering::SeqCst);
@@ -427,9 +479,9 @@ impl InferenceEngine for MockEngine {
             });
         } else {
             tokio::spawn(async move {
-                let _ = tx.unbounded_send(StreamEvent::Token("In-process".to_string()));
-                let _ = tx.unbounded_send(StreamEvent::Token(" reply".to_string()));
-                let _ = tx.unbounded_send(StreamEvent::Done);
+                let _ = tx.unbounded_send(InferenceEvent::Token("In-process".to_string()));
+                let _ = tx.unbounded_send(InferenceEvent::Token(" reply".to_string()));
+                let _ = tx.unbounded_send(InferenceEvent::Done);
             });
         }
         Ok(rx)
@@ -1418,18 +1470,41 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
         }
         fn stream_chat(
             &self,
-            _messages: Vec<ChatMessage>,
-            _params: GenerationParams,
-        ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+            _messages: Vec<InferenceMessage>,
+            params: GenerationParams,
+        ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
             let step = self.calls.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = mpsc::unbounded();
-            let text = match step {
-                0 => "SEARCH: rust data races",
-                1 => "DONE",
-                _ => "Rust prevents data races [1].",
-            };
-            let _ = tx.unbounded_send(StreamEvent::Token(text.to_string()));
-            let _ = tx.unbounded_send(StreamEvent::Done);
+            match step {
+                0 => {
+                    assert!(
+                        params.tools.iter().any(|t| t.name == WEB_SEARCH_TOOL_NAME),
+                        "expected web_search tool in params.tools"
+                    );
+                    assert!(
+                        params.tools.iter().any(|t| t.name == PYTHON_TOOL_NAME),
+                        "expected run_python tool in params.tools"
+                    );
+                    let _ = tx.unbounded_send(InferenceEvent::ToolCalls(vec![ToolCall {
+                        id: "call_web".to_string(),
+                        name: WEB_SEARCH_TOOL_NAME.to_string(),
+                        arguments: r#"{"query":"rust data races"}"#.to_string(),
+                    }]));
+                }
+                1 => {
+                    let _ = tx.unbounded_send(InferenceEvent::ToolCalls(vec![ToolCall {
+                        id: "call_py".to_string(),
+                        name: PYTHON_TOOL_NAME.to_string(),
+                        arguments: r#"{"code":"print(6 * 7)"}"#.to_string(),
+                    }]));
+                }
+                _ => {
+                    let _ = tx.unbounded_send(InferenceEvent::Token(
+                        "Rust prevents data races [1] and 6*7=42.".to_string(),
+                    ));
+                }
+            }
+            let _ = tx.unbounded_send(InferenceEvent::Done);
             Ok(rx)
         }
     }
@@ -1443,7 +1518,10 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
             .with_engine(Arc::new(ToolCallingEngine {
                 calls: std::sync::atomic::AtomicUsize::new(0),
             }))
-            .with_tools(Arc::new(ToolRegistry::with_web_research(research))),
+            .with_tools(Arc::new(ToolRegistry::with_builtins(
+                research,
+                Arc::new(MontySandbox::new()),
+            ))),
     )
     .await;
 
@@ -1458,7 +1536,7 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
         api,
         &format!("/api/conversations/{}/messages", conv.id),
         &SendConversationMessageRequest {
-            content: "How does Rust prevent data races?".to_string(),
+            content: "How does Rust prevent data races and what is 6*7?".to_string(),
             attachment_ids: Vec::new(),
         }
     );
@@ -1471,10 +1549,25 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
         e,
         StreamEvent::Sources(sources) if sources.iter().any(|s| s.url == "https://example.com/rust")
     )));
+    let combined_tokens: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Token(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(combined_tokens.contains("<python_run>"));
+    assert!(combined_tokens.contains("42"));
     assert!(matches!(events.last(), Some(StreamEvent::Done)));
 
     let reloaded: Conversation = get_json!(api, &format!("/api/conversations/{}", conv.id));
     assert_eq!(reloaded.messages.len(), 2);
+    assert!(reloaded.messages[1].content.contains("<python_run>"));
+    assert!(
+        reloaded.messages[1]
+            .content
+            .contains("Rust prevents data races [1]")
+    );
     assert_eq!(reloaded.messages[1].sources.len(), 1);
     assert_eq!(
         reloaded.messages[1].sources[0].url,
@@ -1482,16 +1575,23 @@ async fn conversation_messages_stream_web_research_and_persist_sources() {
     );
 }
 
+struct ScriptedPass {
+    tokens: Vec<String>,
+    tool_calls: Vec<ToolCall>,
+}
+
 struct ScriptedToolEngine {
-    passes: Mutex<Vec<Vec<String>>>,
-    seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
+    passes: Mutex<Vec<ScriptedPass>>,
+    seen_messages: Mutex<Vec<Vec<InferenceMessage>>>,
+    seen_params: Mutex<Vec<GenerationParams>>,
 }
 
 impl ScriptedToolEngine {
-    fn new(passes: Vec<Vec<String>>) -> Self {
+    fn new(passes: Vec<ScriptedPass>) -> Self {
         Self {
             passes: Mutex::new(passes),
             seen_messages: Mutex::new(Vec::new()),
+            seen_params: Mutex::new(Vec::new()),
         }
     }
 }
@@ -1526,23 +1626,30 @@ impl InferenceEngine for ScriptedToolEngine {
 
     fn stream_chat(
         &self,
-        messages: Vec<ChatMessage>,
-        _params: GenerationParams,
-    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        messages: Vec<InferenceMessage>,
+        params: GenerationParams,
+    ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
         self.seen_messages.lock().unwrap().push(messages);
-        let chunks = {
+        self.seen_params.lock().unwrap().push(params);
+        let pass = {
             let mut passes = self.passes.lock().unwrap();
             if passes.is_empty() {
-                vec!["Done.".to_string()]
+                ScriptedPass {
+                    tokens: vec!["Done.".to_string()],
+                    tool_calls: Vec::new(),
+                }
             } else {
                 passes.remove(0)
             }
         };
         let (tx, rx) = mpsc::unbounded();
-        for chunk in chunks {
-            let _ = tx.unbounded_send(StreamEvent::Token(chunk));
+        for chunk in pass.tokens {
+            let _ = tx.unbounded_send(InferenceEvent::Token(chunk));
         }
-        let _ = tx.unbounded_send(StreamEvent::Done);
+        if !pass.tool_calls.is_empty() {
+            let _ = tx.unbounded_send(InferenceEvent::ToolCalls(pass.tool_calls));
+        }
+        let _ = tx.unbounded_send(InferenceEvent::Done);
         Ok(rx)
     }
 }
@@ -1583,18 +1690,23 @@ async fn sandbox_run_endpoint_validates_and_executes_python() {
 #[tokio::test]
 async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence() {
     let engine = Arc::new(ScriptedToolEngine::new(vec![
-        vec![
-            "<think>Let me calculate with Python.</think>\n".to_string(),
-            "<tool_".to_string(),
-            "call>\n{\"name\":\"run_python\",\"arguments\":{\"code\":\"print(6 * 7)\\n2 ** 10\"}}\n</tool_call>".to_string(),
-            "ignored hallucinated tail".to_string(),
-        ],
-        vec!["The answers are 42 and 1024.".to_string()],
+        ScriptedPass {
+            tokens: vec!["<think>Let me calculate with Python.</think>".to_string()],
+            tool_calls: vec![ToolCall {
+                id: String::new(),
+                name: PYTHON_TOOL_NAME.to_string(),
+                arguments: r#"{"code":"print(6 * 7)\n2 ** 10"}"#.to_string(),
+            }],
+        },
+        ScriptedPass {
+            tokens: vec!["The answers are 42 and 1024.".to_string()],
+            tool_calls: Vec::new(),
+        },
     ]));
     let api = TestApi::spawn(
         ApiConfig::new()
             .with_engine(Arc::clone(&engine) as _)
-            .with_tools(Arc::new(ToolRegistry::new())),
+            .with_tools(python_only_registry()),
     )
     .await;
 
@@ -1629,17 +1741,17 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
     assert!(combined.contains("\"stdout\":\"42\\n\""));
     assert!(combined.contains("\"result\":\"1024\""));
     assert!(combined.contains("The answers are 42 and 1024."));
-    assert!(!combined.contains("ignored hallucinated tail"));
     assert!(matches!(events.last(), Some(StreamEvent::Done)));
 
-    // Verify pass 2 received the real sandbox output inside <tool_response>.
+    // Verify pass 2 received a native InferenceMessage::Tool turn with real sandbox output.
     {
         let seen = engine.seen_messages.lock().unwrap();
         assert_eq!(seen.len(), 2);
-        let tool_reply = &seen[1].last().unwrap().content;
-        assert!(tool_reply.contains("<tool_response>"));
-        assert!(tool_reply.contains("42"));
-        assert!(tool_reply.contains("1024"));
+        assert!(matches!(
+            seen[1].last(),
+            Some(InferenceMessage::Tool { tool_name, content, .. })
+                if tool_name == PYTHON_TOOL_NAME && content.contains("42") && content.contains("1024")
+        ));
     }
 
     // Persisted SQLite history keeps the full assistant reply including `<python_run>`.
@@ -1652,7 +1764,7 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
             .contains("The answers are 42 and 1024.")
     );
 
-    // Toggling enable_python off disables automatic tool execution cleanly.
+    // Toggling enable_python off omits run_python from params.tools and prevents tool execution.
     let patched: Settings = json_ok!(patch_json_resp!(
         api,
         "/api/settings",
@@ -1663,14 +1775,14 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
     ));
     assert!(!patched.enable_python);
 
-    let raw_engine = Arc::new(ScriptedToolEngine::new(vec![vec![
-        "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"1+1\"}}</tool_call>"
-            .to_string(),
-    ]]));
+    let raw_engine = Arc::new(ScriptedToolEngine::new(vec![ScriptedPass {
+        tokens: vec!["Plain answer without python.".to_string()],
+        tool_calls: Vec::new(),
+    }]));
     let api_off = TestApi::spawn(
         ApiConfig::new()
             .with_engine(Arc::clone(&raw_engine) as _)
-            .with_tools(Arc::new(ToolRegistry::new())),
+            .with_tools(python_only_registry()),
     )
     .await;
     let _: Settings = json_ok!(patch_json_resp!(
@@ -1703,49 +1815,9 @@ async fn hybrid_python_toggle_controls_automatic_tool_execution_and_persistence(
             _ => None,
         })
         .collect();
-    assert!(text_off.contains("<tool_call>"));
-    assert!(!text_off.contains("<python_run>"));
+    assert_eq!(text_off, "Plain answer without python.");
     assert_eq!(raw_engine.seen_messages.lock().unwrap().len(), 1);
-
-    // Native Qwen4/Qwen3.5 XML `<function=run_python>` tool calls execute identically end-to-end.
-    let xml_engine = Arc::new(ScriptedToolEngine::new(vec![
-        vec![
-            "<think>Let me compute.</think><tool_call>\n<function=run_python>\n<parameter=code>\nprint(334343**5)\n</parameter>\n</function>\n</tool_call>".to_string(),
-        ],
-        vec!["4179088855741086200450174843".to_string()],
-    ]));
-    let api_xml = TestApi::spawn(
-        ApiConfig::new()
-            .with_engine(Arc::clone(&xml_engine) as _)
-            .with_tools(Arc::new(ToolRegistry::new())),
-    )
-    .await;
-    let conv_xml_resp = post_json_resp!(
-        api_xml,
-        "/api/conversations",
-        &CreateConversationRequest::default()
-    );
-    assert_eq!(conv_xml_resp.status(), StatusCode::CREATED);
-    let conv_xml: Conversation = conv_xml_resp.json().await.unwrap();
-    let events_xml = post_sse!(
-        api_xml,
-        &format!("/api/conversations/{}/messages", conv_xml.id),
-        &SendConversationMessageRequest {
-            content: "what is 334343^5".to_string(),
-            attachment_ids: Vec::new(),
-        }
-    );
-    let text_xml: String = events_xml
-        .iter()
-        .filter_map(|ev| match ev {
-            StreamEvent::Token(t) => Some(t.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(text_xml.contains("<python_run>"));
-    assert!(text_xml.contains("4179088855741086200450174843"));
-    assert!(!text_xml.contains("<function=run_python>"));
-    assert_eq!(xml_engine.seen_messages.lock().unwrap().len(), 2);
+    assert!(raw_engine.seen_params.lock().unwrap()[0].tools.is_empty());
 }
 
 #[tokio::test]
@@ -2331,7 +2403,7 @@ async fn idle_unloaded_weights_auto_reload_on_next_chat_but_manual_unload_does_n
 struct CapturingEngine {
     weights_name: Mutex<String>,
     replies: Mutex<Vec<String>>,
-    seen_messages: Mutex<Vec<Vec<ChatMessage>>>,
+    seen_messages: Mutex<Vec<Vec<InferenceMessage>>>,
     seen_params: Mutex<Vec<GenerationParams>>,
 }
 
@@ -2365,21 +2437,22 @@ impl InferenceEngine for CapturingEngine {
 
     fn stream_chat(
         &self,
-        messages: Vec<ChatMessage>,
+        messages: Vec<InferenceMessage>,
         params: GenerationParams,
-    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+    ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
         self.seen_messages.lock().unwrap().push(messages);
         self.seen_params.lock().unwrap().push(params);
         let reply = self.replies.lock().unwrap().remove(0);
         let (tx, rx) = mpsc::unbounded();
-        let _ = tx.unbounded_send(StreamEvent::Token(reply));
-        let _ = tx.unbounded_send(StreamEvent::Done);
+        let _ = tx.unbounded_send(InferenceEvent::Token(reply));
+        let _ = tx.unbounded_send(InferenceEvent::Done);
         Ok(rx)
     }
 }
 
 struct PreTokenStatusEngine {
     cancelled: Arc<AtomicBool>,
+    pass: AtomicUsize,
 }
 
 impl InferenceEngine for PreTokenStatusEngine {
@@ -2412,32 +2485,41 @@ impl InferenceEngine for PreTokenStatusEngine {
 
     fn stream_chat(
         &self,
-        _messages: Vec<ChatMessage>,
+        _messages: Vec<InferenceMessage>,
         _params: GenerationParams,
-    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+    ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
         let (tx, rx) = mpsc::unbounded();
-        let cancelled = Arc::clone(&self.cancelled);
-        tokio::spawn(async move {
-            let _ = tx.unbounded_send(StreamEvent::Sources(vec![WebSource {
-                title: "Draft Source".to_string(),
-                url: "https://example.com/draft".to_string(),
-                snippet: None,
+        let step = self.pass.fetch_add(1, Ordering::SeqCst);
+        if step == 0 {
+            let _ = tx.unbounded_send(InferenceEvent::ToolCalls(vec![ToolCall {
+                id: "draft_call".to_string(),
+                name: WEB_SEARCH_TOOL_NAME.to_string(),
+                arguments: r#"{"query":"waiting"}"#.to_string(),
             }]));
-            loop {
-                if tx.is_closed()
-                    || tx
-                        .unbounded_send(StreamEvent::ResearchStatus(protocol::ResearchStatus {
-                            phase: ResearchPhase::Searching,
-                            detail: "waiting for tokens".to_string(),
-                        }))
-                        .is_err()
-                {
-                    cancelled.store(true, Ordering::SeqCst);
-                    break;
+            let _ = tx.unbounded_send(InferenceEvent::Done);
+        } else {
+            let cancelled = Arc::clone(&self.cancelled);
+            tokio::spawn(async move {
+                loop {
+                    if tx.is_closed()
+                        || tx
+                            .unbounded_send(InferenceEvent::Context(ContextUsage {
+                                prompt_tokens: 10,
+                                output_tokens: 0,
+                                context_limit: 8_192,
+                                weights_context_limit: 32_768,
+                                omitted_messages: 0,
+                                hit_output_limit: false,
+                            }))
+                            .is_err()
+                    {
+                        cancelled.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
+            });
+        }
         Ok(rx)
     }
 }
@@ -2477,17 +2559,17 @@ impl InferenceEngine for GatedEngine {
 
     fn stream_chat(
         &self,
-        _messages: Vec<ChatMessage>,
+        _messages: Vec<InferenceMessage>,
         _params: GenerationParams,
-    ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+    ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
         let (tx, rx) = mpsc::unbounded();
         let token_sent = Arc::clone(&self.token_sent);
         let release_done = Arc::clone(&self.release_done);
         tokio::spawn(async move {
-            let _ = tx.unbounded_send(StreamEvent::Token("Late draft".to_string()));
+            let _ = tx.unbounded_send(InferenceEvent::Token("Late draft".to_string()));
             token_sent.notify_one();
             release_done.notified().await;
-            let _ = tx.unbounded_send(StreamEvent::Done);
+            let _ = tx.unbounded_send(InferenceEvent::Done);
         });
         Ok(rx)
     }
@@ -2627,8 +2709,7 @@ async fn regenerate_endpoint_replaces_reply_validates_inputs_and_applies_updated
         assert_eq!(seen_msgs.len(), 2);
         assert_eq!(
             seen_msgs[1],
-            vec![ChatMessage {
-                role: Role::User,
+            vec![InferenceMessage::User {
                 content: "Explain SQLite WAL".to_string(),
             }]
         );
@@ -2729,8 +2810,9 @@ async fn regenerate_preserves_old_reply_on_unloaded_or_pre_token_abort_and_commi
             .with_storage(Arc::clone(&unloaded_storage))
             .with_engine(Arc::new(PreTokenStatusEngine {
                 cancelled: Arc::clone(&pre_cancelled),
+                pass: AtomicUsize::new(0),
             }))
-            .with_tools(Arc::new(ToolRegistry::new())),
+            .with_tools(pre_token_status_registry()),
     )
     .await;
     let pre_resp = post_json_resp!(
@@ -2901,17 +2983,24 @@ async fn regenerate_surfaces_concurrent_cas_conflict_via_sse_error_and_supports_
         .unwrap();
 
     let tool_engine = Arc::new(ScriptedToolEngine::new(vec![
-        vec![
-            "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"print(6 * 7)\"}}</tool_call>"
-                .to_string(),
-        ],
-        vec!["6 * 7 = 42.".to_string()],
+        ScriptedPass {
+            tokens: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_regen".to_string(),
+                name: PYTHON_TOOL_NAME.to_string(),
+                arguments: r#"{"code":"print(6 * 7)"}"#.to_string(),
+            }],
+        },
+        ScriptedPass {
+            tokens: vec!["6 * 7 = 42.".to_string()],
+            tool_calls: Vec::new(),
+        },
     ]));
     let tool_api = TestApi::spawn(
         ApiConfig::new()
             .with_storage(Arc::clone(&tool_storage))
             .with_engine(Arc::clone(&tool_engine) as Arc<dyn InferenceEngine>)
-            .with_tools(Arc::new(ToolRegistry::new())),
+            .with_tools(python_only_registry()),
     )
     .await;
 
@@ -3092,24 +3181,21 @@ async fn edit_user_message_endpoint_truncates_downstream_validates_inputs_and_sy
         assert_eq!(
             seen_msgs[3],
             vec![
-                ChatMessage {
-                    role: Role::User,
+                InferenceMessage::User {
                     content: "Prompt 1".to_string()
                 },
-                ChatMessage {
-                    role: Role::Assistant,
-                    content: "Reply 1".to_string()
+                InferenceMessage::Assistant {
+                    content: "Reply 1".to_string(),
+                    tool_calls: Vec::new(),
                 },
-                ChatMessage {
-                    role: Role::User,
+                InferenceMessage::User {
                     content: "Prompt 2".to_string()
                 },
-                ChatMessage {
-                    role: Role::Assistant,
-                    content: "Reply 2".to_string()
+                InferenceMessage::Assistant {
+                    content: "Reply 2".to_string(),
+                    tool_calls: Vec::new(),
                 },
-                ChatMessage {
-                    role: Role::User,
+                InferenceMessage::User {
                     content: "Prompt 3 edited".to_string()
                 },
             ]
@@ -3158,16 +3244,14 @@ async fn edit_user_message_endpoint_truncates_downstream_validates_inputs_and_sy
     assert_eq!(
         engine.seen_messages.lock().unwrap()[4],
         vec![
-            ChatMessage {
-                role: Role::User,
+            InferenceMessage::User {
                 content: "Prompt 1".to_string()
             },
-            ChatMessage {
-                role: Role::Assistant,
-                content: "Reply 1".to_string()
+            InferenceMessage::Assistant {
+                content: "Reply 1".to_string(),
+                tool_calls: Vec::new(),
             },
-            ChatMessage {
-                role: Role::User,
+            InferenceMessage::User {
                 content: "Prompt 2 edited".to_string()
             },
         ]
@@ -3195,8 +3279,7 @@ async fn edit_user_message_endpoint_truncates_downstream_validates_inputs_and_sy
     );
     assert_eq!(
         engine.seen_messages.lock().unwrap()[5],
-        vec![ChatMessage {
-            role: Role::User,
+        vec![InferenceMessage::User {
             content: "Fresh opening topic".to_string(),
         }]
     );
@@ -3273,8 +3356,9 @@ async fn edit_user_message_preserves_history_on_unloaded_or_pre_token_abort_and_
             .with_storage(Arc::clone(&storage))
             .with_engine(Arc::new(PreTokenStatusEngine {
                 cancelled: Arc::clone(&pre_cancelled),
+                pass: AtomicUsize::new(0),
             }))
-            .with_tools(Arc::new(ToolRegistry::new())),
+            .with_tools(pre_token_status_registry()),
     )
     .await;
     let pre_resp = post_json_resp!(
@@ -3509,17 +3593,24 @@ async fn edit_user_message_surfaces_concurrent_cas_conflict_via_sse_error_and_su
         .unwrap();
 
     let tool_engine = Arc::new(ScriptedToolEngine::new(vec![
-        vec![
-            "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"print(9 * 9)\"}}</tool_call>"
-                .to_string(),
-        ],
-        vec!["9 * 9 = 81.".to_string()],
+        ScriptedPass {
+            tokens: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_edit".to_string(),
+                name: PYTHON_TOOL_NAME.to_string(),
+                arguments: r#"{"code":"print(9 * 9)"}"#.to_string(),
+            }],
+        },
+        ScriptedPass {
+            tokens: vec!["9 * 9 = 81.".to_string()],
+            tool_calls: Vec::new(),
+        },
     ]));
     let tool_api = TestApi::spawn(
         ApiConfig::new()
             .with_storage(Arc::clone(&tool_storage))
             .with_engine(Arc::clone(&tool_engine) as Arc<dyn InferenceEngine>)
-            .with_tools(Arc::new(ToolRegistry::new())),
+            .with_tools(python_only_registry()),
     )
     .await;
 
@@ -4538,16 +4629,16 @@ async fn context_settings_sync_weights_fit_forward_params_and_persist_streams_wi
 
         fn stream_chat(
             &self,
-            _messages: Vec<ChatMessage>,
+            _messages: Vec<InferenceMessage>,
             params: GenerationParams,
-        ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
             self.seen_params.lock().unwrap().push(params.clone());
             let mut pass = self.passes.lock().unwrap();
             let current = *pass;
             *pass += 1;
 
             let (tx, rx) = mpsc::unbounded();
-            let _ = tx.unbounded_send(StreamEvent::Context(ContextUsage {
+            let _ = tx.unbounded_send(InferenceEvent::Context(ContextUsage {
                 prompt_tokens: 6_420,
                 output_tokens: 0,
                 context_limit: params.context_length.min(16_384),
@@ -4555,14 +4646,15 @@ async fn context_settings_sync_weights_fit_forward_params_and_persist_streams_wi
                 omitted_messages: 4,
                 hit_output_limit: false,
             }));
-            if current == 0 && params.enable_python {
-                let _ = tx.unbounded_send(StreamEvent::Token(
-                    "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"print(2 + 2)\"}}</tool_call>"
-                        .to_string(),
-                ));
+            if current == 0 && params.tools.iter().any(|t| t.name == PYTHON_TOOL_NAME) {
+                let _ = tx.unbounded_send(InferenceEvent::ToolCalls(vec![ToolCall {
+                    id: "call_ctx".to_string(),
+                    name: PYTHON_TOOL_NAME.to_string(),
+                    arguments: r#"{"code":"print(2 + 2)"}"#.to_string(),
+                }]));
             } else {
-                let _ = tx.unbounded_send(StreamEvent::Token("Trimmed reply".to_string()));
-                let _ = tx.unbounded_send(StreamEvent::Context(ContextUsage {
+                let _ = tx.unbounded_send(InferenceEvent::Token("Trimmed reply".to_string()));
+                let _ = tx.unbounded_send(InferenceEvent::Context(ContextUsage {
                     prompt_tokens: 6_420,
                     output_tokens: 512,
                     context_limit: params.context_length.min(16_384),
@@ -4571,7 +4663,7 @@ async fn context_settings_sync_weights_fit_forward_params_and_persist_streams_wi
                     hit_output_limit: true,
                 }));
             }
-            let _ = tx.unbounded_send(StreamEvent::Done);
+            let _ = tx.unbounded_send(InferenceEvent::Done);
             Ok(rx)
         }
     }
@@ -4748,7 +4840,7 @@ async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow()
     };
 
     struct AttachmentCaptureEngine {
-        seen_messages: Arc<Mutex<Vec<Vec<ChatMessage>>>>,
+        seen_messages: Arc<Mutex<Vec<Vec<InferenceMessage>>>>,
         seen_params: Arc<Mutex<Vec<GenerationParams>>>,
         turn: AtomicUsize,
     }
@@ -4783,22 +4875,24 @@ async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow()
 
         fn stream_chat(
             &self,
-            messages: Vec<ChatMessage>,
+            messages: Vec<InferenceMessage>,
             params: GenerationParams,
-        ) -> Result<UnboundedReceiver<StreamEvent>, String> {
+        ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
             self.seen_messages.lock().unwrap().push(messages);
             self.seen_params.lock().unwrap().push(params);
             let step = self.turn.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = mpsc::unbounded();
             if step == 0 {
                 // Trigger automatic Python tool call reading `/attachments/sales.csv`.
-                let _ = tx.unbounded_send(StreamEvent::Token(
-                    "<tool_call>{\"name\":\"run_python\",\"arguments\":{\"code\":\"import csv\\nwith open('/attachments/sales.csv') as f:\\n    print(sum(int(r['amount']) for r in csv.DictReader(f)))\"}}</tool_call>".to_string(),
-                ));
+                let _ = tx.unbounded_send(InferenceEvent::ToolCalls(vec![ToolCall {
+                    id: "call_csv".to_string(),
+                    name: PYTHON_TOOL_NAME.to_string(),
+                    arguments: r#"{"code":"import csv\nwith open('/attachments/sales.csv') as f:\n    print(sum(int(r['amount']) for r in csv.DictReader(f)))"}"#.to_string(),
+                }]));
             } else {
-                let _ = tx.unbounded_send(StreamEvent::Token("Total is 35.".to_string()));
+                let _ = tx.unbounded_send(InferenceEvent::Token("Total is 35.".to_string()));
             }
-            let _ = tx.unbounded_send(StreamEvent::Done);
+            let _ = tx.unbounded_send(InferenceEvent::Done);
             Ok(rx)
         }
     }
@@ -4814,7 +4908,7 @@ async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow()
     let api = TestApi::spawn(
         ApiConfig::new()
             .with_engine(engine)
-            .with_tools(Arc::new(ToolRegistry::new())),
+            .with_tools(python_only_registry()),
     )
     .await;
 
@@ -4889,7 +4983,10 @@ async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow()
     assert_eq!(saved.messages[0].attachments.len(), 1);
     assert_eq!(saved.messages[0].attachments[0].id, csv_summary.id);
 
-    let first_prompt = seen_messages.lock().unwrap()[0][0].content.clone();
+    let first_prompt = match &seen_messages.lock().unwrap()[0][0] {
+        InferenceMessage::User { content } => content.clone(),
+        other => panic!("expected first prompt to be User, got {other:?}"),
+    };
     assert!(first_prompt.starts_with("User attached file: sales.csv\n\n<attached_file "));
     assert!(first_prompt.contains("sandbox_path=\"/attachments/sales.csv\""));
     let first_sys = seen_params.lock().unwrap()[0]
@@ -4919,7 +5016,7 @@ async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow()
     assert_eq!(run_resp.status, SandboxRunStatus::Completed);
     assert_eq!(run_resp.stdout, "['sales.csv']\nwest,10\n");
 
-    // 5. Regenerate keeps attachment context intact.
+    // 5. Regenerate keeps attachment context intact, and disabling enable_python omits sandbox note.
     let regen_events = post_sse!(
         api,
         &format!("/api/conversations/{}/regenerate", conv.id),
@@ -4928,6 +5025,43 @@ async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow()
         }
     );
     assert!(matches!(regen_events.last(), Some(StreamEvent::Done)));
+
+    let _: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            enable_python: Some(false),
+            ..Default::default()
+        }
+    );
+    let after_first_regen: Conversation =
+        get_json!(api, &format!("/api/conversations/{}", conv.id));
+    let regen_no_py = post_sse!(
+        api,
+        &format!("/api/conversations/{}/regenerate", conv.id),
+        &RegenerateReplyRequest {
+            expected_message_id: Some(after_first_regen.messages[1].id),
+        }
+    );
+    assert!(matches!(regen_no_py.last(), Some(StreamEvent::Done)));
+    {
+        let last_params = seen_params.lock().unwrap().last().cloned().unwrap();
+        assert!(last_params.tools.is_empty());
+        assert!(
+            !last_params
+                .system_prompt
+                .unwrap_or_default()
+                .contains("/attachments/")
+        );
+    }
+    let _: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            enable_python: Some(true),
+            ..Default::default()
+        }
+    );
 
     // 6. Edit keeping existing attachment + adding a newly uploaded JSON file.
     let json_summary: AttachmentSummary = upload_attachment(&api, "meta.json", b"{\"v\":2}")

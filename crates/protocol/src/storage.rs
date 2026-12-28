@@ -3,7 +3,10 @@ use std::str::FromStr;
 use garde::Validate;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{attachments::AttachmentSummary, chat::Role, research::WebSource, validate};
+use crate::{
+    attachments::AttachmentSummary, chat::Role, research::WebSource, tools::ToolDefinition,
+    validate,
+};
 
 /// Default title assigned to new untitled conversations.
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New chat";
@@ -135,8 +138,9 @@ pub struct GenerationParams {
     pub system_prompt: Option<String>,
     #[serde(default = "default_enable_thinking")]
     pub enable_thinking: bool,
-    #[serde(default = "default_enable_python")]
-    pub enable_python: bool,
+    /// Structured tool definitions offered to the inference engine for this turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolDefinition>,
     #[serde(default = "default_context_length")]
     pub context_length: u32,
     #[serde(default = "default_max_output_tokens")]
@@ -145,15 +149,15 @@ pub struct GenerationParams {
     pub kv_cache_quant: KvCacheQuant,
     /// Whether the inference engine reuses and updates its persistent prompt KV cache (`seq_id = 0`).
     ///
-    /// Internal one-shot calls such as tool routing set this to `false` so they run on an isolated
-    /// scratch sequence without evicting the active conversation prefix.
+    /// One-shot uncached calls set this to `false` so they run on an isolated scratch sequence
+    /// without evicting the active conversation prefix.
     #[serde(default = "default_cache_prompt")]
     pub cache_prompt: bool,
 }
 
 impl Default for GenerationParams {
     /// Returns default local generation parameters (`temperature = 0.7`, `top_p = 0.9`,
-    /// `enable_thinking = true`, `enable_python = true`, `context_length = 8192`,
+    /// `enable_thinking = true`, no active tools, `context_length = 8192`,
     /// `max_output_tokens = Some(4096)`, `kv_cache_quant = F16`, `cache_prompt = true`,
     /// no system prompt).
     fn default() -> Self {
@@ -162,7 +166,7 @@ impl Default for GenerationParams {
             top_p: DEFAULT_TOP_P,
             system_prompt: None,
             enable_thinking: DEFAULT_ENABLE_THINKING,
-            enable_python: DEFAULT_ENABLE_PYTHON,
+            tools: Vec::new(),
             context_length: DEFAULT_CONTEXT_LENGTH,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             kv_cache_quant: KvCacheQuant::default(),
@@ -201,14 +205,15 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Extracts the [`GenerationParams`] currently active in these settings.
+    /// Extracts the [`GenerationParams`] currently active in these settings (with `tools` empty;
+    /// callers resolve active tool definitions via `ToolRegistry`).
     pub fn generation_params(&self) -> GenerationParams {
         GenerationParams {
             temperature: self.temperature,
             top_p: self.top_p,
             system_prompt: self.system_prompt.clone(),
             enable_thinking: self.enable_thinking,
-            enable_python: self.enable_python,
+            tools: Vec::new(),
             context_length: self.context_length,
             max_output_tokens: self.max_output_tokens,
             kv_cache_quant: self.kv_cache_quant,

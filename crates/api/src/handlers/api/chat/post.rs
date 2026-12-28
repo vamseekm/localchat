@@ -6,7 +6,7 @@ use axum::{
     response::{Response, sse::Event},
 };
 use futures::StreamExt;
-use protocol::ChatRequest;
+use protocol::{ChatRequest, DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_WEB_SEARCH, GenerationParams};
 
 use crate::{
     sse::{single_error_sse, sse_response, to_axum_event},
@@ -28,7 +28,7 @@ pub(crate) async fn handle(
     State(state): State<Arc<AppState>>,
     ValidatedJson(req): ValidatedJson<ChatRequest>,
 ) -> Response {
-    let (params, enable_web_search, active_weight_id) = state
+    let (params, enable_web_search, enable_python, active_weight_id) = state
         .storage
         .get_settings()
         .await
@@ -36,10 +36,18 @@ pub(crate) async fn handle(
             (
                 settings.generation_params(),
                 settings.enable_web_search,
+                settings.enable_python,
                 settings.active_weight_id,
             )
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            (
+                GenerationParams::default(),
+                DEFAULT_ENABLE_WEB_SEARCH,
+                DEFAULT_ENABLE_PYTHON,
+                None,
+            )
+        });
 
     // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
     let turn_guard = state.engine.acquire_activity_guard();
@@ -54,6 +62,7 @@ pub(crate) async fn handle(
         req.messages,
         params,
         enable_web_search,
+        enable_python,
         Vec::new(),
         turn_guard,
     ) {

@@ -67,10 +67,42 @@ impl ParsedMessage {
         }
     }
 
-    /// Removes any `<think>...</think>` block from `raw`, returning only the visible answer text
-    /// suitable for feeding prior assistant turns back into weights chat history.
+    /// Removes every `<think>...</think>` block, leading orphaned `</think>`, and trailing
+    /// unclosed `<think>` section from `raw`, returning only the visible answer text suitable for
+    /// feeding prior multi-pass assistant turns back into weights chat history.
     pub fn strip_thinking(raw: &str) -> String {
-        Self::parse(raw).answer
+        if !raw.contains(THINK_OPEN_TAG) && !raw.contains(THINK_CLOSE_TAG) {
+            let trimmed = raw.trim_start();
+            if !trimmed.is_empty() && THINK_OPEN_TAG.starts_with(trimmed) {
+                return String::new();
+            }
+            return raw.to_string();
+        }
+
+        // Drop any orphaned leading reasoning ending at `</think>` before the first `<think>`.
+        let mut rest = raw;
+        let first_open = rest.find(THINK_OPEN_TAG);
+        if let Some(first_close) = rest.find(THINK_CLOSE_TAG)
+            && first_open.is_none_or(|open| first_close < open)
+        {
+            rest = rest[first_close + THINK_CLOSE_TAG.len()..].trim_start_matches(['\r', '\n']);
+        }
+
+        // Loop across all `<think>...</think>` blocks and drop any unclosed trailing `<think>`.
+        let mut answer = String::new();
+        while let Some((before, after_open)) = rest.split_once(THINK_OPEN_TAG) {
+            append_answer_segment(&mut answer, before, true);
+            let Some((_, after_close)) = after_open.split_once(THINK_CLOSE_TAG) else {
+                return answer;
+            };
+            rest = after_close;
+        }
+        append_answer_segment(&mut answer, rest, false);
+
+        if answer.contains(THINK_CLOSE_TAG) {
+            answer = answer.replace(THINK_CLOSE_TAG, "");
+        }
+        answer
     }
 
     /// Counts whitespace-separated words in `self.thinking`, returning `0` when absent.
@@ -103,6 +135,27 @@ fn combine_answer(before: &str, after_close: &str) -> String {
         return cleaned_before.to_string();
     }
     format!("{cleaned_before}\n\n{cleaned_after}")
+}
+
+/// Appends a visible answer segment onto `answer`, stripping separating newlines between adjacent
+/// segments while keeping non-empty text separated by a blank line.
+fn append_answer_segment(answer: &mut String, segment: &str, trim_trailing_newlines: bool) {
+    let mut cleaned = segment.trim_start_matches(['\r', '\n']);
+    if trim_trailing_newlines {
+        cleaned = cleaned.trim_end_matches(['\r', '\n']);
+    }
+    if cleaned.trim().is_empty() {
+        return;
+    }
+    if answer.is_empty() {
+        answer.push_str(cleaned);
+    } else {
+        let prefix = answer.trim_end_matches(['\r', '\n']).to_string();
+        answer.clear();
+        answer.push_str(&prefix);
+        answer.push_str("\n\n");
+        answer.push_str(cleaned);
+    }
 }
 
 /// Removes a trailing partial `tag` prefix (for example `"</thi"`) from `text` while streaming so

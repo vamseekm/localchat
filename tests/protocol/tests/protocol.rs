@@ -9,15 +9,16 @@ use protocol::{
     EditConversationMessageRequest, EngineStatus, ForkConversationRequest, GenerationParams,
     HealthResponse, HostMemory, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
     HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
-    HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, KvCacheQuant,
-    LinkLocalWeightRequest, LinkedLocalWeight, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN,
-    MemoryFit, MemoryFitLevel, MemoryKind, PROMPT_PRESET_NAME_MAX_CHARS, ParsedMessage,
-    PromptPreset, RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StoredMessage, StreamEvent,
-    TEMPERATURE_MAX, TEMPERATURE_MIN, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
-    UpdateConversationRequest, UpdatePromptPresetRequest, WebSource, WeightDownloadState,
-    WeightHealthResponse, WeightRecord, WeightSource, WeightVariant, WeightsFormat,
-    WeightsResponse, sse::decode_sse_data_line,
+    HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, InferenceEvent,
+    InferenceMessage, KvCacheQuant, LinkLocalWeightRequest, LinkedLocalWeight,
+    MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, MemoryFit, MemoryFitLevel, MemoryKind,
+    PROMPT_PRESET_NAME_MAX_CHARS, PYTHON_TOOL_NAME, ParsedMessage, PromptPreset,
+    RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
+    Settings, SettingsPatch, StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN,
+    THINK_CLOSE_TAG, THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
+    ToolCall, ToolDefinition, UpdateConversationRequest, UpdatePromptPresetRequest,
+    WEB_SEARCH_TOOL_NAME, WebSource, WeightDownloadState, WeightHealthResponse, WeightRecord,
+    WeightSource, WeightVariant, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 
 #[test]
@@ -308,7 +309,7 @@ fn settings_and_conversations_round_trip_json() {
     const { assert!(DEFAULT_ENABLE_WEB_SEARCH) };
     const { assert!(protocol::DEFAULT_ENABLE_PYTHON) };
     assert!(GenerationParams::default().enable_thinking);
-    assert!(GenerationParams::default().enable_python);
+    assert!(GenerationParams::default().tools.is_empty());
     assert!(GenerationParams::default().cache_prompt);
     assert_eq!(
         GenerationParams::default().context_length,
@@ -329,7 +330,7 @@ fn settings_and_conversations_round_trip_json() {
             top_p: 0.9,
             system_prompt: Some("Be concise.".to_string()),
             enable_thinking: false,
-            enable_python: false,
+            tools: Vec::new(),
             context_length: 32_768,
             max_output_tokens: Some(2_048),
             kv_cache_quant: KvCacheQuant::Q8_0,
@@ -339,6 +340,9 @@ fn settings_and_conversations_round_trip_json() {
     let legacy_params: GenerationParams =
         serde_json::from_str(r#"{"temperature":0.5,"top_p":0.95,"system_prompt":null}"#).unwrap();
     assert!(legacy_params.cache_prompt);
+    assert!(legacy_params.tools.is_empty());
+    let encoded_default_params = serde_json::to_string(&GenerationParams::default()).unwrap();
+    assert!(!encoded_default_params.contains("\"tools\""));
     let uncached_params: GenerationParams = serde_json::from_str(
         r#"{"temperature":0.1,"top_p":0.9,"system_prompt":null,"cache_prompt":false}"#,
     )
@@ -929,6 +933,146 @@ fn parsed_message_splits_hides_empty_and_handles_streaming_think_blocks() {
         ParsedMessage::strip_thinking("<think>\n\n</think>\n\nPlain"),
         "Plain"
     );
+    assert_eq!(
+        ParsedMessage::strip_thinking(
+            "<think>pass 1 reasoning</think>\nChecking...\n<think>pass 2 reasoning</think>\nFinal answer"
+        ),
+        "Checking...\n\nFinal answer"
+    );
+    assert_eq!(
+        ParsedMessage::strip_thinking(
+            "<think>pass 1</think>Part A<think>pass 2</think>Part B<think>trailing unclosed"
+        ),
+        "Part A\n\nPart B"
+    );
+    assert_eq!(
+        ParsedMessage::strip_thinking(
+            "Orphaned thought</think>\nVisible 1\n<think>second thought</think>\nVisible 2"
+        ),
+        "Visible 1\n\nVisible 2"
+    );
+    assert_eq!(
+        ParsedMessage::strip_thinking("<think>only 1</think><think>only 2</think>"),
+        ""
+    );
+    assert_eq!(
+        ParsedMessage::strip_thinking("Leading answer\n<think>unclosed tail"),
+        "Leading answer"
+    );
+}
+
+#[test]
+fn structured_tool_contracts_and_inference_messages_round_trip() {
+    assert_eq!(WEB_SEARCH_TOOL_NAME, "web_search");
+    assert_eq!(PYTHON_TOOL_NAME, "run_python");
+    assert_eq!(TOOL_CALL_OPEN_TAG, "<tool_call>");
+    assert_eq!(TOOL_CALL_CLOSE_TAG, "</tool_call>");
+
+    let def = ToolDefinition {
+        name: WEB_SEARCH_TOOL_NAME.to_string(),
+        description: "Search the web.".to_string(),
+        parameters_json: r#"{"type":"object","properties":{"query":{"type":"string"}}}"#
+            .to_string(),
+    };
+    let encoded_def = serde_json::to_string(&def).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ToolDefinition>(&encoded_def).unwrap(),
+        def
+    );
+
+    let call_without_id: ToolCall =
+        serde_json::from_str(r#"{"name":"web_search","arguments":"{\"query\":\"rust\"}"}"#)
+            .unwrap();
+    assert_eq!(call_without_id.id, "");
+    assert_eq!(call_without_id.name, "web_search");
+
+    let call = ToolCall {
+        id: "call_1".to_string(),
+        name: PYTHON_TOOL_NAME.to_string(),
+        arguments: r#"{"code":"print(42)"}"#.to_string(),
+    };
+    let encoded_call = serde_json::to_string(&call).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ToolCall>(&encoded_call).unwrap(),
+        call
+    );
+
+    let user_chat = ChatMessage {
+        role: Role::User,
+        content: "Compute 6*7".to_string(),
+    };
+    let assistant_chat = ChatMessage {
+        role: Role::Assistant,
+        content: "42".to_string(),
+    };
+    assert_eq!(
+        InferenceMessage::from(&user_chat),
+        InferenceMessage::User {
+            content: "Compute 6*7".to_string(),
+        }
+    );
+    assert_eq!(
+        InferenceMessage::from(user_chat),
+        InferenceMessage::User {
+            content: "Compute 6*7".to_string(),
+        }
+    );
+    assert_eq!(
+        InferenceMessage::from(&assistant_chat),
+        InferenceMessage::Assistant {
+            content: "42".to_string(),
+            tool_calls: Vec::new(),
+        }
+    );
+    assert_eq!(
+        InferenceMessage::from(assistant_chat),
+        InferenceMessage::Assistant {
+            content: "42".to_string(),
+            tool_calls: Vec::new(),
+        }
+    );
+
+    for msg in [
+        InferenceMessage::User {
+            content: "Hi".to_string(),
+        },
+        InferenceMessage::Assistant {
+            content: "Calling tool".to_string(),
+            tool_calls: vec![call.clone()],
+        },
+        InferenceMessage::Tool {
+            tool_call_id: "call_1".to_string(),
+            tool_name: PYTHON_TOOL_NAME.to_string(),
+            content: "stdout:\n42".to_string(),
+        },
+    ] {
+        let encoded = serde_json::to_string(&msg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InferenceMessage>(&encoded).unwrap(),
+            msg
+        );
+    }
+
+    for event in [
+        InferenceEvent::Token("hi".to_string()),
+        InferenceEvent::ToolCalls(vec![call]),
+        InferenceEvent::Context(ContextUsage {
+            prompt_tokens: 100,
+            output_tokens: 20,
+            context_limit: 8_192,
+            weights_context_limit: 32_768,
+            omitted_messages: 0,
+            hit_output_limit: false,
+        }),
+        InferenceEvent::Done,
+        InferenceEvent::Error("failed".to_string()),
+    ] {
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InferenceEvent>(&encoded).unwrap(),
+            event
+        );
+    }
 }
 
 #[test]
@@ -1090,10 +1234,10 @@ fn hub_weights_search_files_and_download_request_round_trip_and_validate() {
 }
 
 #[test]
-fn sandbox_protocol_validates_requests_and_parses_tool_calls() {
+fn sandbox_protocol_validates_requests_and_formats_run_records() {
     use protocol::{
-        PythonRunRecord, PythonToolCall, SANDBOX_MAX_CODE_BYTES, SandboxLanguage,
-        SandboxRunRequest, SandboxRunResponse, SandboxRunStatus,
+        PythonRunRecord, SANDBOX_MAX_CODE_BYTES, SandboxLanguage, SandboxRunRequest,
+        SandboxRunResponse, SandboxRunStatus,
     };
 
     let valid = SandboxRunRequest {
@@ -1154,53 +1298,6 @@ fn sandbox_protocol_validates_requests_and_parses_tool_calls() {
         }
         .validate()
         .is_err()
-    );
-
-    let obj_call = PythonToolCall::find_first(
-        "Here:\n<tool_call>\n{\"name\":\"run_python\",\"arguments\":{\"code\":\"2**10\"}}\n</tool_call>",
-    )
-    .expect("object arguments must parse");
-    assert_eq!(obj_call.code, "2**10");
-
-    let str_call = PythonToolCall::find_first(
-        "<tool_call>{\"name\":\"run_python\",\"arguments\":\"{\\\"code\\\":\\\"print(42)\\\"}\"}</tool_call>",
-    )
-    .expect("string-encoded arguments must parse");
-    assert_eq!(str_call.code, "print(42)");
-
-    let xml_call = PythonToolCall::find_first(
-        "<think>Let me compute.</think><tool_call>\n<function=run_python>\n<parameter=code>\nprint(334343**5)\n</parameter>\n</function>\n</tool_call>",
-    )
-    .expect("Qwen4/Qwen3.5 XML tool call must parse");
-    assert_eq!(xml_call.code, "print(334343**5)");
-
-    let xml_multiline = PythonToolCall::find_first(
-        "<tool_call>\n<function=\"run_python\">\n<parameter=\"code\">\ndef f(x):\n    return x * 2\nprint(f(21))\n</parameter>\n</function>\n</tool_call>",
-    )
-    .expect("multiline indented XML tool call must preserve indentation");
-    assert_eq!(
-        xml_multiline.code,
-        "def f(x):\n    return x * 2\nprint(f(21))"
-    );
-
-    assert!(
-        PythonToolCall::find_first(
-            "<tool_call>\n<function=other_tool>\n<parameter=code>\n1\n</parameter>\n</function>\n</tool_call>"
-        )
-        .is_none()
-    );
-    assert!(
-        PythonToolCall::find_first(
-            "<tool_call>\n<function=run_python>\n<parameter=code>\n   \n</parameter>\n</function>\n</tool_call>"
-        )
-        .is_none()
-    );
-
-    assert!(
-        PythonToolCall::find_first(
-            "<tool_call>{\"name\":\"other_tool\",\"arguments\":{\"code\":\"1\"}}</tool_call>"
-        )
-        .is_none()
     );
 
     let record = PythonRunRecord::from_response(

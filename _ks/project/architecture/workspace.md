@@ -13,7 +13,7 @@ All `lib.rs` and `mod.rs` files are pure facades exporting only types and module
 | `crates/weights` | Hugging Face catalog (`hf-hub 1.0` + Xet) and local GGUF cache manager | `tests/weights` (`weights-tests`) |
 | `crates/inference` | Embedded GGUF (`llama-cpp-2`) inference engine (`LlamaCppEngine`) | `tests/inference` (`inference-tests`) |
 | `crates/research` | DuckDuckGo web search and SSRF-guarded page reading | `tests/research` (`research-tests`) |
-| `crates/tools` | Reusable LLM `Tool` trait, `ToolRegistry`, `ToolPrompt`, and `WebSearchTool` | `tests/tools` (`tools-tests`) |
+| `crates/tools` | Reusable `Tool` trait, `ToolContext`, bounded native multi-step `ToolRegistry`, `WebSearchTool`, and `PythonTool` | `tests/tools` (`tools-tests`) |
 | `crates/sandbox` | Pure-Rust embedded Python sandbox (`monty 1.7.0`) | `tests/sandbox` (`sandbox-tests`) |
 | `crates/api` | Pure Axum HTTP/SSE adapter wiring routes to `attachments`, `storage`, `weights`, `inference`, `tools`, and `sandbox` | `tests/api` (`api-tests`) |
 | `crates/backend` | Self-contained `localchat` server binary + embedded static web assets (`WebAssets`) | `tests/backend` (`backend-tests`) |

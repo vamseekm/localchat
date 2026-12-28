@@ -69,7 +69,7 @@ impl ApiConfig {
     }
 
     /// Supplies a custom [`ToolRegistry`] instead of constructing
-    /// [`ToolRegistry::with_default_web_research`].
+    /// [`ToolRegistry::with_default_tools`].
     pub fn with_tools(mut self, tools: Arc<ToolRegistry>) -> Self {
         self.tools = Some(tools);
         self

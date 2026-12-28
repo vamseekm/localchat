@@ -1,41 +1,41 @@
 //! Safe Rust wrapper around `llama.cpp`'s `common_chat` template engine and streaming parser.
 //!
-//! Renders embedded GGUF Jinja chat templates (with thinking / reasoning-effort controls) and
-//! incrementally parses generated token streams into canonical reasoning and answer deltas.
+//! Renders embedded GGUF Jinja chat templates (with thinking / reasoning-effort controls and
+//! arbitrary structured tool schemas) and incrementally parses generated token streams into
+//! canonical reasoning, user-visible text, and structured [`ToolCall`] outputs.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::ptr;
 
 use anyhow::{Context, Result};
 use protocol::{
-    ChatMessage, PYTHON_TOOL_NAME, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG,
-    TOOL_CALL_OPEN_TAG,
+    InferenceMessage, THINK_CLOSE_TAG, THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG,
+    ToolCall, ToolDefinition,
 };
 use serde::Deserialize;
 
-use crate::prompt::{
-    PYTHON_TOOL_DESCRIPTION, PYTHON_TOOL_PARAMETERS_JSON, fallback_python_tools_prompt,
-    prepare_messages,
-};
+use crate::prompt::{fallback_tools_prompt, prepare_messages};
 
-/// Structured tool invocation parsed natively by `llama.cpp`'s `common_chat` engine.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct ChatToolCall {
-    /// Tool function name emitted by the model.
-    pub name: String,
-    /// Raw JSON-encoded arguments payload emitted by the model.
-    pub arguments: String,
-}
-
-/// Incremental parsed output produced by feeding a generated token piece into [`ChatSession`].
+/// Incremental raw output produced by feeding a generated token piece into [`ChatSession`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatDelta {
     /// New private reasoning text emitted since the previous call.
     pub reasoning: String,
     /// New user-visible answer text emitted since the previous call.
     pub content: String,
-    /// Completed native tool calls emitted when generation finishes.
-    pub tool_calls: Vec<ChatToolCall>,
+    /// Completed structured tool calls emitted natively by `llama.cpp`'s parser.
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// Formatted output produced by [`ChatSession::feed_formatted`] and
+/// [`ChatSession::finish_formatted`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatStep {
+    /// User-visible stream text (`<think>...</think>` reasoning when enabled plus answer text).
+    pub token: Option<String>,
+    /// Structured tool calls extracted natively or via the fallback `<tool_call>` convention.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// Model-agnostic chat prompt renderer and streaming output parser backed by `llama.cpp`'s
@@ -44,6 +44,9 @@ pub struct ChatSession {
     raw: *mut llama_cpp_sys_2::llama_rs_chat_session,
     enable_thinking: bool,
     thinking_open: bool,
+    supports_tools: bool,
+    active_tool_names: HashSet<String>,
+    fallback_buffer: String,
 }
 
 // SAFETY: `llama_rs_chat_session` owns its C++ state exclusively and is only mutated via `&mut self`.
@@ -62,8 +65,8 @@ impl Drop for ChatSession {
 
 impl ChatSession {
     /// Compiles `chat_template` (or ChatML when `None`/empty), renders `messages` and optional
-    /// `system_prompt` according to `enable_thinking` and `enable_python`, and prepares the
-    /// streaming output parser.
+    /// `system_prompt` according to `enable_thinking` and `tools`, and prepares the streaming
+    /// output parser.
     ///
     /// Prior assistant turns have `<think>...</think>` blocks stripped and `<python_run>` records
     /// summarized before template rendering.
@@ -75,10 +78,10 @@ impl ChatSession {
         chat_template: Option<&str>,
         bos_token: Option<&str>,
         eos_token: Option<&str>,
-        messages: &[ChatMessage],
+        messages: &[InferenceMessage],
         system_prompt: Option<&str>,
         enable_thinking: bool,
-        enable_python: bool,
+        tools: &[ToolDefinition],
     ) -> Result<Self> {
         Self::new_with_generation_prompt(
             chat_template,
@@ -87,7 +90,7 @@ impl ChatSession {
             messages,
             system_prompt,
             enable_thinking,
-            enable_python,
+            tools,
             true,
         )
     }
@@ -103,10 +106,10 @@ impl ChatSession {
         chat_template: Option<&str>,
         bos_token: Option<&str>,
         eos_token: Option<&str>,
-        messages: &[ChatMessage],
+        messages: &[InferenceMessage],
         system_prompt: Option<&str>,
         enable_thinking: bool,
-        enable_python: bool,
+        tools: &[ToolDefinition],
     ) -> Result<String> {
         let session = Self::new_with_generation_prompt(
             chat_template,
@@ -115,7 +118,7 @@ impl ChatSession {
             messages,
             system_prompt,
             enable_thinking,
-            enable_python,
+            tools,
             false,
         )?;
         Ok(session.prompt().to_string())
@@ -132,43 +135,41 @@ impl ChatSession {
         chat_template: Option<&str>,
         bos_token: Option<&str>,
         eos_token: Option<&str>,
-        messages: &[ChatMessage],
+        messages: &[InferenceMessage],
         system_prompt: Option<&str>,
         enable_thinking: bool,
-        enable_python: bool,
+        tools: &[ToolDefinition],
         add_generation_prompt: bool,
     ) -> Result<Self> {
-        // Sanitize prior turns, translate active Python tool turns, and prepare FFI buffers.
-        let prepared = prepare_messages(messages, system_prompt, enable_python);
+        // Phase 1: Sanitize prior turns and convert tools and fallback prompt into FFI C strings.
+        let prepared = prepare_messages(messages, system_prompt);
 
         let c_template = to_c_string(chat_template.unwrap_or(""), "chat_template")?;
         let c_bos = to_c_string(bos_token.unwrap_or(""), "bos_token")?;
         let c_eos = to_c_string(eos_token.unwrap_or(""), "eos_token")?;
-        let fallback_prompt = enable_python
-            .then(fallback_python_tools_prompt)
+        let fallback_prompt = (!tools.is_empty())
+            .then(|| fallback_tools_prompt(tools))
             .map(|text| to_c_string(&text, "fallback_tools_prompt"))
             .transpose()?;
 
-        let owned_tool = if enable_python {
-            Some((
-                to_c_string(PYTHON_TOOL_NAME, "tool name")?,
-                to_c_string(PYTHON_TOOL_DESCRIPTION, "tool description")?,
-                to_c_string(PYTHON_TOOL_PARAMETERS_JSON, "tool parameters")?,
-            ))
-        } else {
-            None
-        };
-        let c_tools: Vec<llama_cpp_sys_2::llama_rs_chat_tool> = owned_tool
-            .as_ref()
+        let mut owned_tools = Vec::with_capacity(tools.len());
+        for tool in tools {
+            owned_tools.push((
+                to_c_string(&tool.name, "tool name")?,
+                to_c_string(&tool.description, "tool description")?,
+                to_c_string(&tool.parameters_json, "tool parameters")?,
+            ));
+        }
+        let c_tools: Vec<llama_cpp_sys_2::llama_rs_chat_tool> = owned_tools
+            .iter()
             .map(|(name, desc, params)| llama_cpp_sys_2::llama_rs_chat_tool {
                 name: name.as_ptr(),
                 description: desc.as_ptr(),
                 parameters_json: params.as_ptr(),
             })
-            .into_iter()
             .collect();
 
-        // Keep every message string and nested tool-call array alive across the FFI call.
+        // Phase 2: Keep every message string and nested tool-call array alive across the FFI call.
         struct OwnedMessageBuffers {
             role: CString,
             content: CString,
@@ -239,7 +240,7 @@ impl ChatSession {
             })
             .collect();
 
-        // Initialize the underlying `llama.cpp` template and PEG/autoparser session.
+        // Phase 3: Initialize the underlying `llama.cpp` template and PEG/autoparser session.
         let mut out_error: *mut std::os::raw::c_char = ptr::null_mut();
         // SAFETY: All CString and Vec buffers live until after `llama_rs_chat_session_init` returns.
         let raw = unsafe {
@@ -271,10 +272,17 @@ impl ChatSession {
             anyhow::bail!("{reason}");
         }
 
+        // SAFETY: `raw` is non-null and valid.
+        let supports_tools = unsafe { llama_cpp_sys_2::llama_rs_chat_session_supports_tools(raw) };
+        let active_tool_names = tools.iter().map(|tool| tool.name.clone()).collect();
+
         Ok(Self {
             raw,
             enable_thinking,
             thinking_open: false,
+            supports_tools,
+            active_tool_names,
+            fallback_buffer: String::new(),
         })
     }
 
@@ -283,6 +291,11 @@ impl ChatSession {
         // SAFETY: `self.raw` is valid for the lifetime of `self` and returns a NUL-terminated string.
         let ptr = unsafe { llama_cpp_sys_2::llama_rs_chat_session_prompt(self.raw) };
         c_str_or_empty(ptr)
+    }
+
+    /// Returns `true` when the active chat template declares native `tools` support in `llama.cpp`.
+    pub fn supports_tools(&self) -> bool {
+        self.supports_tools
     }
 
     /// Returns the optional GBNF grammar generated by `llama.cpp` for this chat/tool session.
@@ -334,8 +347,8 @@ impl ChatSession {
             .collect()
     }
 
-    /// Feeds one decoded token piece into the incremental parser and returns new reasoning/content
-    /// deltas.
+    /// Feeds one decoded token piece into the incremental parser and returns new raw
+    /// reasoning/content/tool-call deltas.
     ///
     /// # Errors
     /// Returns an error if `text` contains an interior NUL byte or the C++ parser fails.
@@ -343,7 +356,7 @@ impl ChatSession {
         self.feed_inner(text, token, false)
     }
 
-    /// Finalizes the streaming parser after generation ends and returns any remaining deltas.
+    /// Finalizes the streaming parser after generation ends and returns any remaining raw deltas.
     ///
     /// # Errors
     /// Returns an error if the C++ parser fails.
@@ -351,23 +364,25 @@ impl ChatSession {
         self.feed_inner("", -1, true)
     }
 
-    /// Feeds one decoded token piece and formats any deltas into canonical `localchat` stream text
-    /// (`<think>...</think>` around reasoning when thinking is enabled, followed by answer text).
+    /// Feeds one decoded token piece and formats any deltas into a structured [`ChatStep`]
+    /// (`<think>...</think>` reasoning when enabled, visible answer text, and extracted
+    /// [`ToolCall`]s).
     ///
     /// # Errors
     /// Propagates any error from [`Self::feed`].
-    pub fn feed_formatted(&mut self, text: &str, token: i32) -> Result<Option<String>> {
+    pub fn feed_formatted(&mut self, text: &str, token: i32) -> Result<ChatStep> {
         let delta = self.feed(text, token)?;
-        Ok(self.format_delta(delta))
+        Ok(self.format_delta(delta, false))
     }
 
-    /// Finalizes the parser and formats any trailing deltas into canonical `localchat` stream text.
+    /// Finalizes the parser and formats any trailing deltas or buffered fallback text into a
+    /// structured [`ChatStep`].
     ///
     /// # Errors
     /// Propagates any error from [`Self::finish`].
-    pub fn finish_formatted(&mut self) -> Result<Option<String>> {
+    pub fn finish_formatted(&mut self) -> Result<ChatStep> {
         let delta = self.finish()?;
-        Ok(self.format_delta(delta))
+        Ok(self.format_delta(delta, true))
     }
 
     /// Runs one FFI parse step (`is_final = false` for streaming, `true` for end-of-generation).
@@ -395,7 +410,7 @@ impl ChatSession {
             anyhow::bail!("chat parser failed with status {status}");
         }
         let tool_calls = match tool_calls_json {
-            Some(json) => serde_json::from_str::<Vec<ChatToolCall>>(&json)
+            Some(json) => serde_json::from_str::<Vec<ToolCall>>(&json)
                 .context("failed to decode parsed tool calls from llama.cpp")?,
             None => Vec::new(),
         };
@@ -406,10 +421,10 @@ impl ChatSession {
         })
     }
 
-    /// Formats a parsed [`ChatDelta`] into canonical `<think>...</think>` + answer +
-    /// `<tool_call>...</tool_call>` stream text, omitting reasoning when `enable_thinking` is
-    /// disabled.
-    fn format_delta(&mut self, delta: ChatDelta) -> Option<String> {
+    /// Formats a parsed [`ChatDelta`] into a [`ChatStep`], closing `</think>` cleanly before
+    /// visible content or tool calls and extracting fallback `<tool_call>...</tool_call>` blocks
+    /// only when the template lacks native `tools` support.
+    fn format_delta(&mut self, delta: ChatDelta, is_final: bool) -> ChatStep {
         let mut out = String::new();
         if self.enable_thinking && !delta.reasoning.is_empty() {
             if !self.thinking_open {
@@ -418,34 +433,149 @@ impl ChatSession {
             }
             out.push_str(&delta.reasoning);
         }
-        if !delta.content.is_empty() {
+
+        let (visible_content, tool_calls) =
+            if !self.supports_tools && !self.active_tool_names.is_empty() {
+                self.extract_fallback_tool_calls(&delta.content, delta.tool_calls, is_final)
+            } else {
+                (delta.content, delta.tool_calls)
+            };
+
+        if !visible_content.is_empty() {
             if self.thinking_open {
                 out.push_str(THINK_CLOSE_TAG);
                 self.thinking_open = false;
             }
-            out.push_str(&delta.content);
+            out.push_str(&visible_content);
         }
-        for call in delta.tool_calls {
-            if self.thinking_open {
-                out.push_str(THINK_CLOSE_TAG);
-                self.thinking_open = false;
+
+        if !tool_calls.is_empty() && self.thinking_open {
+            out.push_str(THINK_CLOSE_TAG);
+            self.thinking_open = false;
+        }
+
+        ChatStep {
+            token: (!out.is_empty()).then_some(out),
+            tool_calls,
+        }
+    }
+
+    /// Incrementally scans `content` for fallback JSON `<tool_call>...</tool_call>` invocations of
+    /// active tools, holding only an incomplete tag prefix or open block until `</tool_call>` or
+    /// `is_final`.
+    fn extract_fallback_tool_calls(
+        &mut self,
+        content: &str,
+        mut tool_calls: Vec<ToolCall>,
+        is_final: bool,
+    ) -> (String, Vec<ToolCall>) {
+        self.fallback_buffer.push_str(content);
+        let mut visible = String::new();
+
+        while !self.fallback_buffer.is_empty() {
+            let Some(open_idx) = self.fallback_buffer.find(TOOL_CALL_OPEN_TAG) else {
+                if is_final {
+                    visible.push_str(&self.fallback_buffer);
+                    self.fallback_buffer.clear();
+                } else {
+                    let hold = trailing_tag_prefix_len(&self.fallback_buffer, TOOL_CALL_OPEN_TAG);
+                    let safe_len = self.fallback_buffer.len() - hold;
+                    if safe_len > 0 {
+                        visible.push_str(&self.fallback_buffer[..safe_len]);
+                        self.fallback_buffer.drain(..safe_len);
+                    }
+                }
+                break;
+            };
+
+            // Emit visible text before `<tool_call>` immediately.
+            if open_idx > 0 {
+                visible.push_str(&self.fallback_buffer[..open_idx]);
+                self.fallback_buffer.drain(..open_idx);
             }
-            let args_value = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                .unwrap_or(serde_json::Value::String(call.arguments));
-            let payload = serde_json::json!({
-                "name": call.name,
-                "arguments": args_value,
-            });
-            out.push_str(TOOL_CALL_OPEN_TAG);
-            out.push_str(&payload.to_string());
-            out.push_str(TOOL_CALL_CLOSE_TAG);
+
+            let body_start = TOOL_CALL_OPEN_TAG.len();
+            let Some(rel_close) = self.fallback_buffer[body_start..].find(TOOL_CALL_CLOSE_TAG)
+            else {
+                if is_final {
+                    visible.push_str(&self.fallback_buffer);
+                    self.fallback_buffer.clear();
+                }
+                break;
+            };
+
+            let body = self.fallback_buffer[body_start..body_start + rel_close].trim();
+            let block_end = body_start + rel_close + TOOL_CALL_CLOSE_TAG.len();
+            if let Some(call) = parse_fallback_tool_call(body, &self.active_tool_names) {
+                tool_calls.push(call);
+                self.fallback_buffer.drain(..block_end);
+
+                // Continue scanning only if another `<tool_call>` immediately follows; discard any
+                // trailing hallucinated text (such as `<tool_response>`) after a complete call.
+                let trimmed_len =
+                    self.fallback_buffer.len() - self.fallback_buffer.trim_start().len();
+                if self.fallback_buffer[trimmed_len..].starts_with(TOOL_CALL_OPEN_TAG) {
+                    if trimmed_len > 0 {
+                        self.fallback_buffer.drain(..trimmed_len);
+                    }
+                } else {
+                    self.fallback_buffer.clear();
+                    break;
+                }
+            } else {
+                visible.push_str(&self.fallback_buffer[..block_end]);
+                self.fallback_buffer.drain(..block_end);
+            }
         }
-        (!out.is_empty()).then_some(out)
+
+        (visible, tool_calls)
     }
 }
 
-/// Converts a Rust `&str` into a NUL-terminated [`CString`], stripping interior NUL bytes only by
-/// failing with context so FFI boundaries stay explicit.
+/// JSON payload shape accepted inside fallback `<tool_call>...</tool_call>` blocks.
+#[derive(Deserialize)]
+struct FallbackToolCallPayload {
+    name: String,
+    arguments: serde_json::Value,
+}
+
+/// Parses a fallback JSON tool call whose `name` belongs to `active_tool_names` and whose
+/// `arguments` is either a JSON object or a JSON-encoded object string.
+fn parse_fallback_tool_call(body: &str, active_tool_names: &HashSet<String>) -> Option<ToolCall> {
+    let payload: FallbackToolCallPayload = serde_json::from_str(body).ok()?;
+    let name = payload.name.trim();
+    if !active_tool_names.contains(name) {
+        return None;
+    }
+    let arguments = match payload.arguments {
+        serde_json::Value::Object(_) => payload.arguments.to_string(),
+        serde_json::Value::String(encoded) => {
+            let trimmed = encoded.trim();
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(trimmed).ok()?;
+            trimmed.to_string()
+        }
+        _ => return None,
+    };
+    Some(ToolCall {
+        id: String::new(),
+        name: name.to_string(),
+        arguments,
+    })
+}
+
+/// Returns the length of the longest suffix of `text` that is a proper prefix of `tag`.
+fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
+    let max_len = text.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if text.ends_with(&tag[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+/// Converts a Rust `&str` into a NUL-terminated [`CString`], failing with context if an interior
+/// NUL byte is present.
 fn to_c_string(value: &str, field: &str) -> Result<CString> {
     CString::new(value).with_context(|| format!("{field} contains an interior NUL byte"))
 }

@@ -109,7 +109,11 @@ pub(crate) async fn handle(
         Some((&user_content, &target_attachments)),
         params.context_length,
     );
-    append_sandbox_system_note(&mut params.system_prompt, params.enable_python, &mounted);
+    append_sandbox_system_note(
+        &mut params.system_prompt,
+        state.python_tool_enabled(settings.enable_python),
+        &mounted,
+    );
     let sandbox_files = to_sandbox_files(&mounted);
 
     // Hold a turn activity lease across optional idle auto-reload and the full SSE stream.
@@ -129,6 +133,7 @@ pub(crate) async fn handle(
         prompt_messages,
         params,
         settings.enable_web_search,
+        settings.enable_python,
         sandbox_files,
         turn_guard,
     ) {

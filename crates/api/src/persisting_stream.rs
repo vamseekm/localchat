@@ -11,7 +11,7 @@ use futures::{FutureExt, Stream};
 use protocol::{Role, StreamEvent, WebSource};
 use storage::{Storage, StorageError, UserMessageEdit};
 
-use crate::{sse::to_axum_event, tool_loop::ChatEventStream};
+use crate::{sse::to_axum_event, state::ChatEventStream};
 
 type SaveFuture = Pin<Box<dyn Future<Output = Result<(), StorageError>> + Send + 'static>>;
 

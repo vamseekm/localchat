@@ -139,6 +139,8 @@ const char * llama_rs_chat_session_grammar(const struct llama_rs_chat_session * 
 
 bool llama_rs_chat_session_grammar_lazy(const struct llama_rs_chat_session * session);
 
+bool llama_rs_chat_session_supports_tools(const struct llama_rs_chat_session * session);
+
 size_t llama_rs_chat_session_preserved_tokens_count(
     const struct llama_rs_chat_session * session);
 

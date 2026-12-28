@@ -152,6 +152,7 @@ dependencies = [
  "protocol",
  "reqwest 0.12.28",
  "research",
+ "sandbox",
  "serde_json",
  "storage",
  "tempfile",
@@ -1831,6 +1832,7 @@ dependencies = [
  "futures",
  "inference",
  "protocol",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
@@ -4319,6 +4321,8 @@ dependencies = [
  "futures",
  "protocol",
  "research",
+ "sandbox",
+ "serde_json",
  "tokio",
 ]
 
@@ -4329,6 +4333,8 @@ dependencies = [
  "futures",
  "protocol",
  "research",
+ "sandbox",
+ "serde_json",
  "tokio",
  "tools",
 ]

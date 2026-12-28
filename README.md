@@ -11,11 +11,11 @@ Use `localchat` for everyday writing, trip and meal planning, private notes, ver
 - **Single-binary offline GGUF chat**: Embedded SvelteKit web interface compiled directly into one Rust executable with in-process `llama.cpp` inference, Apple Silicon Metal GPU acceleration on macOS, configurable context length (`4K` to `128K`), max output token limits, KV cache quantization (`FP16`, `Q8_0`, `Q4_0`) with Flash Attention, and graceful long-chat sliding-window trimming without altering saved history.
 - **Local file attachments**: Attach up to 5 local code, plain text, Markdown, JSON, CSV, or PDF files per message using the composer paperclip button, drag-and-drop, or clipboard paste. Files are validated and extracted locally (`2 MB` for text/data, `10 MB` and `200` pages for PDF), stored in SQLite, previewable inline, and exposed read-only under `/attachments/` for data analysis in the embedded Python sandbox.
 - **Full conversation control**: Toggle `Think` for collapsible reasoning sections, edit any past user prompt inline (including keeping, removing, or adding attachments) to branch from an earlier point, fork a conversation from any message, or regenerate the latest reply in one click.
-- **Model-agnostic chat and tool calling**: Renders Jinja chat templates directly from GGUF metadata for native thinking mode and tool calling across open-weights model families.
+- **Model-agnostic chat and unified tool calling**: Renders Jinja chat templates directly from GGUF metadata for native thinking mode and multi-step tool calling (`web_search` and `run_python`) in one loop across open-weights families, with automatic fallback tool prompts for templates without native tool support.
 
 ### On-demand web search with citations
 
-Toggle `Web` in the composer when a question needs current facts. `localchat` searches DuckDuckGo (with official Instant Answer and Wikipedia fallbacks), reads relevant pages, and lists clickable **Sources** links beneath the reply while keeping regular chats offline.
+Toggle `Web` in the composer when a question needs current facts. Local weights invoke `web_search` natively only when needed, searching DuckDuckGo (with official Instant Answer and Wikipedia fallbacks), reading top pages, combining results with Python calculations when both tools are on, and listing clickable **Sources** links beneath the reply while keeping regular chats offline and single-pass.
 
 ![localchat chat showing Web search enabled with a Kyoto cherry blossom bloom guide and clickable numbered Sources citations below the reply](docs/localchat-web-search.png)
 
@@ -47,11 +47,11 @@ Configure weights auto-load, idle auto-unload timers (`Off`, `5m`, `15m`, `30m`,
 
 | Model | Coverage | Verified capabilities |
 | --- | --- | --- |
-| `Qwen4 35B A3B` (starter catalog: `Q4_K`, `Q8_0` 3-shard split) | Live tested | Thinking on/off, native Python tool calling |
-| `Qwen3.5` (`0.8B` starter catalog: `Q4_K_M`, `Q8_0`; `4B` template) | Live tested | Thinking, native Python tool calling |
-| `Muse Glimmer` | Live tested | Thinking on/off, native Python tool calling |
-| `Gemma 4` | Template tested | Thinking on/off, native Python tool calling |
-| `Llama 3.1` | Template tested | Chat, native Python tool calling |
+| `Qwen4 35B A3B` (starter catalog: `Q4_K`, `Q8_0` 3-shard split) | Live + template tested | Thinking on/off, native multi-step `web_search` + `run_python` tool calling |
+| `Qwen3.5` (`0.8B` starter catalog: `Q4_K_M`, `Q8_0`; `4B` template) | Live + template tested | Thinking, native multi-step `web_search` + `run_python` tool calling |
+| `Muse Glimmer` | Live + template tested | Thinking on/off, native multi-step `web_search` + `run_python` tool calling |
+| `Gemma 4` | Template tested | Thinking on/off, native multi-step `web_search` + `run_python` tool calling |
+| `Llama 3.1` | Template tested | Chat, native multi-step `web_search` + `run_python` tool calling |
 
 Any GGUF model supported by `llama.cpp` (`v1.2.0`) can be searched, downloaded, linked from disk, and run locally from the **Weights** tab.
 
