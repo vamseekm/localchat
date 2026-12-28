@@ -90,6 +90,9 @@ diesel::table! {
         context_length -> Integer,
         max_output_tokens -> Nullable<Integer>,
         kv_cache_quant -> Text,
+        openai_api_enabled -> Bool,
+        openai_api_require_key -> Bool,
+        openai_api_key -> Nullable<Text>,
     }
 }
 

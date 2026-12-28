@@ -8,6 +8,7 @@ import {
   formatTokens,
   idleUnloadOptions,
   kvCacheOptions,
+  maskApiKey,
   maxOutputOptions,
   promptExcerpt,
   resolvePromptDisplay,
@@ -23,6 +24,8 @@ test('defaults enable thinking and Python execution and disable idle unload', ()
   assert.equal(defaults.kv_cache_quant, 'f16');
   assert.equal(defaults.enable_thinking, true);
   assert.equal(defaults.enable_python, true);
+  assert.equal(defaults.openai_api_enabled, false);
+  assert.equal(defaults.openai_api_require_key, false);
   assert.equal(PROMPT_PRESET_NAME_MAX, 80);
   assert.deepEqual(idleUnloadOptions, [
     { label: 'Off', value: null },
@@ -54,6 +57,13 @@ test('defaults enable thinking and Python execution and disable idle unload', ()
   ]);
   assert.equal(formatTokens(8192), '8,192');
   assert.equal(formatTokens(131072), '131,072');
+  assert.equal(maskApiKey(null), '');
+  assert.equal(maskApiKey('   '), '');
+  assert.equal(maskApiKey('short-key'), '••••••••');
+  assert.equal(
+    maskApiKey('lc-8f3a111122223333444455556666777788889999aaaabbbbccccddddeeeec91d'),
+    'lc-8f3a••••••••c91d'
+  );
 });
 
 test('steps round and clamp at the Settings limits', () => {

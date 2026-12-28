@@ -1,3 +1,4 @@
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,13 +20,28 @@ pub(crate) enum StorageSource {
 
 /// Configuration for building the `localchat` HTTP API backed by the embedded in-process engine,
 /// weights store, and local SQLite storage.
-#[derive(Default)]
 pub struct ApiConfig {
     pub(crate) weights: Option<Arc<WeightStore>>,
     pub(crate) engine: Option<Arc<dyn InferenceEngine>>,
     pub(crate) tools: Option<Arc<ToolRegistry>>,
     pub(crate) sandbox: Option<Arc<dyn SandboxRunner>>,
     pub(crate) storage_source: StorageSource,
+    pub(crate) listen_addr: SocketAddr,
+}
+
+impl Default for ApiConfig {
+    /// Returns a default [`ApiConfig`] targeting in-memory storage and loopback listen address
+    /// `127.0.0.1:8080`.
+    fn default() -> Self {
+        Self {
+            weights: None,
+            engine: None,
+            tools: None,
+            sandbox: None,
+            storage_source: StorageSource::default(),
+            listen_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
+        }
+    }
 }
 
 impl ApiConfig {
@@ -34,6 +50,13 @@ impl ApiConfig {
     /// [`ApiConfig::with_data_dir`], or [`ApiConfig::with_default_storage`] is called.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the TCP listen address advertised as the local OpenAI-compatible API base URL
+    /// (defaults to `127.0.0.1:8080`).
+    pub fn with_listen_addr(mut self, addr: SocketAddr) -> Self {
+        self.listen_addr = addr;
+        self
     }
 
     /// Configures the API server to open persistent SQLite storage at the default platform data

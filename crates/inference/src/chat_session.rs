@@ -15,7 +15,10 @@ use protocol::{
 };
 use serde::Deserialize;
 
-use crate::prompt::{fallback_tools_prompt, prepare_messages};
+use crate::{
+    prompt::{fallback_tools_prompt, prepare_messages},
+    stop::StopSequenceFilter,
+};
 
 /// Incremental raw output produced by feeding a generated token piece into [`ChatSession`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,6 +39,8 @@ pub struct ChatStep {
     pub token: Option<String>,
     /// Structured tool calls extracted natively or via the fallback `<tool_call>` convention.
     pub tool_calls: Vec<ToolCall>,
+    /// `true` once a caller-configured stop sequence matched in visible answer text.
+    pub stopped: bool,
 }
 
 /// Model-agnostic chat prompt renderer and streaming output parser backed by `llama.cpp`'s
@@ -47,6 +52,7 @@ pub struct ChatSession {
     supports_tools: bool,
     active_tool_names: HashSet<String>,
     fallback_buffer: String,
+    stop_filter: StopSequenceFilter,
 }
 
 // SAFETY: `llama_rs_chat_session` owns its C++ state exclusively and is only mutated via `&mut self`.
@@ -283,7 +289,15 @@ impl ChatSession {
             supports_tools,
             active_tool_names,
             fallback_buffer: String::new(),
+            stop_filter: StopSequenceFilter::default(),
         })
+    }
+
+    /// Configures caller-supplied stop sequences matched against emitted visible answer text
+    /// outside `<think>...</think>` blocks.
+    pub fn with_stop_sequences(mut self, stop_sequences: Vec<String>) -> Self {
+        self.stop_filter = StopSequenceFilter::new(stop_sequences);
+        self
     }
 
     /// Returns the fully rendered prompt string ready for tokenization.
@@ -441,7 +455,14 @@ impl ChatSession {
                 (delta.content, delta.tool_calls)
             };
 
-        if !visible_content.is_empty() {
+        // Match caller stop sequences strictly on visible answer text (never inside `<think>`).
+        let (visible_content, stopped) = if !visible_content.is_empty() || is_final {
+            self.stop_filter.push(&visible_content, is_final)
+        } else {
+            (String::new(), false)
+        };
+
+        if !visible_content.is_empty() || stopped {
             if self.thinking_open {
                 out.push_str(THINK_CLOSE_TAG);
                 self.thinking_open = false;
@@ -456,7 +477,8 @@ impl ChatSession {
 
         ChatStep {
             token: (!out.is_empty()).then_some(out),
-            tool_calls,
+            tool_calls: if stopped { Vec::new() } else { tool_calls },
+            stopped,
         }
     }
 

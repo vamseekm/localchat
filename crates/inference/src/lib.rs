@@ -16,6 +16,7 @@ mod llama_cpp;
 mod prefix_cache;
 mod prompt;
 mod state;
+mod stop;
 mod utf8;
 
 pub use chat_session::{ChatDelta, ChatSession, ChatStep};

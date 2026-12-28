@@ -29,6 +29,9 @@ pub(crate) struct SettingsRow {
     pub(crate) context_length: i32,
     pub(crate) max_output_tokens: Option<i32>,
     pub(crate) kv_cache_quant: String,
+    pub(crate) openai_api_enabled: bool,
+    pub(crate) openai_api_require_key: bool,
+    pub(crate) openai_api_key: Option<String>,
 }
 
 /// Database row for the `prompt_presets` table.

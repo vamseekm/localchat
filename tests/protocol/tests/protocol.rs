@@ -12,6 +12,12 @@ use protocol::{
     HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, InferenceEvent,
     InferenceMessage, KvCacheQuant, LinkLocalWeightRequest, LinkedLocalWeight,
     MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, MemoryFit, MemoryFitLevel, MemoryKind,
+    OPENAI_MAX_STOP_SEQUENCES, OpenAiAssistantMessage, OpenAiChatChoice, OpenAiChatChunkChoice,
+    OpenAiChatCompletionChunk, OpenAiChatCompletionRequest, OpenAiChatCompletionResponse,
+    OpenAiChatDelta, OpenAiChatMessage, OpenAiChatRole, OpenAiContentPart, OpenAiErrorResponse,
+    OpenAiFunctionCall, OpenAiFunctionCallDelta, OpenAiMessageContent, OpenAiModelListResponse,
+    OpenAiModelObject, OpenAiStop, OpenAiStreamOptions, OpenAiTool, OpenAiToolCall,
+    OpenAiToolCallDelta, OpenAiToolChoice, OpenAiToolFunction, OpenAiUsage,
     PROMPT_PRESET_NAME_MAX_CHARS, PYTHON_TOOL_NAME, ParsedMessage, PromptPreset,
     RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
     Settings, SettingsPatch, StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN,
@@ -293,6 +299,10 @@ fn settings_and_conversations_round_trip_json() {
         context_length: 32_768,
         max_output_tokens: Some(2_048),
         kv_cache_quant: KvCacheQuant::Q8_0,
+        openai_api_enabled: true,
+        openai_api_require_key: true,
+        openai_api_key: Some("lc-deadbeef".to_string()),
+        openai_api_base_url: Some("http://127.0.0.1:8080/v1".to_string()),
         storage_path: "/tmp/localchat.db".to_string(),
         conversation_count: 1,
         message_count: 2,
@@ -335,6 +345,8 @@ fn settings_and_conversations_round_trip_json() {
             max_output_tokens: Some(2_048),
             kv_cache_quant: KvCacheQuant::Q8_0,
             cache_prompt: true,
+            stop_sequences: Vec::new(),
+            seed: None,
         }
     );
     let legacy_params: GenerationParams =
@@ -1554,4 +1566,233 @@ fn attachment_protocol_roundtrips_and_validates_kinds() {
     )
     .unwrap();
     assert!(legacy_msg.attachments.is_empty());
+}
+
+#[test]
+fn openai_dtos_round_trip_and_validate_with_garde() {
+    const { assert!(OPENAI_MAX_STOP_SEQUENCES == 4) };
+
+    // Model list and object round-trip with canonical OpenAI fields.
+    let model = OpenAiModelObject::new("qwen3.5-0.8b-gguf-q4_k_m", 1_700_000_000);
+    assert_eq!(model.object, "model");
+    assert_eq!(model.owned_by, "localchat");
+    let list = OpenAiModelListResponse::new(vec![model.clone()]);
+    let list_json = serde_json::to_string(&list).unwrap();
+    assert_eq!(
+        serde_json::from_str::<OpenAiModelListResponse>(&list_json).unwrap(),
+        list
+    );
+
+    // Unknown OpenAI SDK metadata fields deserialize cleanly without `deny_unknown_fields`.
+    let req: OpenAiChatCompletionRequest = serde_json::from_str(
+        r#"{
+            "model": "localchat",
+            "messages": [
+                {"role": "developer", "content": "Be brief."},
+                {"role": "user", "content": [{"type": "text", "text": "Hello "}, {"type": "text", "text": "world"}]}
+            ],
+            "max_completion_tokens": 1,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "stop": ["\n", "END"],
+            "seed": 42,
+            "n": 1,
+            "reasoning_effort": "none",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+            "tool_choice": "auto",
+            "user": "cli-user",
+            "metadata": {"source": "test"},
+            "store": false,
+            "parallel_tool_calls": true
+        }"#,
+    )
+    .unwrap();
+    assert!(req.validate().is_ok());
+    assert_eq!(req.max_completion_tokens, Some(1));
+    assert_eq!(req.seed, Some(42));
+    assert_eq!(
+        req.stream_options,
+        Some(OpenAiStreamOptions {
+            include_usage: true
+        })
+    );
+    assert_eq!(
+        req.messages[1]
+            .content
+            .as_ref()
+            .unwrap()
+            .to_plain_text()
+            .unwrap(),
+        "Hello world"
+    );
+
+    // Assistant null content with tool_calls + tool response message validate cleanly.
+    let tool_turn_req = OpenAiChatCompletionRequest {
+        model: "localchat".to_string(),
+        messages: vec![
+            OpenAiChatMessage {
+                role: OpenAiChatRole::User,
+                content: Some(OpenAiMessageContent::Text("Check weather".to_string())),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            OpenAiChatMessage {
+                role: OpenAiChatRole::Assistant,
+                content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: Some(vec![OpenAiToolCall {
+                    id: "call_1".to_string(),
+                    call_type: "function".to_string(),
+                    function: OpenAiFunctionCall {
+                        name: "get_weather".to_string(),
+                        arguments: r#"{"city":"Lisbon"}"#.to_string(),
+                    },
+                }]),
+            },
+            OpenAiChatMessage {
+                role: OpenAiChatRole::Tool,
+                content: Some(OpenAiMessageContent::Text("22C".to_string())),
+                name: None,
+                tool_call_id: Some("call_1".to_string()),
+                tool_calls: None,
+            },
+        ],
+        temperature: None,
+        top_p: None,
+        max_completion_tokens: None,
+        max_tokens: Some(1),
+        stream: false,
+        stream_options: None,
+        stop: Some(OpenAiStop::Single("\n".to_string())),
+        seed: None,
+        n: None,
+        reasoning_effort: Some("high".to_string()),
+        tools: Some(vec![OpenAiTool {
+            tool_type: "function".to_string(),
+            function: OpenAiToolFunction {
+                name: "get_weather".to_string(),
+                description: Some("Look up weather".to_string()),
+                parameters: None,
+            },
+        }]),
+        tool_choice: Some(OpenAiToolChoice::Mode("none".to_string())),
+    };
+    assert!(tool_turn_req.validate().is_ok());
+
+    // Invalid payloads are rejected by garde.
+    for bad_json in [
+        r#"{"model": "   ", "messages": [{"role": "user", "content": "Hi"}]}"#,
+        r#"{"model": "localchat", "messages": []}"#,
+        r#"{"model": "localchat", "messages": [{"role": "system", "content": "Only sys"}]}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:..."}}]}]}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": [{"type": "text"}]}]}"#,
+        r#"{"model": "localchat", "messages": [{"role": "tool", "content": "ok"}]}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "max_completion_tokens": 0}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 999999}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "temperature": 2.1}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "top_p": 0.0}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "n": 2}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "stop": ""}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "stop": ["a", "b", "c", "d", "e"]}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "stop": ["a", ""]}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "turbo"}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "tool_choice": "required"}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "tool_choice": {"type": "function", "function": {"name": "x"}}}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "code_interpreter", "function": {"name": "x"}}]}"#,
+        r#"{"model": "localchat", "messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "function", "function": {"name": "x", "parameters": [1, 2]}}]}"#,
+    ] {
+        let parsed: OpenAiChatCompletionRequest = serde_json::from_str(bad_json).unwrap();
+        assert!(
+            parsed.validate().is_err(),
+            "expected validation failure for: {bad_json}"
+        );
+    }
+
+    // Response, chunk, and error envelopes round-trip cleanly.
+    let resp = OpenAiChatCompletionResponse {
+        id: "chatcmpl-1".to_string(),
+        object: "chat.completion".to_string(),
+        created: 1_700_000_000,
+        model: "qwen3.5-0.8b-gguf-q4_k_m".to_string(),
+        choices: vec![OpenAiChatChoice {
+            index: 0,
+            message: OpenAiAssistantMessage {
+                role: "assistant".to_string(),
+                content: Some("Hello!".to_string()),
+                reasoning_content: Some("Thinking...".to_string()),
+                tool_calls: None,
+            },
+            finish_reason: "stop".to_string(),
+        }],
+        usage: OpenAiUsage {
+            prompt_tokens: 10,
+            completion_tokens: 4,
+            total_tokens: 14,
+        },
+    };
+    assert_eq!(
+        serde_json::from_str::<OpenAiChatCompletionResponse>(
+            &serde_json::to_string(&resp).unwrap()
+        )
+        .unwrap(),
+        resp
+    );
+
+    let chunk = OpenAiChatCompletionChunk {
+        id: "chatcmpl-1".to_string(),
+        object: "chat.completion.chunk".to_string(),
+        created: 1_700_000_000,
+        model: "qwen3.5-0.8b-gguf-q4_k_m".to_string(),
+        choices: vec![OpenAiChatChunkChoice {
+            index: 0,
+            delta: OpenAiChatDelta {
+                role: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: Some(vec![OpenAiToolCallDelta {
+                    index: 0,
+                    id: Some("call_1".to_string()),
+                    call_type: Some("function".to_string()),
+                    function: OpenAiFunctionCallDelta {
+                        name: Some("lookup".to_string()),
+                        arguments: Some("{}".to_string()),
+                    },
+                }]),
+            },
+            finish_reason: None,
+        }],
+        usage: None,
+    };
+    assert_eq!(
+        serde_json::from_str::<OpenAiChatCompletionChunk>(&serde_json::to_string(&chunk).unwrap())
+            .unwrap(),
+        chunk
+    );
+
+    let err = OpenAiErrorResponse::new(
+        "Invalid API key",
+        "authentication_error",
+        None,
+        Some("invalid_api_key"),
+    );
+    let err_json = serde_json::to_string(&err).unwrap();
+    assert!(err_json.contains("\"param\":null"));
+    assert_eq!(
+        serde_json::from_str::<OpenAiErrorResponse>(&err_json).unwrap(),
+        err
+    );
+
+    // ContentPart serde round-trip.
+    let part = OpenAiContentPart {
+        part_type: "text".to_string(),
+        text: Some("hi".to_string()),
+    };
+    assert_eq!(
+        serde_json::from_str::<OpenAiContentPart>(&serde_json::to_string(&part).unwrap()).unwrap(),
+        part
+    );
 }

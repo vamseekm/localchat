@@ -1,4 +1,4 @@
-<!-- Settings manages weights lifecycle defaults, context defaults, generation defaults, prompt presets, and read-only storage info. -->
+<!-- Settings manages weights lifecycle defaults, context defaults, generation defaults, prompt presets, local API controls, and read-only storage info. -->
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import { requestJson } from '$lib/shared/api.js';
@@ -10,6 +10,7 @@
     formatTokens,
     idleUnloadOptions,
     kvCacheOptions,
+    maskApiKey,
     maxOutputOptions,
     ordered,
     promptExcerpt,
@@ -18,7 +19,13 @@
   } from '$lib/settings/editor.js';
   import type { PromptPreset, Settings } from '$lib/settings/types';
 
-  type Toggle = 'auto_load_last_weights' | 'enable_thinking' | 'enable_web_search' | 'enable_python';
+  type Toggle =
+    | 'auto_load_last_weights'
+    | 'enable_thinking'
+    | 'enable_web_search'
+    | 'enable_python'
+    | 'openai_api_enabled'
+    | 'openai_api_require_key';
   type ChoiceField = 'idle_unload_minutes' | 'context_length' | 'max_output_tokens' | 'kv_cache_quant';
   type Weight = {
     name: string;
@@ -44,6 +51,11 @@
   let error = $state('');
   let copiedPath = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let copiedBaseUrl = $state(false);
+  let baseUrlCopyTimer: ReturnType<typeof setTimeout> | undefined;
+  let copiedApiKey = $state(false);
+  let apiKeyCopyTimer: ReturnType<typeof setTimeout> | undefined;
+  let rotatingKey = $state(false);
 
   let presets = $state<PromptPreset[]>([]);
   let presetsStatus = $state<'loading' | 'ready' | 'failed'>('loading');
@@ -85,6 +97,13 @@
     return `${formatTokens(ceiling)} tokens`;
   });
 
+  let apiBaseUrl = $derived.by(() => {
+    if (stored?.openai_api_base_url) return stored.openai_api_base_url;
+    return typeof window !== 'undefined' ? `${window.location.origin}/v1` : '';
+  });
+
+  let maskedApiKey = $derived(maskApiKey(stored?.openai_api_key));
+
   function fields(s: Settings) {
     return {
       auto_load_last_weights: s.auto_load_last_weights,
@@ -96,6 +115,8 @@
       enable_thinking: s.enable_thinking,
       enable_web_search: Boolean(s.enable_web_search),
       enable_python: s.enable_python ?? defaults.enable_python,
+      openai_api_enabled: Boolean(s.openai_api_enabled),
+      openai_api_require_key: Boolean(s.openai_api_require_key),
       temperature: s.temperature,
       top_p: s.top_p,
       system_prompt: s.system_prompt ?? ''
@@ -238,7 +259,11 @@
     return () => controller.abort();
   });
 
-  onDestroy(() => clearTimeout(copyTimer));
+  onDestroy(() => {
+    clearTimeout(copyTimer);
+    clearTimeout(baseUrlCopyTimer);
+    clearTimeout(apiKeyCopyTimer);
+  });
 
   function edit() {
     revision++;
@@ -290,15 +315,33 @@
       draft[toggle] = !draft[toggle];
       await persistImmediate(
         { [toggle]: draft[toggle] },
-        saved => { draft[toggle] = saved[toggle]; },
-        prev => { draft[toggle] = prev[toggle]; }
+        saved => { draft[toggle] = Boolean(saved[toggle]); },
+        prev => { draft[toggle] = Boolean(prev[toggle]); }
       );
       return;
     }
     const submitted = revision;
-    if (reset) draft = { ...defaults };
+    if (reset) {
+      draft = {
+        ...defaults,
+        openai_api_enabled: draft.openai_api_enabled,
+        openai_api_require_key: draft.openai_api_require_key
+      };
+    }
     const patch = reset
-      ? { ...draft, system_prompt: draft.system_prompt.trim() || null }
+      ? {
+          auto_load_last_weights: draft.auto_load_last_weights,
+          idle_unload_minutes: draft.idle_unload_minutes,
+          context_length: draft.context_length,
+          max_output_tokens: draft.max_output_tokens,
+          kv_cache_quant: draft.kv_cache_quant,
+          enable_thinking: draft.enable_thinking,
+          enable_web_search: draft.enable_web_search,
+          enable_python: draft.enable_python,
+          temperature: draft.temperature,
+          top_p: draft.top_p,
+          system_prompt: draft.system_prompt.trim() || null
+        }
       : {
           auto_load_last_weights: draft.auto_load_last_weights,
           enable_thinking: draft.enable_thinking,
@@ -336,6 +379,49 @@
     copiedPath = true;
     clearTimeout(copyTimer);
     copyTimer = setTimeout(() => { copiedPath = false; }, 1500);
+  }
+
+  /** Copy the local OpenAI-compatible API base URL with transient confirmation. */
+  async function copyBaseUrl() {
+    if (!apiBaseUrl || !(await copyText(apiBaseUrl))) return;
+    copiedBaseUrl = true;
+    clearTimeout(baseUrlCopyTimer);
+    baseUrlCopyTimer = setTimeout(() => { copiedBaseUrl = false; }, 1500);
+  }
+
+  /** Copy the full local OpenAI-compatible API key with transient confirmation. */
+  async function copyApiKey() {
+    const fullKey = stored?.openai_api_key;
+    if (!fullKey || !(await copyText(fullKey))) return;
+    copiedApiKey = true;
+    clearTimeout(apiKeyCopyTimer);
+    apiKeyCopyTimer = setTimeout(() => { copiedApiKey = false; }, 1500);
+  }
+
+  /** Generate and save a fresh local API key through the shared serialization queue without
+   * disturbing unsaved Generation edits. */
+  async function rotateApiKey() {
+    if (busy || rotatingKey || !stored) return;
+    const wasDirty = status === 'dirty';
+    const submitted = revision;
+    rotatingKey = true;
+    error = '';
+    try {
+      const response: Settings | undefined = await ordered(() =>
+        requestJson('/api/settings/openai-api-key/rotate', { method: 'POST' })
+      );
+      if (!response) throw new Error('Empty settings response');
+      stored = response;
+      draft.openai_api_require_key = Boolean(response.openai_api_require_key);
+      copiedApiKey = false;
+      clearTimeout(apiKeyCopyTimer);
+      status = revision !== submitted || wasDirty ? 'dirty' : 'saved';
+    } catch (cause) {
+      error = String(cause);
+      status = wasDirty || revision !== submitted ? 'dirty' : 'clean';
+    } finally {
+      rotatingKey = false;
+    }
   }
 </script>
 
@@ -636,6 +722,45 @@
     {/if}
   </section>
 
+  <section id="local-api" aria-label="Local API">
+    <h2>Local API</h2>
+    {@render toggle('openai_api_enabled', 'OpenAI-compatible API')}
+    {#if draft.openai_api_enabled}
+      <div class="row">
+        <span class="muted">Base URL</span>
+        <div class="api-right">
+          <span class="api-val">{apiBaseUrl}</span>
+          {#if apiBaseUrl}
+            <button type="button" class="copy" onclick={copyBaseUrl}>
+              {copiedBaseUrl ? 'Copied' : 'Copy'}
+            </button>
+          {/if}
+        </div>
+      </div>
+      <div class="row">
+        <span class="muted">Access</span>
+        <strong class="meta-val">Loopback only</strong>
+      </div>
+      {@render toggle('openai_api_require_key', 'Require API key')}
+      {#if draft.openai_api_require_key}
+        <div class="row">
+          <span class="muted">API key</span>
+          <div class="api-right">
+            <span class="api-val">{maskedApiKey || 'Generating...'}</span>
+            {#if stored?.openai_api_key}
+              <button type="button" class="copy" disabled={rotatingKey} onclick={copyApiKey}>
+                {copiedApiKey ? 'Copied' : 'Copy'}
+              </button>
+              <button type="button" class="copy" disabled={busy || rotatingKey} onclick={rotateApiKey}>
+                {rotatingKey ? 'Rotating...' : 'Rotate'}
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/if}
+    {/if}
+  </section>
+
   <section aria-label="Storage">
     <h2>Storage</h2>
     <div class="row storage">
@@ -712,7 +837,7 @@
   textarea::placeholder { color: var(--muted); }
   textarea:focus-visible { outline: none; box-shadow: var(--shadow-inset-md), inset 0 0 0 1px var(--hairline-focus); }
 
-  #context, #presets { scroll-margin-top: 20px; }
+  #context, #presets, #local-api { scroll-margin-top: 20px; }
   .s-btn { white-space: nowrap; flex: none; }
   .preset-alert {
     background: var(--surface-inset);
@@ -949,6 +1074,8 @@
     box-shadow: var(--shadow-knob);
   }
 
+  .api-right { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; max-width: 100%; }
+  .api-val { font-size: var(--text-meta); font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   .storage-right { display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; }
   .storage-path { font-size: var(--text-meta); color: var(--muted); overflow-wrap: anywhere; }
   [role=status] { font-size: var(--text-meta); color: var(--muted); }

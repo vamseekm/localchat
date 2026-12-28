@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
@@ -11,7 +12,9 @@ use anyhow::Result;
 use api::{ApiConfig, ApiServer};
 use axum::{
     Router,
+    extract::ConnectInfo,
     http::{StatusCode, header},
+    middleware,
     routing::{get, head},
 };
 use futures::StreamExt;
@@ -23,11 +26,12 @@ use protocol::{
     EditConversationMessageRequest, EngineStatus, ForkConversationRequest, GenerationParams,
     HealthResponse, HostMemory, HubWeightFilesResponse, HubWeightSearchResponse, InferenceEvent,
     InferenceMessage, KvCacheQuant, LinkLocalWeightRequest, MemoryFitLevel, MemoryKind,
-    PYTHON_TOOL_NAME, PromptPreset, RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role,
-    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent, ToolCall, ToolDefinition,
-    UpdateConversationRequest, UpdatePromptPresetRequest, WEB_SEARCH_TOOL_NAME, WebSource,
-    WeightDownloadState, WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse,
-    sse::decode_sse_data_line,
+    OpenAiChatCompletionChunk, OpenAiChatCompletionResponse, OpenAiErrorResponse,
+    OpenAiModelListResponse, OpenAiModelObject, PYTHON_TOOL_NAME, PromptPreset,
+    RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
+    Settings, SettingsPatch, StreamEvent, ToolCall, ToolDefinition, UpdateConversationRequest,
+    UpdatePromptPresetRequest, WEB_SEARCH_TOOL_NAME, WebSource, WeightDownloadState,
+    WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
 use sandbox::MontySandbox;
@@ -91,7 +95,12 @@ async fn spawn_router(router: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     format!("http://{addr}")
 }
@@ -5120,4 +5129,849 @@ async fn attachments_upload_prompt_injection_sandbox_edit_fork_and_delete_flow()
             .await,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn openai_api_guard_base_url_key_rotation_and_fallbacks() {
+    // 1. Settings advertises listen_addr variants cleanly as openai_api_base_url.
+    for (addr, expected_url) in [
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+            "http://127.0.0.1:8080/v1",
+        ),
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9090),
+            "http://127.0.0.1:9090/v1",
+        ),
+        (
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8181),
+            "http://[::1]:8181/v1",
+        ),
+        (
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8282),
+            "http://[::1]:8282/v1",
+        ),
+        (
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 8080),
+            "http://192.168.1.20:8080/v1",
+        ),
+    ] {
+        let api = TestApi::spawn(ApiConfig::new().with_listen_addr(addr)).await;
+        let settings: Settings = get_json!(api, "/api/settings");
+        assert_eq!(settings.openai_api_base_url.as_deref(), Some(expected_url));
+        assert!(!settings.openai_api_enabled);
+        assert!(!settings.openai_api_require_key);
+        assert_eq!(settings.openai_api_key, None);
+    }
+
+    // 2. Disabled by default: every /v1 route returns 404 endpoint_disabled.
+    let api = TestApi::spawn(
+        ApiConfig::new().with_engine(Arc::new(MockEngine::ready("local-weights.gguf"))),
+    )
+    .await;
+    for path in ["/v1/models", "/v1/models/localchat", "/v1/unknown"] {
+        let resp = api.get(path).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path: {path}");
+        let err: OpenAiErrorResponse = resp.json().await.unwrap();
+        assert_eq!(err.error.code.as_deref(), Some("endpoint_disabled"));
+    }
+    let disabled_chat = post_json_resp!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({"model": "localchat", "messages": [{"role": "user", "content": "Hi"}]})
+    );
+    assert_eq!(disabled_chat.status(), StatusCode::NOT_FOUND);
+    let err: OpenAiErrorResponse = disabled_chat.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("endpoint_disabled"));
+
+    // 3. Enable Local API without key: verify Host/Origin checks, unknown route 404, and 405.
+    let enabled: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            openai_api_enabled: Some(true),
+            ..Default::default()
+        }
+    );
+    assert!(enabled.openai_api_enabled);
+    assert_eq!(enabled.openai_api_key, None);
+
+    let ok_models = api.get("/v1/models").await;
+    assert_eq!(ok_models.status(), StatusCode::OK);
+    assert!(
+        ok_models
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    // Loopback Origin is allowed without permissive CORS headers.
+    let loopback_origin = api
+        .client
+        .get(api.url("/v1/models"))
+        .header(header::ORIGIN, "http://localhost:3000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loopback_origin.status(), StatusCode::OK);
+    assert!(
+        loopback_origin
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+
+    // Non-loopback Host (DNS rebinding) and Origin (CSRF / null) are rejected with 403.
+    let bad_host = api
+        .client
+        .get(api.url("/v1/models"))
+        .header(header::HOST, "evil.example:8080")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+    let err: OpenAiErrorResponse = bad_host.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("loopback_only"));
+
+    for bad_origin in ["https://evil.example", "null", "http://localhost.evil.com"] {
+        let resp = api
+            .client
+            .get(api.url("/v1/models"))
+            .header(header::ORIGIN, bad_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "origin: {bad_origin}");
+        let err: OpenAiErrorResponse = resp.json().await.unwrap();
+        assert_eq!(err.error.code.as_deref(), Some("loopback_only"));
+    }
+
+    // Unknown /v1/* path and wrong HTTP verb return OpenAI JSON 404 / 405.
+    let unknown_v1 = api.get("/v1/embeddings").await;
+    assert_eq!(unknown_v1.status(), StatusCode::NOT_FOUND);
+    let err: OpenAiErrorResponse = unknown_v1.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("not_found"));
+
+    let bad_method = api.get("/v1/chat/completions").await;
+    assert_eq!(bad_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let err: OpenAiErrorResponse = bad_method.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("method_not_allowed"));
+
+    // 4. Enable API key auth: check 401 before body parsing, case-insensitive Bearer, and rotation.
+    let with_key: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            openai_api_require_key: Some(true),
+            ..Default::default()
+        }
+    );
+    let key_1 = with_key.openai_api_key.clone().unwrap();
+    assert!(key_1.starts_with("lc-"));
+
+    // Unauthenticated invalid JSON still returns 401 invalid_api_key (guard runs before JSON parse).
+    let unauth_bad_body = api
+        .send_json(
+            reqwest::Method::POST,
+            "/v1/chat/completions",
+            b"{not valid json".to_vec(),
+        )
+        .await;
+    assert_eq!(unauth_bad_body.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_bad_body
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+    let err: OpenAiErrorResponse = unauth_bad_body.json().await.unwrap();
+    assert_eq!(err.error.error_type, "authentication_error");
+    assert_eq!(err.error.code.as_deref(), Some("invalid_api_key"));
+
+    let wrong_key = api
+        .client
+        .get(api.url("/v1/models"))
+        .header(header::AUTHORIZATION, "Bearer lc-wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_key.status(), StatusCode::UNAUTHORIZED);
+
+    let lower_bearer = api
+        .client
+        .get(api.url("/v1/models"))
+        .header(header::AUTHORIZATION, format!("bearer {key_1}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lower_bearer.status(), StatusCode::OK);
+
+    // Rotate key: old key fails immediately, new key succeeds immediately.
+    let rotated: Settings = post_ok_json!(api, "/api/settings/openai-api-key/rotate");
+    let key_2 = rotated.openai_api_key.clone().unwrap();
+    assert_ne!(key_2, key_1);
+    assert!(rotated.openai_api_base_url.is_some());
+
+    let old_key_resp = api
+        .client
+        .get(api.url("/v1/models"))
+        .header(header::AUTHORIZATION, format!("Bearer {key_1}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_key_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let new_key_resp = api
+        .client
+        .get(api.url("/v1/models"))
+        .header(header::AUTHORIZATION, format!("Bearer {key_2}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_key_resp.status(), StatusCode::OK);
+
+    // 5. Missing ConnectInfo fails closed with 403 loopback_only.
+    let no_ci_storage = Arc::new(Storage::in_memory().await.unwrap());
+    no_ci_storage
+        .patch_settings(SettingsPatch {
+            openai_api_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let no_ci_router = ApiServer::build(
+        ApiConfig::new()
+            .with_storage(Arc::clone(&no_ci_storage))
+            .with_engine(Arc::new(MockEngine::ready("local.gguf"))),
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, no_ci_router).await.unwrap();
+    });
+    let no_ci_resp = reqwest::Client::new()
+        .get(format!("http://{addr}/v1/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_ci_resp.status(), StatusCode::FORBIDDEN);
+    let err: OpenAiErrorResponse = no_ci_resp.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("loopback_only"));
+
+    // 6. Non-loopback peer IP is rejected with 403 even when X-Forwarded-For spoofs 127.0.0.1.
+    let remote_router = ApiServer::build(
+        ApiConfig::new()
+            .with_storage(no_ci_storage)
+            .with_engine(Arc::new(MockEngine::ready("local.gguf"))),
+    )
+    .await
+    .layer(middleware::from_fn(
+        |mut req: axum::extract::Request, next: middleware::Next| async move {
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 54321))));
+            next.run(req).await
+        },
+    ));
+    let remote_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_addr = remote_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(remote_listener, remote_router).await.unwrap();
+    });
+    let spoofed_resp = reqwest::Client::new()
+        .get(format!("http://{remote_addr}/v1/models"))
+        .header("x-forwarded-for", "127.0.0.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoofed_resp.status(), StatusCode::FORBIDDEN);
+    let err: OpenAiErrorResponse = spoofed_resp.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("loopback_only"));
+}
+
+#[tokio::test]
+async fn openai_models_and_idle_reload_lifecycle_states() {
+    let weights_dir = tempfile::tempdir().unwrap();
+    seed_cached_weight(
+        weights_dir.path(),
+        "test--ready",
+        "ready-etag",
+        "ready.gguf",
+        b"gguf-bytes",
+    );
+    let catalog = vec![test_weight(
+        "ready-weights",
+        "Ready Test (GGUF)",
+        "test/ready",
+        "ready.gguf",
+        10,
+    )];
+    let store = Arc::new(WeightStore::new(weights_dir.path().to_path_buf(), catalog));
+    let engine = Arc::new(MockEngine::unloaded());
+    let api = TestApi::spawn(
+        ApiConfig::new()
+            .with_weights(store)
+            .with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>),
+    )
+    .await;
+    let _: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            openai_api_enabled: Some(true),
+            ..Default::default()
+        }
+    );
+
+    // Manually unloaded: /v1/models returns empty list, /v1/models/{id} returns 404, chat returns 503.
+    let empty_list: OpenAiModelListResponse = get_json!(api, "/v1/models");
+    assert_eq!(empty_list.object, "list");
+    assert!(empty_list.data.is_empty());
+    assert_eq!(
+        api.get_status("/v1/models/localchat").await,
+        StatusCode::NOT_FOUND
+    );
+    let unloaded_chat = post_json_resp!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({"model": "localchat", "messages": [{"role": "user", "content": "Hi"}]})
+    );
+    assert_eq!(unloaded_chat.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err: OpenAiErrorResponse = unloaded_chat.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("model_not_loaded"));
+
+    // Load weights: /v1/models returns active variant ID, /v1/models/{id} accepts ID, display name, and aliases.
+    let _: WeightsResponse = post_ok_json!(api, "/api/weights/ready-weights/load");
+    let ready_list: OpenAiModelListResponse = get_json!(api, "/v1/models");
+    assert_eq!(ready_list.data.len(), 1);
+    assert_eq!(ready_list.data[0].id, "ready-weights");
+    assert_eq!(ready_list.data[0].owned_by, "localchat");
+
+    for alias in ["ready-weights", "localchat", "LOCAL", "default"] {
+        let model: OpenAiModelObject = get_json!(api, &format!("/v1/models/{alias}"));
+        assert_eq!(model.id, "ready-weights");
+    }
+    let missing_model = api.get("/v1/models/gpt-4o").await;
+    assert_eq!(missing_model.status(), StatusCode::NOT_FOUND);
+    let err: OpenAiErrorResponse = missing_model.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("model_not_found"));
+    assert!(err.error.message.contains("ready-weights"));
+    assert!(err.error.message.contains("localchat"));
+
+    // Idle-unloaded: /v1/models still advertises loadable active_weight_id; mismatched model returns 404
+    // WITHOUT triggering reload; matched model auto-reloads and completes.
+    engine.simulate_idle_unload();
+    let loads_before = engine.load_call_count();
+    let idle_list: OpenAiModelListResponse = get_json!(api, "/v1/models");
+    assert_eq!(idle_list.data.len(), 1);
+    assert_eq!(idle_list.data[0].id, "ready-weights");
+
+    let wrong_model_chat = post_json_resp!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "Hi"}]})
+    );
+    assert_eq!(wrong_model_chat.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        engine.load_call_count(),
+        loads_before,
+        "mismatched model must not reload idle weights"
+    );
+
+    let ok_idle_chat: OpenAiChatCompletionResponse = post_json!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({"model": "localchat", "messages": [{"role": "user", "content": "Hi"}]})
+    );
+    assert_eq!(engine.load_call_count(), loads_before + 1);
+    assert_eq!(ok_idle_chat.model, "ready-weights");
+    assert_eq!(
+        ok_idle_chat.choices[0].message.content.as_deref(),
+        Some("In-process reply")
+    );
+
+    // Loading state returns 503 + Retry-After: 2 on both /v1/models and /v1/chat/completions.
+    let loading_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
+        status: EngineStatus::Loading,
+        weights_name: "loading.gguf".to_string(),
+        error: Some("Loading weights...".to_string()),
+        max_context_length: None,
+    }));
+    let loading_api = TestApi::spawn(ApiConfig::new().with_engine(loading_engine)).await;
+    let _: Settings = patch_json!(
+        loading_api,
+        "/api/settings",
+        &SettingsPatch {
+            openai_api_enabled: Some(true),
+            ..Default::default()
+        }
+    );
+    let loading_models = loading_api.get("/v1/models").await;
+    assert_eq!(loading_models.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        loading_models
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+    let err: OpenAiErrorResponse = loading_models.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("model_loading"));
+
+    // Failed state returns empty /v1/models list and 503 weights_failed on chat completions.
+    let failed_engine = Arc::new(MockEngine::with_status(WeightHealthResponse {
+        status: EngineStatus::Failed,
+        weights_name: "broken.gguf".to_string(),
+        error: Some("corrupt gguf header".to_string()),
+        max_context_length: None,
+    }));
+    let failed_api = TestApi::spawn(ApiConfig::new().with_engine(failed_engine)).await;
+    let _: Settings = patch_json!(
+        failed_api,
+        "/api/settings",
+        &SettingsPatch {
+            openai_api_enabled: Some(true),
+            ..Default::default()
+        }
+    );
+    let failed_list: OpenAiModelListResponse = get_json!(failed_api, "/v1/models");
+    assert!(failed_list.data.is_empty());
+    let failed_chat = post_json_resp!(
+        failed_api,
+        "/v1/chat/completions",
+        &serde_json::json!({"model": "localchat", "messages": [{"role": "user", "content": "Hi"}]})
+    );
+    assert_eq!(failed_chat.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err: OpenAiErrorResponse = failed_chat.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("weights_failed"));
+}
+
+#[tokio::test]
+async fn openai_chat_completions_translation_tools_thinking_streaming_errors_and_cancel() {
+    #[derive(Clone)]
+    enum ScriptedOutcome {
+        Normal(Vec<InferenceEvent>),
+        PrematureEof(Vec<InferenceEvent>),
+        StreamForever(Arc<AtomicBool>),
+    }
+
+    struct ScriptedEngine {
+        next_outcome: Mutex<std::collections::VecDeque<ScriptedOutcome>>,
+        seen_messages: Arc<Mutex<Vec<Vec<InferenceMessage>>>>,
+        seen_params: Arc<Mutex<Vec<GenerationParams>>>,
+        active_leases: Arc<AtomicUsize>,
+    }
+
+    impl ScriptedEngine {
+        fn new(outcomes: Vec<ScriptedOutcome>) -> Self {
+            Self {
+                next_outcome: Mutex::new(outcomes.into()),
+                seen_messages: Arc::new(Mutex::new(Vec::new())),
+                seen_params: Arc::new(Mutex::new(Vec::new())),
+                active_leases: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl InferenceEngine for ScriptedEngine {
+        fn status(&self) -> WeightHealthResponse {
+            WeightHealthResponse {
+                status: EngineStatus::Ready,
+                weights_name: "Qwen3.5 0.8B · Q4_K_M".to_string(),
+                error: None,
+                max_context_length: Some(32_768),
+            }
+        }
+
+        fn load_weights(&self, target: WeightsTarget) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async move { Ok(target.name) })
+        }
+
+        fn unload_weights(&self) -> BoxFuture<'_, Result<(), UnloadError>> {
+            Box::pin(async move {
+                if self.active_leases.load(Ordering::SeqCst) > 0 {
+                    return Err(UnloadError::Busy);
+                }
+                Ok(())
+            })
+        }
+
+        fn acquire_activity_guard(&self) -> ActivityGuard {
+            self.active_leases.fetch_add(1, Ordering::SeqCst);
+            let leases = Arc::clone(&self.active_leases);
+            ActivityGuard::on_release(move || {
+                leases.fetch_sub(1, Ordering::SeqCst);
+            })
+        }
+
+        fn set_idle_unload(&self, _timeout: Option<Duration>) {}
+        fn was_idle_unloaded(&self) -> bool {
+            false
+        }
+
+        fn stream_chat(
+            &self,
+            messages: Vec<InferenceMessage>,
+            params: GenerationParams,
+        ) -> Result<UnboundedReceiver<InferenceEvent>, String> {
+            self.seen_messages.lock().unwrap().push(messages);
+            self.seen_params.lock().unwrap().push(params);
+            let outcome = self
+                .next_outcome
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted outcome missing");
+            let (tx, rx) = mpsc::unbounded();
+            match outcome {
+                ScriptedOutcome::Normal(events) | ScriptedOutcome::PrematureEof(events) => {
+                    tokio::spawn(async move {
+                        for ev in events {
+                            let _ = tx.unbounded_send(ev);
+                        }
+                    });
+                }
+                ScriptedOutcome::StreamForever(cancelled) => {
+                    tokio::spawn(async move {
+                        let mut i = 0usize;
+                        loop {
+                            if tx.is_closed()
+                                || tx
+                                    .unbounded_send(InferenceEvent::Token(format!("t{i}")))
+                                    .is_err()
+                            {
+                                cancelled.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            i += 1;
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                    });
+                }
+            }
+            Ok(rx)
+        }
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let engine = Arc::new(ScriptedEngine::new(vec![
+        // 1. Non-streaming with split <think> + tool_calls + usage.
+        ScriptedOutcome::Normal(vec![
+            InferenceEvent::Token("<th".to_string()),
+            InferenceEvent::Token("ink>Check city</th".to_string()),
+            InferenceEvent::Token("ink>\n\n".to_string()),
+            InferenceEvent::ToolCalls(vec![ToolCall {
+                id: String::new(),
+                name: "get_weather".to_string(),
+                arguments: r#"{"city":"Lisbon"}"#.to_string(),
+            }]),
+            InferenceEvent::Context(ContextUsage {
+                prompt_tokens: 24,
+                output_tokens: 12,
+                context_limit: 8192,
+                weights_context_limit: 32768,
+                omitted_messages: 0,
+                hit_output_limit: false,
+            }),
+            InferenceEvent::Done,
+        ]),
+        // 2. Non-streaming with empty <think>\n\n</think> + length finish_reason + tool_choice: none.
+        ScriptedOutcome::Normal(vec![
+            InferenceEvent::Token("<think>\n\n</think>\n\nHello".to_string()),
+            InferenceEvent::Context(ContextUsage {
+                prompt_tokens: 10,
+                output_tokens: 1,
+                context_limit: 8192,
+                weights_context_limit: 32768,
+                omitted_messages: 0,
+                hit_output_limit: true,
+            }),
+            InferenceEvent::Done,
+        ]),
+        // 3. Non-streaming context overflow -> 400 context_length_exceeded.
+        ScriptedOutcome::Normal(vec![InferenceEvent::Error(
+            "Message is too long for the current context limit (9000 tokens; limit is 8192)."
+                .to_string(),
+        )]),
+        // 4. Non-streaming premature EOF (weights switched) -> 503 weights_switched.
+        ScriptedOutcome::PrematureEof(vec![InferenceEvent::Token("partial".to_string())]),
+        // 5. Streaming SSE with reasoning + content + usage chunk + [DONE].
+        ScriptedOutcome::Normal(vec![
+            InferenceEvent::Token("<th".to_string()),
+            InferenceEvent::Token("ink>Plan".to_string()),
+            InferenceEvent::Token("</th".to_string()),
+            InferenceEvent::Token("ink>\n\nAns".to_string()),
+            InferenceEvent::Token("wer".to_string()),
+            InferenceEvent::Context(ContextUsage {
+                prompt_tokens: 15,
+                output_tokens: 5,
+                context_limit: 8192,
+                weights_context_limit: 32768,
+                omitted_messages: 0,
+                hit_output_limit: false,
+            }),
+            InferenceEvent::Done,
+        ]),
+        // 6. Mid-stream premature EOF emits data: {"error": ...} without [DONE].
+        ScriptedOutcome::PrematureEof(vec![InferenceEvent::Token("half".to_string())]),
+        // 7. Streaming disconnect cancels generation and releases ActivityGuard.
+        ScriptedOutcome::StreamForever(Arc::clone(&cancelled)),
+    ]));
+
+    let api = TestApi::spawn(
+        ApiConfig::new().with_engine(Arc::clone(&engine) as Arc<dyn InferenceEngine>),
+    )
+    .await;
+    // Save a web UI system prompt and keep web/python tools enabled to prove /v1 ignores them.
+    let _: Settings = patch_json!(
+        api,
+        "/api/settings",
+        &SettingsPatch {
+            openai_api_enabled: Some(true),
+            system_prompt: Some(Some("WEB UI SYSTEM PROMPT MUST NOT LEAK".to_string())),
+            enable_web_search: Some(true),
+            enable_python: Some(true),
+            enable_thinking: Some(true),
+            ..Default::default()
+        }
+    );
+
+    // 1. Non-streaming: system + developer join, tool call history name resolution, caller tools, seed, stop.
+    let resp1: OpenAiChatCompletionResponse = post_json!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({
+            "model": "Qwen3.5 0.8B · Q4_K_M",
+            "messages": [
+                {"role": "system", "content": "Rule 1"},
+                {"role": "developer", "content": "Rule 2"},
+                {"role": "user", "content": [{"type": "text", "text": "Check "}, {"type": "text", "text": "Lisbon"}]},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_prev",
+                        "type": "function",
+                        "function": {"name": "lookup_city", "arguments": "{\"q\":\"Lisbon\"}"}
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_prev", "content": "PT"}
+            ],
+            "temperature": 0.2,
+            "top_p": 0.8,
+            "max_completion_tokens": 50,
+            "stop": ["END", "\n\n"],
+            "seed": 77,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Fetch weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }
+            }],
+            "tool_choice": "auto",
+            "user": "sdk-caller"
+        })
+    );
+    assert_eq!(resp1.object, "chat.completion");
+    assert_eq!(resp1.choices[0].finish_reason, "tool_calls");
+    assert_eq!(resp1.choices[0].message.content, None);
+    assert_eq!(
+        resp1.choices[0].message.reasoning_content.as_deref(),
+        Some("Check city")
+    );
+    let tc = resp1.choices[0].message.tool_calls.as_ref().unwrap();
+    assert_eq!(tc.len(), 1);
+    assert_eq!(tc[0].id, "call_1");
+    assert_eq!(tc[0].function.name, "get_weather");
+    assert_eq!(resp1.usage.prompt_tokens, 24);
+    assert_eq!(resp1.usage.completion_tokens, 12);
+    assert_eq!(resp1.usage.total_tokens, 36);
+
+    {
+        let msgs = &engine.seen_messages.lock().unwrap()[0];
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            msgs[0],
+            InferenceMessage::User {
+                content: "Check Lisbon".to_string()
+            }
+        );
+        assert_eq!(
+            msgs[2],
+            InferenceMessage::Tool {
+                tool_call_id: "call_prev".to_string(),
+                tool_name: "lookup_city".to_string(),
+                content: "PT".to_string(),
+            }
+        );
+        let params = &engine.seen_params.lock().unwrap()[0];
+        assert_eq!(params.system_prompt.as_deref(), Some("Rule 1\n\nRule 2"));
+        assert_eq!(params.tools.len(), 1);
+        assert_eq!(params.tools[0].name, "get_weather");
+        assert_eq!(params.max_output_tokens, Some(50));
+        assert_eq!(params.stop_sequences, vec!["END", "\n\n"]);
+        assert_eq!(params.seed, Some(77));
+        assert!(params.cache_prompt);
+        assert!(params.enable_thinking);
+    }
+
+    // 2. Empty <think> hidden, web UI system prompt NOT inherited, reasoning_effort: none, tool_choice: none, max_tokens: 1.
+    let resp2: OpenAiChatCompletionResponse = post_json!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({
+            "model": "localchat",
+            "messages": [{"role": "user", "content": "Say hi"}],
+            "max_tokens": 1,
+            "reasoning_effort": "none",
+            "tools": [{"type": "function", "function": {"name": "ignored_tool"}}],
+            "tool_choice": "none"
+        })
+    );
+    assert_eq!(resp2.choices[0].finish_reason, "length");
+    assert_eq!(resp2.choices[0].message.reasoning_content, None);
+    assert_eq!(resp2.choices[0].message.content.as_deref(), Some("Hello"));
+    {
+        let params = &engine.seen_params.lock().unwrap()[1];
+        assert_eq!(params.system_prompt, None);
+        assert!(params.tools.is_empty());
+        assert!(!params.enable_thinking);
+        assert_eq!(params.max_output_tokens, Some(1));
+    }
+
+    // 3. Context overflow -> 400 context_length_exceeded.
+    let overflow = post_json_resp!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({"model": "localchat", "messages": [{"role": "user", "content": "Huge"}]})
+    );
+    assert_eq!(overflow.status(), StatusCode::BAD_REQUEST);
+    let err: OpenAiErrorResponse = overflow.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("context_length_exceeded"));
+    assert_eq!(err.error.param.as_deref(), Some("messages"));
+
+    // 4. Premature EOF -> 503 weights_switched.
+    let switched = post_json_resp!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({"model": "localchat", "messages": [{"role": "user", "content": "Cut"}]})
+    );
+    assert_eq!(switched.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err: OpenAiErrorResponse = switched.json().await.unwrap();
+    assert_eq!(err.error.code.as_deref(), Some("weights_switched"));
+
+    // Validation rejection returns OpenAI 400 JSON with `param`.
+    let bad_req = post_json_resp!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({
+            "model": "localchat",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "n": 2
+        })
+    );
+    assert_eq!(bad_req.status(), StatusCode::BAD_REQUEST);
+    let err: OpenAiErrorResponse = bad_req.json().await.unwrap();
+    assert_eq!(err.error.error_type, "invalid_request_error");
+    assert_eq!(err.error.param.as_deref(), Some("n"));
+
+    // 5. Streaming SSE: opening role chunk, reasoning_content + content deltas, finish chunk, usage chunk, [DONE].
+    let sse_resp = post_json_resp!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({
+            "model": "localchat",
+            "messages": [{"role": "user", "content": "Stream"}],
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        })
+    );
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_body = sse_resp.text().await.unwrap();
+    let data_lines: Vec<&str> = sse_body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    assert_eq!(data_lines.last().copied(), Some("[DONE]"));
+    let chunks: Vec<OpenAiChatCompletionChunk> = data_lines[..data_lines.len() - 1]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        chunks[0].choices[0].delta.role.as_deref(),
+        Some("assistant")
+    );
+    let reasoning_all: String = chunks
+        .iter()
+        .flat_map(|c| c.choices.iter())
+        .filter_map(|ch| ch.delta.reasoning_content.as_deref())
+        .collect();
+    let content_all: String = chunks
+        .iter()
+        .flat_map(|c| c.choices.iter())
+        .filter_map(|ch| ch.delta.content.as_deref())
+        .collect();
+    assert_eq!(reasoning_all, "Plan");
+    assert_eq!(content_all, "Answer");
+    let usage_chunk = chunks.last().unwrap();
+    assert!(usage_chunk.choices.is_empty());
+    assert_eq!(usage_chunk.usage.unwrap().total_tokens, 20);
+    let finish_chunk = &chunks[chunks.len() - 2];
+    assert_eq!(
+        finish_chunk.choices[0].finish_reason.as_deref(),
+        Some("stop")
+    );
+
+    // 6. Mid-stream premature EOF emits data: {"error": ...} and closes WITHOUT [DONE].
+    let eof_resp = post_json_resp!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({
+            "model": "localchat",
+            "messages": [{"role": "user", "content": "Break mid-stream"}],
+            "stream": true
+        })
+    );
+    assert_eq!(eof_resp.status(), StatusCode::OK);
+    let eof_body = eof_resp.text().await.unwrap();
+    let eof_lines: Vec<&str> = eof_body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    assert!(!eof_lines.contains(&"[DONE]"));
+    let eof_err: OpenAiErrorResponse = serde_json::from_str(eof_lines.last().unwrap()).unwrap();
+    assert_eq!(eof_err.error.code.as_deref(), Some("weights_switched"));
+
+    // 7. Streaming client disconnect cancels generation immediately and releases ActivityGuard.
+    let stream_resp = post_json_resp!(
+        api,
+        "/v1/chat/completions",
+        &serde_json::json!({
+            "model": "localchat",
+            "messages": [{"role": "user", "content": "Infinite"}],
+            "stream": true
+        })
+    );
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let mut bytes = stream_resp.bytes_stream();
+    let first = bytes.next().await.unwrap().unwrap();
+    assert!(!first.is_empty());
+    drop(bytes);
+
+    wait_until(
+        2,
+        "OpenAI SSE stream disconnect should cancel inference",
+        || async { cancelled.load(Ordering::SeqCst) },
+    )
+    .await;
+    wait_until(
+        2,
+        "ActivityGuard lease should release after disconnect",
+        || async { engine.active_leases.load(Ordering::SeqCst) == 0 },
+    )
+    .await;
+    assert_eq!(api.post_status("/api/weights/unload").await, StatusCode::OK);
 }

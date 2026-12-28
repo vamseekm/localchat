@@ -369,7 +369,8 @@ fn run_generation<'a>(
         let token_count = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
         Ok(((session, tokens), token_count))
     })?;
-    let (mut session, prompt_tokens) = selection.rendered;
+    let (session, prompt_tokens) = selection.rendered;
+    let mut session = session.with_stop_sequences(params.stop_sequences.clone());
     let prompt_token_count = selection.prompt_tokens;
     let omitted_messages = selection.omitted_messages;
     let prompt_token_ids: Vec<i32> = prompt_tokens.iter().map(|token| token.0).collect();
@@ -594,10 +595,12 @@ fn execute_turn_decode(
     }
 
     // Phase 2: Configure optional eager grammar constraint plus greedy or temperature/top-p sampler.
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(42);
+    let seed = turn.params.seed.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(42)
+    });
     let mut samplers = Vec::new();
     if let Some(grammar) = session.grammar()
         && !session.grammar_lazy()
@@ -640,6 +643,7 @@ fn execute_turn_decode(
     let output_cap = turn.params.max_output_tokens.unwrap_or(u32::MAX);
     let mut generated_tokens: u32 = 0;
     let mut hit_output_limit = false;
+    let mut stopped_by_sequence = false;
     let mut pending_tool_calls: Vec<ToolCall> = Vec::new();
 
     while pos < max_pos {
@@ -687,6 +691,11 @@ fn execute_turn_decode(
             {
                 return Ok(false);
             }
+            if step.stopped {
+                generated_tokens = generated_tokens.saturating_add(1);
+                stopped_by_sequence = true;
+                break;
+            }
             if !step.tool_calls.is_empty() {
                 // Stop decoding immediately after a fallback `<tool_call>` closes so weights
                 // cannot hallucinate a `<tool_response>` turn.
@@ -724,7 +733,7 @@ fn execute_turn_decode(
 
     // Phase 4: Flush remaining buffered UTF-8 bytes, finalize chat parsing, emit structured tool
     // calls before Context and Done, and report final context usage.
-    if pending_tool_calls.is_empty() {
+    if !stopped_by_sequence && pending_tool_calls.is_empty() {
         if let Some(tail) = utf8.finish()
             && !tail.is_empty()
         {
@@ -737,9 +746,13 @@ fn execute_turn_decode(
             {
                 return Ok(false);
             }
-            pending_tool_calls.extend(step.tool_calls);
+            if step.stopped {
+                stopped_by_sequence = true;
+            } else {
+                pending_tool_calls.extend(step.tool_calls);
+            }
         }
-        if pending_tool_calls.is_empty() {
+        if !stopped_by_sequence && pending_tool_calls.is_empty() {
             let final_step = session.finish_formatted()?;
             if let Some(emitted) = final_step.token
                 && turn

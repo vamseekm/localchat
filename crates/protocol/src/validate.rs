@@ -2,6 +2,10 @@ use std::collections::HashSet;
 
 use crate::{
     attachments::ATTACHMENT_MAX_FILES_PER_MESSAGE,
+    openai::{
+        OPENAI_MAX_STOP_SEQUENCES, OpenAiChatMessage, OpenAiChatRole, OpenAiStop, OpenAiTool,
+        OpenAiToolChoice,
+    },
     sandbox::{SANDBOX_MAX_CODE_BYTES, SANDBOX_MAX_TIMEOUT_MS, SANDBOX_MIN_TIMEOUT_MS},
     storage::{
         CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN,
@@ -398,5 +402,200 @@ pub(crate) fn edit_content_or_attachments(
             ));
         }
         Ok(())
+    }
+}
+
+/// Validates OpenAI chat messages: requires at least one message, at least one non-system /
+/// non-developer message, text-only content parts, non-null content where required, valid
+/// assistant `tool_calls`, and non-blank `tool_call_id` on `tool` messages.
+///
+/// # Errors
+/// Returns a [`garde::Error`] describing the first malformed or unsupported message field.
+pub(crate) fn openai_messages(messages: &[OpenAiChatMessage], _context: &()) -> garde::Result {
+    if messages.is_empty() {
+        return Err(garde::Error::new("messages must not be empty"));
+    }
+    let mut has_conversational = false;
+    for msg in messages {
+        if let Some(content) = &msg.content {
+            content.to_plain_text().map_err(garde::Error::new)?;
+        }
+        match msg.role {
+            OpenAiChatRole::System | OpenAiChatRole::Developer => {
+                if msg.content.is_none() {
+                    return Err(garde::Error::new(
+                        "system and developer messages must include content",
+                    ));
+                }
+            }
+            OpenAiChatRole::User => {
+                has_conversational = true;
+                if msg.content.is_none() {
+                    return Err(garde::Error::new("user messages must include content"));
+                }
+            }
+            OpenAiChatRole::Assistant => {
+                has_conversational = true;
+                if let Some(calls) = &msg.tool_calls {
+                    for call in calls {
+                        if call.call_type != "function" {
+                            return Err(garde::Error::new(
+                                "only function tool_calls are supported",
+                            ));
+                        }
+                        if call.function.name.trim().is_empty() {
+                            return Err(garde::Error::new(
+                                "tool_call function name must not be empty",
+                            ));
+                        }
+                    }
+                }
+            }
+            OpenAiChatRole::Tool => {
+                has_conversational = true;
+                if msg
+                    .tool_call_id
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty())
+                {
+                    return Err(garde::Error::new(
+                        "tool messages must include a non-empty tool_call_id",
+                    ));
+                }
+                if msg.content.is_none() {
+                    return Err(garde::Error::new("tool messages must include content"));
+                }
+            }
+        }
+    }
+    if !has_conversational {
+        return Err(garde::Error::new(
+            "messages must include at least one non-system message",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates OpenAI `max_completion_tokens` / `max_tokens` (`1..=CONTEXT_LENGTH_MAX`).
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `Some(tokens)` is `0` or exceeds [`CONTEXT_LENGTH_MAX`].
+pub(crate) fn optional_openai_max_tokens(value: &Option<u32>, _context: &()) -> garde::Result {
+    if let Some(tokens) = value
+        && !(1..=CONTEXT_LENGTH_MAX).contains(tokens)
+    {
+        return Err(garde::Error::new("must be between 1 and 262144 tokens"));
+    }
+    Ok(())
+}
+
+/// Validates OpenAI `stop` sequences (one non-empty string or up to 4 non-empty strings).
+///
+/// # Errors
+/// Returns a [`garde::Error`] when more than 4 sequences are supplied or any sequence is empty.
+pub(crate) fn optional_openai_stop(value: &Option<OpenAiStop>, _context: &()) -> garde::Result {
+    match value {
+        None => Ok(()),
+        Some(OpenAiStop::Single(stop)) => {
+            if stop.is_empty() {
+                return Err(garde::Error::new("stop sequence must not be empty"));
+            }
+            Ok(())
+        }
+        Some(OpenAiStop::Multiple(stops)) => {
+            if stops.len() > OPENAI_MAX_STOP_SEQUENCES {
+                return Err(garde::Error::new("at most 4 stop sequences are allowed"));
+            }
+            if stops.iter().any(String::is_empty) {
+                return Err(garde::Error::new("stop sequences must not be empty"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validates OpenAI choice count `n`, allowing only `1`.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `Some(n)` is not `1`.
+pub(crate) fn optional_openai_n(value: &Option<u32>, _context: &()) -> garde::Result {
+    if let Some(n) = value
+        && *n != 1
+    {
+        return Err(garde::Error::new("only n = 1 is supported"));
+    }
+    Ok(())
+}
+
+/// Validates OpenAI `reasoning_effort` when present.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `Some(effort)` is not one of the recognized effort levels.
+pub(crate) fn optional_openai_reasoning_effort(
+    value: &Option<String>,
+    _context: &(),
+) -> garde::Result {
+    if let Some(effort) = value {
+        let normalized = effort.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        ) {
+            return Err(garde::Error::new(
+                "reasoning_effort must be one of none, minimal, low, medium, high, or xhigh",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates OpenAI `tools` declarations, accepting only `"function"` tools with non-blank names
+/// and optional JSON-object `parameters`.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when any tool has an unsupported type, blank name, or non-object
+/// parameters schema.
+pub(crate) fn optional_openai_tools(
+    value: &Option<Vec<OpenAiTool>>,
+    _context: &(),
+) -> garde::Result {
+    if let Some(tools) = value {
+        for tool in tools {
+            if tool.tool_type != "function" {
+                return Err(garde::Error::new("only function tools are supported"));
+            }
+            if tool.function.name.trim().is_empty() {
+                return Err(garde::Error::new("tool function name must not be empty"));
+            }
+            if let Some(params) = &tool.function.parameters
+                && !params.is_object()
+            {
+                return Err(garde::Error::new(
+                    "tool function parameters must be a JSON object",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates OpenAI `tool_choice`, allowing only `"auto"` and `"none"`.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `tool_choice` is `"required"`, an unknown mode, or a forced
+/// function selector.
+pub(crate) fn optional_openai_tool_choice(
+    value: &Option<OpenAiToolChoice>,
+    _context: &(),
+) -> garde::Result {
+    match value {
+        None => Ok(()),
+        Some(OpenAiToolChoice::Mode(mode)) if mode == "auto" || mode == "none" => Ok(()),
+        Some(OpenAiToolChoice::Mode(_)) => Err(garde::Error::new(
+            "only tool_choice \"auto\" and \"none\" are supported",
+        )),
+        Some(OpenAiToolChoice::Forced(_)) => Err(garde::Error::new(
+            "forced function tool_choice is not supported; use \"auto\" or \"none\"",
+        )),
     }
 }

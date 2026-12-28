@@ -8,6 +8,7 @@ use protocol::{
     IDLE_UNLOAD_MINUTES_MIN, KvCacheQuant, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, Settings,
     SettingsPatch,
 };
+use uuid::Uuid;
 
 use crate::{
     db::{AsyncSqliteConn, SETTINGS_ROW_ID, normalize_optional_text, now_millis},
@@ -65,6 +66,17 @@ impl Storage {
             if patch.selection_ticket == Some(current.applied_selection_ticket) {
                 return read_settings(tx, storage_path).await;
             }
+            let openai_api_enabled = patch
+                .openai_api_enabled
+                .unwrap_or(current.openai_api_enabled);
+            let openai_api_require_key = patch
+                .openai_api_require_key
+                .unwrap_or(current.openai_api_require_key);
+            let openai_api_key = if openai_api_require_key && current.openai_api_key.is_none() {
+                Some(generate_openai_api_key())
+            } else {
+                current.openai_api_key
+            };
             let updated = SettingsRow {
                 applied_selection_ticket: ticket,
                 issued_selection_ticket: current.issued_selection_ticket.max(ticket),
@@ -103,6 +115,9 @@ impl Storage {
                     .kv_cache_quant
                     .map(|q| q.as_str().to_string())
                     .unwrap_or(current.kv_cache_quant),
+                openai_api_enabled,
+                openai_api_require_key,
+                openai_api_key,
             };
 
             // Reject unknown or soft-deleted conversation IDs cleanly as 400 InvalidInput.
@@ -153,6 +168,30 @@ impl Storage {
             .await
             .map_err(StorageError::db_err("failed to update active weight"))?;
         Ok(())
+    }
+
+    /// Atomically generates and saves a fresh local OpenAI-compatible API key, ensuring
+    /// `openai_api_require_key` is enabled, and returns the updated [`Settings`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Internal`] if updating SQLite or reading settings fails.
+    pub async fn rotate_openai_api_key(&self) -> Result<Settings, StorageError> {
+        let mut conn = self.conn.lock().await;
+        let storage_path = &self.storage_path;
+        conn.transaction(async |tx| {
+            let next_key = generate_openai_api_key();
+            diesel::update(settings::table.find(SETTINGS_ROW_ID))
+                .set((
+                    settings::openai_api_require_key.eq(true),
+                    settings::openai_api_key.eq(Some(next_key)),
+                    settings::updated_at.eq(now_millis()),
+                ))
+                .execute(tx)
+                .await
+                .map_err(StorageError::db_err("failed to rotate openai api key"))?;
+            read_settings(tx, storage_path).await
+        })
+        .await
     }
 
     /// Clears `active_weight_id` in the singleton `settings` row when it matches `weight_id`.
@@ -276,10 +315,19 @@ async fn read_settings(
             .kv_cache_quant
             .parse::<KvCacheQuant>()
             .unwrap_or_default(),
+        openai_api_enabled: row.openai_api_enabled,
+        openai_api_require_key: row.openai_api_require_key,
+        openai_api_key: row.openai_api_key,
+        openai_api_base_url: None,
         storage_path: storage_path.to_string(),
         conversation_count: u64::try_from(conversation_count).unwrap_or(0),
         message_count: u64::try_from(message_count).unwrap_or(0),
     })
+}
+
+/// Generates a CSPRNG local API key prefixed with `lc-` (244 bits of random entropy).
+fn generate_openai_api_key() -> String {
+    format!("lc-{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 /// Applies a tri-state nullable string patch, keeping `current` when omitted or normalizing updates.

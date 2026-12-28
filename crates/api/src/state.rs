@@ -1,5 +1,6 @@
 //! Shared runtime state and unified chat-stream adapter for `/api/*` HTTP handlers.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -8,7 +9,7 @@ use std::time::Duration;
 use futures::Stream;
 use inference::{ActivityGuard, InferenceEngine, WeightsTarget};
 use protocol::{
-    ChatMessage, EngineStatus, GenerationParams, PYTHON_TOOL_NAME, StreamEvent,
+    ChatMessage, EngineStatus, GenerationParams, PYTHON_TOOL_NAME, Settings, StreamEvent,
     WEB_SEARCH_TOOL_NAME, WeightsResponse,
 };
 use sandbox::{SandboxFile, SandboxRunner};
@@ -19,16 +20,38 @@ use weights::{WeightError, WeightStore};
 /// Boxed [`StreamEvent`] stream returned by [`AppState::start_chat_stream`].
 pub(crate) type ChatEventStream = Pin<Box<dyn Stream<Item = StreamEvent> + Send>>;
 
-/// Shared runtime state injected into all `/api/*` HTTP route handlers.
+/// Shared runtime state injected into all `/api/*` and `/v1/*` HTTP route handlers.
 pub(crate) struct AppState {
     pub(crate) engine: Arc<dyn InferenceEngine>,
     pub(crate) weights: Arc<WeightStore>,
     pub(crate) storage: Arc<Storage>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) sandbox: Arc<dyn SandboxRunner>,
+    pub(crate) listen_addr: SocketAddr,
 }
 
 impl AppState {
+    /// Returns the local OpenAI-compatible API base URL advertised in Settings responses.
+    pub(crate) fn openai_api_base_url(&self) -> String {
+        let port = self.listen_addr.port();
+        match self.listen_addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST => {
+                format!("http://127.0.0.1:{port}/v1")
+            }
+            IpAddr::V4(ip) => format!("http://{ip}:{port}/v1"),
+            IpAddr::V6(ip) if ip.is_unspecified() || ip.is_loopback() => {
+                format!("http://[::1]:{port}/v1")
+            }
+            IpAddr::V6(ip) => format!("http://[{ip}]:{port}/v1"),
+        }
+    }
+
+    /// Populates runtime-only Settings fields (such as `openai_api_base_url`) before returning
+    /// settings JSON to callers.
+    pub(crate) fn hydrate_settings(&self, mut settings: Settings) -> Settings {
+        settings.openai_api_base_url = Some(self.openai_api_base_url());
+        settings
+    }
     /// Returns the active weights display name only when the engine is [`EngineStatus::Ready`].
     pub(crate) fn active_weights_name(&self) -> Option<String> {
         let health = self.engine.status();

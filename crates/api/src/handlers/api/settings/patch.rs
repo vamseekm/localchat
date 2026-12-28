@@ -27,5 +27,5 @@ pub(crate) async fn handle(
             .weights
             .set_context_config(updated.context_length, updated.kv_cache_quant);
     }
-    Ok(Json(updated))
+    Ok(Json(state.hydrate_settings(updated)))
 }

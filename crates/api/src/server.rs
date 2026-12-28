@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::{
     Router,
     extract::DefaultBodyLimit,
+    middleware,
     routing::{delete, get, patch, post},
 };
 use inference::{InferenceEngine, LlamaCppEngine};
@@ -17,7 +18,8 @@ use weights::WeightStore;
 
 use crate::{
     config::{ApiConfig, StorageSource},
-    handlers::api,
+    handlers::{api, v1},
+    openai,
     state::AppState,
 };
 
@@ -81,10 +83,26 @@ impl ApiServer {
             storage,
             tools,
             sandbox,
+            listen_addr: config.listen_addr,
         });
         let restore_state = Arc::clone(&state);
 
-        // Wire all `/api/*` routes against the shared application state.
+        // Wire optional loopback-only OpenAI-compatible `/v1/*` routes behind the access guard.
+        let v1_router = Router::new()
+            .route("/models", get(v1::models::get::handle))
+            .route("/models/{id}", get(v1::models::_id::get::handle))
+            .route(
+                "/chat/completions",
+                post(v1::chat::completions::post::handle),
+            )
+            .fallback(v1::fallback::handle)
+            .method_not_allowed_fallback(v1::fallback::method_not_allowed)
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                openai::guard::middleware,
+            ));
+
+        // Wire all `/api/*` and `/v1/*` routes against the shared application state.
         let attachment_body_limit = ATTACHMENT_MAX_PDF_UPLOAD_BYTES + 64 * 1024;
         let router = Router::new()
             .route("/api/health", get(api::health::get::handle))
@@ -154,6 +172,10 @@ impl ApiServer {
                 post(api::settings::selection_tickets::post::handle),
             )
             .route(
+                "/api/settings/openai-api-key/rotate",
+                post(api::settings::openai_api_key::rotate::post::handle),
+            )
+            .route(
                 "/api/prompt-presets",
                 get(api::prompt_presets::get::handle).post(api::prompt_presets::post::handle),
             )
@@ -188,6 +210,7 @@ impl ApiServer {
                 "/api/conversations/{id}/regenerate",
                 post(api::conversations::_id::regenerate::post::handle),
             )
+            .nest("/v1", v1_router)
             .with_state(state);
 
         // Return the background startup restore task so callers can bind HTTP before cleaning up

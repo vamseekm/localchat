@@ -37,37 +37,43 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
+    // Bind TCP first so ephemeral ports (`--port 0`) populate the real Local API base URL.
+    let addr = SocketAddr::new(args.host, args.port);
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind {addr}"))?;
+    let bound_addr = listener.local_addr().unwrap_or(addr);
+
     // Open persistent local storage and kick off optional cached weights restore in the background.
     let api_config = match args.data_dir {
         Some(dir) => ApiConfig::new().with_data_dir(dir),
         None => ApiConfig::new().with_default_storage(),
-    };
+    }
+    .with_listen_addr(bound_addr);
     let (api_router, restore_task) = ApiServer::build_with_restore(api_config)
         .await
         .map_err(anyhow::Error::msg)
         .context("failed to initialize local backend storage")?;
     tokio::spawn(restore_task);
 
-    // Mount compiled-in SvelteKit assets onto the API router and bind the TCP listener.
+    // Mount compiled-in SvelteKit assets onto the API router.
     let router = WebAssets::attach(api_router);
 
-    let addr = SocketAddr::new(args.host, args.port);
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind {addr}"))?;
-
-    println!("localchat server listening on http://{addr}");
+    println!("localchat server listening on http://{bound_addr}");
     if WebAssets::has_embedded() {
         println!("serving embedded SvelteKit web app from binary");
     } else {
         println!("no web bundle found (run `just web` to build and serve the web app)");
     }
 
-    // Serve HTTP traffic until Ctrl-C triggers graceful shutdown.
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("backend HTTP server exited with error")
+    // Serve HTTP traffic with peer ConnectInfo until Ctrl-C triggers graceful shutdown.
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("backend HTTP server exited with error")
 }
 
 /// Waits for a process `Ctrl-C` termination signal to trigger graceful HTTP server shutdown.

@@ -1721,3 +1721,141 @@ test('Local file attachments support picker, drop, paste, previews, edit, sandbo
     expect(Math.abs(box!.y - rowBoxes[0]!.y), JSON.stringify(rowBoxes)).toBeLessThanOrEqual(4);
   }
 });
+
+test('Settings Local API card follows Variation A across desktop and narrow views without disturbing unsaved Generation edits', async ({ page }) => {
+  let settings = {
+    active_weight_id: 'qwen3.5-0.8b-gguf-q4_k_m',
+    auto_load_last_weights: true,
+    idle_unload_minutes: null,
+    context_length: 8192,
+    max_output_tokens: 4096,
+    kv_cache_quant: 'f16',
+    active_conversation_id: null,
+    enable_thinking: true,
+    enable_web_search: true,
+    enable_python: true,
+    openai_api_enabled: false,
+    openai_api_require_key: false,
+    openai_api_key: null as string | null,
+    openai_api_base_url: 'http://127.0.0.1:8080/v1',
+    temperature: 0.7,
+    top_p: 0.9,
+    system_prompt: 'Keep answers short.',
+    storage_path: '/tmp/localchat-e2e/localchat.db',
+    conversation_count: 0,
+    message_count: 0
+  };
+  const patches: Record<string, unknown>[] = [];
+  let rotateCalls = 0;
+  const firstKey = 'lc-8f3a111122223333444455556666777788889999aaaabbbbccccddddeeeec91d';
+  const rotatedKey = 'lc-19b0aaaabbbbccccddddeeeeffff00001111222233334444555566667777a42e';
+
+  await page.addInitScript(() => {
+    (window as unknown as { __copiedTexts?: string[] }).__copiedTexts = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copiedTexts: string[] }).__copiedTexts.push(text);
+        }
+      }
+    });
+  });
+
+  await page.route('**/api/**', route => {
+    const req = route.request();
+    const p = new URL(req.url()).pathname;
+    if (p === '/api/health') return route.fulfill({ json: { status: 'ok' } });
+    if (p === '/api/weights') return route.fulfill({ json: { weights: [] } });
+    if (p === '/api/weights/status') {
+      return route.fulfill({
+        json: { status: 'ready', weights_name: 'Qwen3.5 0.8B · Q4_K_M', error: null, max_context_length: 32768 }
+      });
+    }
+    if (p === '/api/prompt-presets') return route.fulfill({ json: [] });
+    if (p === '/api/settings') {
+      if (req.method() === 'PATCH') {
+        const patch = req.postDataJSON();
+        patches.push(patch);
+        settings = { ...settings, ...patch };
+        if (settings.openai_api_require_key && !settings.openai_api_key) {
+          settings.openai_api_key = firstKey;
+        }
+      }
+      return route.fulfill({ json: settings });
+    }
+    if (p === '/api/settings/openai-api-key/rotate' && req.method() === 'POST') {
+      rotateCalls++;
+      settings = { ...settings, openai_api_require_key: true, openai_api_key: rotatedKey };
+      return route.fulfill({ json: settings });
+    }
+    return route.fulfill({ status: 404, body: `Unhandled ${p}` });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto('/settings');
+
+  // 1. Card sits directly between Prompt presets and Storage and starts Off with only one toggle row.
+  await expect(page.locator('.page > section h2, .page > form h2')).toHaveText([
+    'Weights',
+    'Context',
+    'Generation',
+    'Prompt presets',
+    'Local API',
+    'Storage'
+  ]);
+
+  const localApiCard = page.getByRole('region', { name: 'Local API' });
+  const enableSwitch = localApiCard.getByRole('switch', { name: 'OpenAI-compatible API' });
+  await expect(enableSwitch).toHaveAttribute('aria-checked', 'false');
+  await expect(localApiCard.getByText('Base URL')).toHaveCount(0);
+  await expect(localApiCard.getByText('Loopback only')).toHaveCount(0);
+  await expect(localApiCard.getByRole('switch', { name: 'Require API key' })).toHaveCount(0);
+
+  // Dirty an unsaved Generation edit first so we prove Local API actions never overwrite it.
+  const promptInput = page.getByRole('textbox', { name: 'System prompt' });
+  await promptInput.fill('Unsaved generation draft');
+  await expect(page.getByText('Unsaved', { exact: true })).toBeVisible();
+
+  // 2. Turn Local API On -> reveals Base URL + Copy, Access (Loopback only), and Require API key switch.
+  await enableSwitch.click();
+  await expect(enableSwitch).toHaveAttribute('aria-checked', 'true');
+  expect(patches.at(-1)).toEqual({ openai_api_enabled: true });
+  await expect(promptInput).toHaveValue('Unsaved generation draft');
+  await expect(localApiCard.getByText('http://127.0.0.1:8080/v1')).toBeVisible();
+  await expect(localApiCard.getByText('Loopback only')).toBeVisible();
+  const requireKeySwitch = localApiCard.getByRole('switch', { name: 'Require API key' });
+  await expect(requireKeySwitch).toHaveAttribute('aria-checked', 'false');
+  await expect(localApiCard.getByText('API key', { exact: true })).toHaveCount(0);
+
+  // Copy Base URL copies the exact URL.
+  await localApiCard.locator('.row', { hasText: 'Base URL' }).getByRole('button', { name: 'Copy' }).click();
+  expect(await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1))).toBe(
+    'http://127.0.0.1:8080/v1'
+  );
+
+  // 3. Turn Require API key On -> reveals masked API key, Copy (full secret), and Rotate.
+  await requireKeySwitch.click();
+  await expect(requireKeySwitch).toHaveAttribute('aria-checked', 'true');
+  expect(patches.at(-1)).toEqual({ openai_api_require_key: true });
+  await expect(localApiCard.getByText('lc-8f3a••••••••c91d')).toBeVisible();
+  await expect(localApiCard).not.toContainText(firstKey);
+
+  const keyRow = localApiCard.locator('.row', { hasText: 'API key' });
+  await keyRow.getByRole('button', { name: 'Copy' }).click();
+  expect(await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts.at(-1))).toBe(
+    firstKey
+  );
+
+  await keyRow.getByRole('button', { name: 'Rotate' }).click();
+  expect(rotateCalls).toBe(1);
+  await expect(localApiCard.getByText('lc-19b0••••••••a42e')).toBeVisible();
+  await expect(promptInput).toHaveValue('Unsaved generation draft');
+  await expect(page.getByText('Unsaved', { exact: true })).toBeVisible();
+
+  // 4. Narrow 390x844 view renders cleanly with zero horizontal overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(localApiCard.getByText('lc-19b0••••••••a42e')).toBeVisible();
+  const overflowX = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  expect(overflowX).toBe(false);
+});

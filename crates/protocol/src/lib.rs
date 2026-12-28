@@ -2,10 +2,11 @@
 //! `inference`, `research`, `tools`, `sandbox`) and its browser client.
 //!
 //! Exports JSON DTOs for attachments, chat, health, weights, research, settings, conversation,
-//! tools, and sandbox endpoints, plus the [`sse`] line-parsing module.
+//! tools, sandbox, and OpenAI-compatible endpoints, plus the [`sse`] line-parsing module.
 
 mod attachments;
 mod chat;
+mod openai;
 mod research;
 mod sandbox;
 pub mod sse;
@@ -25,6 +26,14 @@ pub use chat::{
     ChatMessage, ChatRequest, ContextUsage, EngineStatus, HealthResponse, Role, StreamEvent,
     WeightHealthResponse,
 };
+pub use openai::{
+    OPENAI_MAX_STOP_SEQUENCES, OpenAiAssistantMessage, OpenAiChatChoice, OpenAiChatChunkChoice,
+    OpenAiChatCompletionChunk, OpenAiChatCompletionRequest, OpenAiChatCompletionResponse,
+    OpenAiChatDelta, OpenAiChatMessage, OpenAiChatRole, OpenAiContentPart, OpenAiErrorBody,
+    OpenAiErrorResponse, OpenAiFunctionCall, OpenAiFunctionCallDelta, OpenAiMessageContent,
+    OpenAiModelListResponse, OpenAiModelObject, OpenAiStop, OpenAiStreamOptions, OpenAiTool,
+    OpenAiToolCall, OpenAiToolCallDelta, OpenAiToolChoice, OpenAiToolFunction, OpenAiUsage,
+};
 pub use research::{ResearchPhase, ResearchStatus, WebSource};
 pub use sandbox::{
     PYTHON_RUN_CLOSE_TAG, PYTHON_RUN_OPEN_TAG, PythonRunRecord, SANDBOX_DEFAULT_TIMEOUT_MS,
@@ -35,7 +44,8 @@ pub use storage::{
     CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, Conversation, ConversationSummary,
     CreateConversationRequest, CreatePromptPresetRequest, DEFAULT_CONTEXT_LENGTH,
     DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_THINKING,
-    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_OPENAI_API_ENABLED,
+    DEFAULT_OPENAI_API_REQUIRE_KEY, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
     EditConversationMessageRequest, ForkConversationRequest, GenerationParams,
     IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, KvCacheQuant, MAX_OUTPUT_TOKENS_MAX,
     MAX_OUTPUT_TOKENS_MIN, PROMPT_PRESET_NAME_MAX_CHARS, PromptPreset, RegenerateReplyRequest,

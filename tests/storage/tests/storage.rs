@@ -2149,3 +2149,99 @@ async fn attachments_lifecycle_binding_edit_fork_cleanup_and_soft_delete_cascade
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn openai_api_settings_key_generation_preservation_and_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("openai-settings.db");
+
+    let store = Storage::open(&db_path).await.unwrap();
+    let initial = store.get_settings().await.unwrap();
+    assert!(!initial.openai_api_enabled);
+    assert!(!initial.openai_api_require_key);
+    assert_eq!(initial.openai_api_key, None);
+    assert_eq!(initial.openai_api_base_url, None);
+
+    // Enabling the Local API without key auth does not auto-generate a key.
+    let enabled = store
+        .patch_settings(SettingsPatch {
+            openai_api_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(enabled.openai_api_enabled);
+    assert!(!enabled.openai_api_require_key);
+    assert_eq!(enabled.openai_api_key, None);
+
+    // Enabling key auth atomically generates a random `lc-` prefixed 67-char key.
+    let with_key = store
+        .patch_settings(SettingsPatch {
+            openai_api_require_key: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(with_key.openai_api_require_key);
+    let generated_key = with_key.openai_api_key.clone().unwrap();
+    assert!(generated_key.starts_with("lc-"));
+    assert_eq!(generated_key.len(), 67);
+    assert!(
+        generated_key[3..]
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+    );
+
+    // Disabling and re-enabling key auth preserves the existing key rather than rotating it.
+    let key_off = store
+        .patch_settings(SettingsPatch {
+            openai_api_require_key: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!key_off.openai_api_require_key);
+    assert_eq!(
+        key_off.openai_api_key.as_deref(),
+        Some(generated_key.as_str())
+    );
+
+    let key_back_on = store
+        .patch_settings(SettingsPatch {
+            openai_api_require_key: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(key_back_on.openai_api_require_key);
+    assert_eq!(
+        key_back_on.openai_api_key.as_deref(),
+        Some(generated_key.as_str())
+    );
+
+    // Rotating replaces the key with a distinct `lc-` key and forces require_key = true.
+    let _ = store
+        .patch_settings(SettingsPatch {
+            openai_api_require_key: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let rotated = store.rotate_openai_api_key().await.unwrap();
+    assert!(rotated.openai_api_require_key);
+    let rotated_key = rotated.openai_api_key.clone().unwrap();
+    assert!(rotated_key.starts_with("lc-"));
+    assert_eq!(rotated_key.len(), 67);
+    assert_ne!(rotated_key, generated_key);
+
+    // State persists across reopen.
+    drop(store);
+    let reopened = Storage::open(&db_path).await.unwrap();
+    let persisted = reopened.get_settings().await.unwrap();
+    assert!(persisted.openai_api_enabled);
+    assert!(persisted.openai_api_require_key);
+    assert_eq!(
+        persisted.openai_api_key.as_deref(),
+        Some(rotated_key.as_str())
+    );
+}

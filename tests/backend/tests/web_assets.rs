@@ -97,6 +97,10 @@ async fn serves_embedded_web_assets_with_gzip_mime_types_and_spa_fallback() {
     for missing in [
         "/api/nonexistent",
         "/api",
+        "/v1",
+        "/v1/",
+        "/v1/models",
+        "/v1/unknown",
         "/missing.js",
         "/chat/missing.wasm",
     ] {
@@ -109,6 +113,11 @@ async fn serves_embedded_web_assets_with_gzip_mime_types_and_spa_fallback() {
             resp.status(),
             StatusCode::NOT_FOUND,
             "missing path {missing} should return 404 instead of index.html"
+        );
+        let body = resp.text().await.unwrap();
+        assert!(
+            !body.contains("embedded-localchat"),
+            "path {missing} must never serve index.html"
         );
     }
 }

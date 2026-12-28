@@ -2023,3 +2023,141 @@ async fn live_gguf_prefix_cache_parity_across_turns_tools_router_and_cancel() {
     let (reloaded_reply, _) = collect_stream(&warm, turn1, cold_params).await;
     assert_eq!(reloaded_reply, cold_t1);
 }
+
+#[test]
+fn chat_session_stop_sequences_halt_visible_text_only() {
+    // 1. Multi-token split stop sequence halts without leaking stop text.
+    let mut split_session = ChatSession::new(None, None, None, &[user_msg("Hi")], None, false, &[])
+        .unwrap()
+        .with_stop_sequences(vec!["END".to_string()]);
+    let mut emitted = String::new();
+    let mut stopped = false;
+    for chunk in ["Hello ", "EN", "D world", " more"] {
+        let step = split_session.feed_formatted(chunk, -1).unwrap();
+        if let Some(tok) = step.token {
+            emitted.push_str(&tok);
+        }
+        if step.stopped {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped);
+    assert_eq!(emitted, "Hello ");
+
+    // 2. False prefix recovers and uncompleted tail flushes on finish_formatted.
+    let mut recover_session =
+        ChatSession::new(None, None, None, &[user_msg("Hi")], None, false, &[])
+            .unwrap()
+            .with_stop_sequences(vec!["END".to_string()]);
+    let mut recovered = String::new();
+    for chunk in ["Hello ", "EN", "TER ", "EN"] {
+        let step = recover_session.feed_formatted(chunk, -1).unwrap();
+        assert!(!step.stopped);
+        if let Some(tok) = step.token {
+            recovered.push_str(&tok);
+        }
+    }
+    assert_eq!(recovered, "Hello ENTER ");
+    let tail = recover_session.finish_formatted().unwrap();
+    assert!(!tail.stopped);
+    assert_eq!(tail.token.as_deref(), Some("EN"));
+
+    // 3. Earliest stop wins across multiple stop sequences and multi-byte UTF-8.
+    let mut multi_session = ChatSession::new(None, None, None, &[user_msg("Hi")], None, false, &[])
+        .unwrap()
+        .with_stop_sequences(vec!["🛑".to_string(), "BB".to_string(), "AA".to_string()]);
+    let step = multi_session
+        .feed_formatted("café AA mid BB 🛑 tail", -1)
+        .unwrap();
+    assert!(step.stopped);
+    assert_eq!(step.token.as_deref(), Some("café "));
+
+    let mut utf8_stop_session =
+        ChatSession::new(None, None, None, &[user_msg("Hi")], None, false, &[])
+            .unwrap()
+            .with_stop_sequences(vec!["—END".to_string()]);
+    let mut utf8_out = String::new();
+    let mut utf8_stopped = false;
+    for chunk in ["Résultat ", "—E", "ND extra"] {
+        let step = utf8_stop_session.feed_formatted(chunk, -1).unwrap();
+        if let Some(tok) = step.token {
+            utf8_out.push_str(&tok);
+        }
+        if step.stopped {
+            utf8_stopped = true;
+            break;
+        }
+    }
+    assert!(utf8_stopped);
+    assert_eq!(utf8_out, "Résultat ");
+
+    // 4. Stop sequence inside `<think>...</think>` does NOT trigger; stop in visible answer DOES.
+    let qwen_template = load_bundled_template("Qwen3.5-4B.jinja");
+    let mut think_session = ChatSession::new(
+        Some(&qwen_template),
+        None,
+        Some("<|im_end|>"),
+        &[user_msg("Think then answer")],
+        None,
+        true,
+        &[],
+    )
+    .unwrap()
+    .with_stop_sequences(vec!["STOP".to_string()]);
+    let mut think_out = String::new();
+    let mut think_stopped = false;
+    for chunk in [
+        "Plan with STOP inside reasoning",
+        "</think>",
+        "\nAnswer ST",
+        "OP trailing",
+    ] {
+        let step = think_session.feed_formatted(chunk, -1).unwrap();
+        if let Some(tok) = step.token {
+            think_out.push_str(&tok);
+        }
+        if step.stopped {
+            think_stopped = true;
+            break;
+        }
+    }
+    assert!(think_stopped);
+    let parsed = ParsedMessage::parse(&think_out);
+    assert!(!parsed.thinking_open);
+    assert_eq!(
+        parsed.thinking.as_deref(),
+        Some("Plan with STOP inside reasoning")
+    );
+    assert_eq!(parsed.answer, "Answer ");
+
+    // 5. Stop immediately after `</think>` closes `<think>` cleanly without leaking stop text.
+    let mut immediate_stop = ChatSession::new(
+        Some(&qwen_template),
+        None,
+        Some("<|im_end|>"),
+        &[user_msg("Think")],
+        None,
+        true,
+        &[],
+    )
+    .unwrap()
+    .with_stop_sequences(vec!["STOP".to_string()]);
+    let mut imm_out = String::new();
+    let mut imm_stopped = false;
+    for chunk in ["Only thinking", "</think>", "\nSTOP"] {
+        let step = immediate_stop.feed_formatted(chunk, -1).unwrap();
+        if let Some(tok) = step.token {
+            imm_out.push_str(&tok);
+        }
+        if step.stopped {
+            imm_stopped = true;
+            break;
+        }
+    }
+    assert!(imm_stopped);
+    let imm_parsed = ParsedMessage::parse(&imm_out);
+    assert!(!imm_parsed.thinking_open);
+    assert_eq!(imm_parsed.thinking.as_deref(), Some("Only thinking"));
+    assert_eq!(imm_parsed.answer, "");
+}

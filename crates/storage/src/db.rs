@@ -11,8 +11,8 @@ use diesel_async::sync_connection_wrapper::SyncConnectionWrapper;
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use protocol::{
     DEFAULT_CONTEXT_LENGTH, DEFAULT_ENABLE_PYTHON, DEFAULT_ENABLE_THINKING,
-    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
-    KvCacheQuant,
+    DEFAULT_ENABLE_WEB_SEARCH, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_OPENAI_API_ENABLED,
+    DEFAULT_OPENAI_API_REQUIRE_KEY, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, KvCacheQuant,
 };
 
 use crate::{error::StorageError, models::SettingsRow, schema::settings};
@@ -97,6 +97,9 @@ pub(crate) async fn open_and_initialize(db_url: String) -> Result<AsyncSqliteCon
         context_length: DEFAULT_CONTEXT_LENGTH as i32,
         max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS.map(|v| v as i32),
         kv_cache_quant: KvCacheQuant::default().as_str().to_string(),
+        openai_api_enabled: DEFAULT_OPENAI_API_ENABLED,
+        openai_api_require_key: DEFAULT_OPENAI_API_REQUIRE_KEY,
+        openai_api_key: None,
     };
     diesel::insert_into(settings::table)
         .values(&defaults)

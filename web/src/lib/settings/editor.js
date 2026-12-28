@@ -9,6 +9,8 @@ export const defaults = {
   enable_thinking: true,
   enable_web_search: true,
   enable_python: true,
+  openai_api_enabled: false,
+  openai_api_require_key: false,
   temperature: 0.7,
   top_p: 0.9,
   system_prompt: ''
@@ -52,6 +54,16 @@ const tokenNumberFormat = new Intl.NumberFormat('en-US');
  * @param {number} tokens */
 export function formatTokens(tokens) {
   return tokenNumberFormat.format(Math.max(0, Math.round(tokens)));
+}
+
+/** Mask an API key for read-only display (e.g. `lc-8f3a••••••••c91d`) while keeping full copyable
+ * value out of visible DOM text.
+ * @param {string | null | undefined} key */
+export function maskApiKey(key) {
+  const trimmed = key?.trim() ?? '';
+  if (!trimmed) return '';
+  if (trimmed.length <= 12) return '••••••••';
+  return `${trimmed.slice(0, 7)}••••••••${trimmed.slice(-4)}`;
 }
 
 /** @param {'temperature' | 'top_p'} field

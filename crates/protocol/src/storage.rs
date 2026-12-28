@@ -65,6 +65,12 @@ pub const DEFAULT_ENABLE_WEB_SEARCH: bool = true;
 /// Default embedded Python auto-run mode applied to local inference when no custom value is saved.
 pub const DEFAULT_ENABLE_PYTHON: bool = true;
 
+/// Default local OpenAI-compatible HTTP API state (`false`, opt-in).
+pub const DEFAULT_OPENAI_API_ENABLED: bool = false;
+
+/// Default API key requirement for the local OpenAI-compatible HTTP API (`false`).
+pub const DEFAULT_OPENAI_API_REQUIRE_KEY: bool = false;
+
 /// KV cache quantization format used by the local inference engine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,13 +159,19 @@ pub struct GenerationParams {
     /// without evicting the active conversation prefix.
     #[serde(default = "default_cache_prompt")]
     pub cache_prompt: bool,
+    /// Optional stop sequences halting generation when emitted in visible text outside `<think>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_sequences: Vec<String>,
+    /// Optional deterministic sampling seed (uses wall-clock entropy when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
 }
 
 impl Default for GenerationParams {
     /// Returns default local generation parameters (`temperature = 0.7`, `top_p = 0.9`,
     /// `enable_thinking = true`, no active tools, `context_length = 8192`,
     /// `max_output_tokens = Some(4096)`, `kv_cache_quant = F16`, `cache_prompt = true`,
-    /// no system prompt).
+    /// no stop sequences, no fixed seed, no system prompt).
     fn default() -> Self {
         Self {
             temperature: DEFAULT_TEMPERATURE,
@@ -171,6 +183,8 @@ impl Default for GenerationParams {
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             kv_cache_quant: KvCacheQuant::default(),
             cache_prompt: true,
+            stop_sequences: Vec::new(),
+            seed: None,
         }
     }
 }
@@ -199,6 +213,14 @@ pub struct Settings {
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
     pub kv_cache_quant: KvCacheQuant,
+    #[serde(default)]
+    pub openai_api_enabled: bool,
+    #[serde(default)]
+    pub openai_api_require_key: bool,
+    #[serde(default)]
+    pub openai_api_key: Option<String>,
+    #[serde(default)]
+    pub openai_api_base_url: Option<String>,
     pub storage_path: String,
     pub conversation_count: u64,
     pub message_count: u64,
@@ -218,6 +240,8 @@ impl Settings {
             max_output_tokens: self.max_output_tokens,
             kv_cache_quant: self.kv_cache_quant,
             cache_prompt: true,
+            stop_sequences: Vec::new(),
+            seed: None,
         }
     }
 }
@@ -291,6 +315,12 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub kv_cache_quant: Option<KvCacheQuant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub openai_api_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub openai_api_require_key: Option<bool>,
 }
 
 /// Deserializes a JSON key that is present as either `null` (`Some(None)`) or a value

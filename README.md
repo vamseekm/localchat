@@ -12,6 +12,7 @@ Use `localchat` for everyday writing, trip and meal planning, private notes, ver
 - **Local file attachments**: Attach up to 5 local code, plain text, Markdown, JSON, CSV, or PDF files per message using the composer paperclip button, drag-and-drop, or clipboard paste. Files are validated and extracted locally (`2 MB` for text/data, `10 MB` and `200` pages for PDF), stored in SQLite, previewable inline, and exposed read-only under `/attachments/` for data analysis in the embedded Python sandbox.
 - **Full conversation control**: Toggle `Think` for collapsible reasoning sections, edit any past user prompt inline (including keeping, removing, or adding attachments) to branch from an earlier point, fork a conversation from any message, or regenerate the latest reply in one click.
 - **Model-agnostic chat and unified tool calling**: Renders Jinja chat templates directly from GGUF metadata for native thinking mode and multi-step tool calling (`web_search` and `run_python`) in one loop across open-weights families, with automatic fallback tool prompts for templates without native tool support.
+- **Optional local OpenAI-compatible HTTP API**: Turn on `OpenAI-compatible API` under **Settings -> Local API** (off by default) to connect local editors, scripts, and OpenAI SDKs to `GET /v1/models`, `GET /v1/models/{id}`, and `POST /v1/chat/completions` (streaming SSE, reasoning, caller-supplied function tools, stop sequences, and deterministic seeds). Endpoints accept direct loopback connections only (`127.0.0.1`, `localhost`, `[::1]`) with strict `Host`/`Origin` checks and optional Bearer API key rotation.
 
 ### On-demand web search with citations
 
@@ -37,9 +38,9 @@ Open the **Weights** tab to browse and search Hugging Face for GGUF models, insp
 
 ![localchat Weights screen showing detected host memory, local GGUF linking, memory-fit indicators, active weights, live and paused downloads, and an expanded Hugging Face repository with multi-shard quantization choices](docs/localchat-weights.png)
 
-### Local SQLite storage, context controls, and clear defaults
+### Local SQLite storage, context controls, local API, and clear defaults
 
-Configure weights auto-load, idle auto-unload timers (`Off`, `5m`, `15m`, `30m`, `1h`), context length (`4K` to `128K`), max output token limits, KV cache quantization (`FP16`, `Q8_0`, `Q4_0`), default `Think`, `Web`, and `Python` toggles, default system prompt, `Temperature`, `Top-p`, and reusable prompt presets on one screen. Conversations, drafts, presets, and settings live in a single local `localchat.db` SQLite file on your machine.
+Configure weights auto-load, idle auto-unload timers (`Off`, `5m`, `15m`, `30m`, `1h`), context length (`4K` to `128K`), max output token limits, KV cache quantization (`FP16`, `Q8_0`, `Q4_0`), default `Think`, `Web`, and `Python` toggles, default system prompt, `Temperature`, `Top-p`, reusable prompt presets, and the optional loopback-only OpenAI-compatible Local API (with optional Bearer API key generation and rotation) on one screen. Conversations, drafts, presets, and settings live in a single local `localchat.db` SQLite file on your machine.
 
 ![localchat Settings screen showing Weights idle auto-unload, Context length and KV cache quantization controls, Generation toggles and sliders, Prompt presets, and the local SQLite database path](docs/localchat-settings.png)
 

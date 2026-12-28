@@ -78,10 +78,14 @@ fn serve_embedded_asset(
 }
 
 /// Returns `true` when an unmatched `lookup` path is an SPA page route eligible for `index.html`
-/// fallback, excluding `/api/*` endpoints and missing static asset filenames.
+/// fallback, excluding `/api/*` and `/v1/*` endpoints and missing static asset filenames.
 fn should_fallback_to_index(lookup: &str) -> bool {
     let normalized = lookup.trim_end_matches('/');
-    if normalized == "api" || normalized.starts_with("api/") {
+    if normalized == "api"
+        || normalized.starts_with("api/")
+        || normalized == "v1"
+        || normalized.starts_with("v1/")
+    {
         return false;
     }
     let last_segment = normalized.rsplit('/').next().unwrap_or("");
