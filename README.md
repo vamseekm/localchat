@@ -1,17 +1,46 @@
 # localchat
 
-Private local LLM chat app in a single Rust binary with in-process `llama.cpp` GGUF inference, Hugging Face model downloads, web search, and an embedded Python sandbox. Run open-weights AI models offline on your own machine with no external runtime or cloud account required.
+**Private, offline local LLM chat app in a single Rust binary.** Run open-weights GGUF AI models on your own computer with in-process `llama.cpp` inference, Apple Silicon Metal GPU acceleration, built-in Hugging Face downloads and local GGUF linking, on-demand web search with cited sources, and an embedded Python sandbox. No Ollama, Docker, cloud account, API key, or external Python installation required.
 
-![localchat desktop interface showing local GGUF chat, thinking disclosure, formatted Markdown replies, and the workspace sidebar](docs/localchat-chat.png)
+Use `localchat` for everyday writing, trip and meal planning, private notes, verified personal finance math, offline study, or testing local GGUF models without sending your conversations to third-party servers.
+
+![localchat desktop interface showing an everyday 4-day Lisbon trip chat with collapsible Thinking reasoning, formatted Markdown tables, message edit and fork controls, sidebar history, and the active local GGUF weights switcher](docs/localchat-chat.png)
 
 ## Features
 
-- **Single-binary local GGUF chat**: Embedded SvelteKit web interface paired with in-process `llama.cpp` inference, Apple Silicon Metal GPU acceleration on macOS, configurable context length (`4K` to `128K`), max output token limits, KV cache quantization (`FP16`, `Q8_0`, `Q4_0`) with Flash Attention, graceful long-chat sliding-window trimming without altering saved history, per-conversation system prompts and reusable prompt presets, inline editing of any past user prompt, conversation forking from any message, and one-click regeneration of the last assistant reply.
-- **Hugging Face and local GGUF weights manager**: Search Hugging Face for GGUF models, inspect model cards, check memory-fit estimates against local RAM or GPU memory, choose quantizations (including multi-shard splits), queue resumable downloads that reuse your shared Hugging Face cache, link existing local `.gguf` files and split shards stored outside the cache without copying or deleting user files on unlink, unload active weights on demand, and configure idle auto-unloading in Settings.
-- **Thinking mode and native tool calling**: Toggle `Think` with collapsible reasoning sections, model-agnostic Jinja chat templates, and native tool calling.
-- **Embedded Python sandbox**: Pure-Rust `monty` VM with no external Python install and no host file or network access, supporting manual `Run` on Python code blocks and automatic `run_python` (`Python`) execution.
-- **On-demand web research**: Toggle `Web` for DuckDuckGo search (with official Instant Answer and Wikipedia fallbacks), page reading, and cited sources in chat.
-- **Local SQLite history**: Stores conversations, drafts, settings, and active weights in one local `localchat.db` database file on your machine.
+- **Single-binary offline GGUF chat**: Embedded SvelteKit web interface compiled directly into one Rust executable with in-process `llama.cpp` inference, Apple Silicon Metal GPU acceleration on macOS, configurable context length (`4K` to `128K`), max output token limits, KV cache quantization (`FP16`, `Q8_0`, `Q4_0`) with Flash Attention, and graceful long-chat sliding-window trimming without altering saved history.
+- **Full conversation control**: Toggle `Think` for collapsible reasoning sections, edit any past user prompt inline to branch from an earlier point, fork a conversation from any message, or regenerate the latest reply in one click.
+- **Model-agnostic chat and tool calling**: Renders Jinja chat templates directly from GGUF metadata for native thinking mode and tool calling across open-weights model families.
+
+### On-demand web search with citations
+
+Toggle `Web` in the composer when a question needs current facts. `localchat` searches DuckDuckGo (with official Instant Answer and Wikipedia fallbacks), reads relevant pages, and lists clickable **Sources** links beneath the reply while keeping regular chats offline.
+
+![localchat chat showing Web search enabled with a Kyoto cherry blossom bloom guide and clickable numbered Sources citations below the reply](docs/localchat-web-search.png)
+
+### Embedded Python sandbox for verified math and code
+
+Toggle `Python` for automatic `run_python` execution, or click **Run** on any Python code block in a reply. Code executes inside a pure-Rust `monty` VM with no external Python install and no access to your host files or network, so budgets, compound interest, and quick scripts return verified numbers.
+
+![localchat chat showing the embedded Python sandbox expanded with a compound savings calculation, exact printed output, and a plain-English summary](docs/localchat-python-sandbox.png)
+
+### Per-conversation prompts and reusable presets
+
+Switch system prompts per conversation directly from the composer **Prompt** menu. Pick a saved preset, write a one-off custom prompt for the active chat, or manage reusable presets in Settings.
+
+![localchat chat showing the composer Prompt popover open with reusable presets including Clear Editor, Plain Summary, Study Tutor, Travel Planner, and Custom](docs/localchat-prompts.png)
+
+### Built-in Hugging Face and local GGUF weights manager
+
+Open the **Weights** tab to browse and search Hugging Face for GGUF models, inspect model cards, check memory-fit estimates against your local RAM or GPU memory, compare quantizations (including multi-shard splits), and queue resumable downloads that reuse your shared Hugging Face cache. You can also link existing local `.gguf` files and split shards stored outside the cache without copying them or deleting user files on unlink, switch active weights from chat, unload weights on demand, or configure idle auto-unload.
+
+![localchat Weights screen showing detected host memory, local GGUF linking, memory-fit indicators, active weights, live and paused downloads, and an expanded Hugging Face repository with multi-shard quantization choices](docs/localchat-weights.png)
+
+### Local SQLite storage, context controls, and clear defaults
+
+Configure weights auto-load, idle auto-unload timers (`Off`, `5m`, `15m`, `30m`, `1h`), context length (`4K` to `128K`), max output token limits, KV cache quantization (`FP16`, `Q8_0`, `Q4_0`), default `Think`, `Web`, and `Python` toggles, default system prompt, `Temperature`, `Top-p`, and reusable prompt presets on one screen. Conversations, drafts, presets, and settings live in a single local `localchat.db` SQLite file on your machine.
+
+![localchat Settings screen showing Weights idle auto-unload, Context length and KV cache quantization controls, Generation toggles and sliders, Prompt presets, and the local SQLite database path](docs/localchat-settings.png)
 
 ## Supported & Tested Models
 
@@ -23,7 +52,9 @@ Private local LLM chat app in a single Rust binary with in-process `llama.cpp` G
 | `Gemma 4` | Template tested | Thinking on/off, native Python tool calling |
 | `Llama 3.1` | Template tested | Chat, native Python tool calling |
 
-Any GGUF model supported by `llama.cpp` (`v1.2.0`) can be searched, downloaded, and run locally from the **Weights** tab.
+Any GGUF model supported by `llama.cpp` (`v1.2.0`) can be searched, downloaded, linked from disk, and run locally from the **Weights** tab.
+
+**Hardware and quantization tips:** On Apple Silicon Macs, `localchat` offloads inference to the Metal GPU automatically and falls back cleanly to CPU on other platforms. `Q4_K` and `Q4_K_M` quantizations offer a practical balance of quality and memory use, while `Q8_0` provides higher precision when you have extra unified memory or RAM. The **Weights** screen estimates memory fit against your detected RAM or GPU memory, and KV cache quantization (`Q8_0`, `Q4_0`) reduces memory use for longer context windows. Multi-shard GGUF splits are downloaded, linked, and loaded automatically.
 
 ## Quick Start
 
@@ -55,10 +86,11 @@ just check-all        # run lint, dead-code, check, licenses, and tests
 just lint             # run cargo fmt --check, Clippy, and cargo machete
 just dead-code        # check for dead code and unused dependencies
 just web-routes       # run Playwright route tests against controlled API responses
+just screenshots      # regenerate the six README screenshots from seeded fixtures
 just verify-browser   # run full checks plus embedded browser and launcher tests
 ```
 
-For browser tests, run `just web-install` and `npx playwright install chromium` from `web/` (add `--with-deps` on Linux). Set `LOCALCHAT_TEST_BROWSER=chrome` to use installed Google Chrome, or `LOCALCHAT_TEST_URL` to test against a running server.
+For browser tests and screenshots, run `just web-install` and `npx playwright install chromium` from `web/` (add `--with-deps` on Linux). Set `LOCALCHAT_TEST_BROWSER=chrome` to use installed Google Chrome, or `LOCALCHAT_TEST_URL` to test against a running server. `just screenshots` intercepts all `/api/**` routes from deterministic in-memory fixtures and never reads `localchat.db` or the live internet.
 
 ## Configuration
 
@@ -67,6 +99,20 @@ For browser tests, run `just web-install` and `npx playwright install chromium` 
 - `LOCALCHAT_HOST` / `--host` and `LOCALCHAT_PORT` / `--port`: Server bind address and port (default `127.0.0.1:8080`; `just dev` binds `0.0.0.0`).
 
 For crate boundaries, subsystem notes, and architecture details, see [`_ks/project/README.md`](_ks/project/README.md).
+
+## FAQ
+
+**Does `localchat` require Ollama, Docker, or a cloud account?**
+No. `localchat` compiles `llama.cpp` directly into a single Rust binary with an embedded web UI, so you do not need a separate model daemon, container runtime, or cloud login.
+
+**Does `localchat` work completely offline?**
+Yes. Once you download or link local GGUF weights, chat inference, thinking mode, prompt presets, and the embedded Python sandbox all run locally with no network access. Network calls happen only when you browse or download weights from Hugging Face or turn on `Web` search.
+
+**Does the Python sandbox need a local Python install or access my files?**
+No. Python snippets run inside an embedded pure-Rust `monty` VM with strict time and resource limits and no access to your host filesystem or network.
+
+**Where are conversations and downloaded weights stored?**
+Conversations, drafts, prompt presets, and settings are stored in a single local SQLite database (`localchat.db`) inside your app data folder (configurable with `--data-dir` or `LOCALCHAT_DATA_DIR`). Downloaded GGUF weights reuse your standard Hugging Face cache (`HF_HUB_CACHE` / `HF_HOME`), and linked local `.gguf` files stay in place on disk without copying or deletion on unlink.
 
 ## License
 

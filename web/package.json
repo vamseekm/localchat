@@ -1,7 +1,7 @@
 {
   "name": "localchat-web",
   "private": true,
-  "description": "SvelteKit web interface for localchat, a private local LLM chat app with in-process llama.cpp GGUF inference.",
+  "description": "SvelteKit web interface for localchat, a private offline local LLM chat app with in-process llama.cpp GGUF inference, Hugging Face weights downloads, cited web search, and an embedded Python sandbox.",
   "homepage": "https://github.com/vamseekm/localchat",
   "repository": {
     "type": "git",
@@ -11,8 +11,11 @@
   "keywords": [
     "localchat",
     "local-llm",
+    "offline-ai",
     "gguf",
     "llama-cpp",
+    "hugging-face",
+    "python-sandbox",
     "sveltekit",
     "ai-chat"
   ],

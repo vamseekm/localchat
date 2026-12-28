@@ -59,6 +59,10 @@ web-routes-embedded:
 web-routes: web-install
     cd web && npm run test:routes
 
+# Capture deterministic README feature screenshots from seeded in-memory fixtures.
+screenshots: web-install
+    node web/scripts/capture-screenshots.mjs
+
 # Install the exact dependencies in the web lockfile.
 web-install:
     cd web && npm ci --no-audit --no-fund

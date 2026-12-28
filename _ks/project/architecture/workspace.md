@@ -40,6 +40,7 @@ See [`../rules/workspace-boundaries.md`](../rules/workspace-boundaries.md) for e
 - Lint and dead-code checks: `just lint` (`cargo fmt --all -- --check`, workspace Clippy with `-D warnings -D dead_code -D unused -D unreachable_code`, and `cargo machete`), `just dead-code` (Clippy/dead-code checks + `cargo machete`)
 - All check tasks: `just check-all` (`lint` + `dead-code` + `check` + `licenses` + `test`; aliased by `just verify`)
 - Browser-enabled checks: `just verify-browser` runs the full checks, `just web-routes`, and `just web-routes-embedded`. See [Development & Tests](../../../README.md#development--tests).
+- Seeded README screenshots: `just screenshots` runs `web/scripts/capture-screenshots.mjs` with in-memory `/api/**` fixtures (`web/scripts/screenshot-fixtures.mjs`, tested by `web/tests/screenshots/fixtures.test.js`) to regenerate the six `docs/localchat-*.png` files without touching `localchat.db` or external networks.
 - Mirror tests:
   - `cargo test -p protocol-tests`
   - `cargo test -p storage-tests`
