@@ -30,12 +30,12 @@ use protocol::{
     KvCacheQuant, LinkLocalWeightRequest, MCP_CALL_CLOSE_TAG, MCP_CALL_OPEN_TAG, McpCallRecord,
     McpCallStatus, McpEnvPatch, McpServerStatus, McpServerView, MemoryFitLevel, MemoryKind,
     OpenAiChatCompletionChunk, OpenAiChatCompletionResponse, OpenAiErrorResponse,
-    OpenAiModelListResponse, OpenAiModelObject, PYTHON_TOOL_NAME, PromptPreset,
-    RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SendConversationMessageRequest,
-    Settings, SettingsPatch, StreamEvent, ToolCall, ToolDefinition, UpdateConversationRequest,
-    UpdateMcpServerRequest, UpdatePromptPresetRequest, WEB_SEARCH_TOOL_NAME, WebSource,
-    WeightDownloadState, WeightHealthResponse, WeightSource, WeightsFormat, WeightsResponse,
-    sse::decode_sse_data_line,
+    OpenAiModelListResponse, OpenAiModelObject, PYTHON_TOOL_NAME, PromptPreset, PythonRunRecord,
+    RegenerateReplyRequest, ResearchPhase, ResearchStatus, Role, SandboxRunStatus,
+    SendConversationMessageRequest, Settings, SettingsPatch, StreamEvent, ToolCall, ToolDefinition,
+    UpdateConversationRequest, UpdateMcpServerRequest, UpdatePromptPresetRequest,
+    WEB_SEARCH_TOOL_NAME, WebSource, WeightDownloadState, WeightHealthResponse, WeightSource,
+    WeightsFormat, WeightsResponse, sse::decode_sse_data_line,
 };
 use research::{ResearchClient, ResearchError, TransportFuture, TransportResponse, WebTransport};
 use sandbox::MontySandbox;
@@ -6920,4 +6920,207 @@ async fn conversations_search_endpoint_validates_ranks_highlights_and_syncs_muta
     let after_delete: ConversationSearchResponse =
         get_json!(api, "/api/conversations/search?q=Renamed_Archive_Plan");
     assert!(after_delete.results.is_empty());
+}
+
+#[tokio::test]
+async fn conversation_export_serves_markdown_html_print_headers_and_errors() {
+    let py = PythonRunRecord {
+        code: "print(21 * 2)".to_string(),
+        status: SandboxRunStatus::Completed,
+        stdout: "42\n".to_string(),
+        stderr: String::new(),
+        result: None,
+        duration_ms: 2,
+        truncated: false,
+    };
+    let storage = Arc::new(Storage::in_memory().await.unwrap());
+    let api = TestApi::spawn(ApiConfig::new().with_storage(Arc::clone(&storage))).await;
+
+    let created_resp = post_json_resp!(
+        api,
+        "/api/conversations",
+        &CreateConversationRequest {
+            title: Some("SQLite WAL Notes".to_string()),
+            ..Default::default()
+        }
+    );
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let conv: Conversation = created_resp.json().await.unwrap();
+
+    storage
+        .append_message(&conv.id, Role::User, "Compute 21 * 2", None, None)
+        .await
+        .unwrap();
+    storage
+        .append_message_with_sources(
+            &conv.id,
+            Role::Assistant,
+            &format!(
+                "<think>Verify arithmetic</think>\n{}\nThe answer is **42**.",
+                py.to_tag()
+            ),
+            Some("Qwen3.5 4B"),
+            Some("qwen3.5-4b"),
+            &[WebSource {
+                title: "SQLite Docs".to_string(),
+                url: "https://www.sqlite.org/wal.html".to_string(),
+                snippet: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+    // 1. Default GET /api/conversations/{id}/export serves Markdown with security/download headers.
+    let md_default = api
+        .get(&format!("/api/conversations/{}/export", conv.id))
+        .await;
+    assert_eq!(md_default.status(), StatusCode::OK);
+    assert_eq!(
+        md_default
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/markdown; charset=utf-8"
+    );
+    assert_eq!(
+        md_default
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "attachment; filename=\"sqlite-wal-notes.md\"; filename*=UTF-8''sqlite-wal-notes.md"
+    );
+    assert_eq!(
+        md_default
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        md_default
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    let md_body = md_default.text().await.unwrap();
+    assert!(md_body.starts_with("# SQLite WAL Notes\n\nUpdated: "));
+    assert!(md_body.contains("## User\n\nCompute 21 * 2"));
+    assert!(md_body.contains("## Assistant (Qwen3.5 4B)"));
+    assert!(md_body.contains("<summary>Thinking</summary>"));
+    assert!(md_body.contains("<summary>Python run</summary>"));
+    assert!(md_body.contains("The answer is **42**."));
+    assert!(md_body.contains("### Sources\n\n1. [SQLite Docs](https://www.sqlite.org/wal.html)"));
+
+    // 2. Explicit ?format=markdown matches the default response.
+    let md_explicit = api
+        .get(&format!(
+            "/api/conversations/{}/export?format=markdown",
+            conv.id
+        ))
+        .await;
+    assert_eq!(md_explicit.status(), StatusCode::OK);
+    assert_eq!(md_explicit.text().await.unwrap(), md_body);
+
+    // 3. ?format=html returns standalone HTML with collapsed disclosures and safe headers.
+    let html_resp = api
+        .get(&format!(
+            "/api/conversations/{}/export?format=html",
+            conv.id
+        ))
+        .await;
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "attachment; filename=\"sqlite-wal-notes.html\"; filename*=UTF-8''sqlite-wal-notes.html"
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    let html_body = html_resp.text().await.unwrap();
+    assert!(html_body.starts_with("<!DOCTYPE html>\n<html lang=\"en\">"));
+    assert!(html_body.contains("<details class=\"disclosure\">"));
+    assert!(html_body.contains("<strong>42</strong>"));
+
+    // 4. ?format=html&mode=print returns white-paper print-ready HTML with expanded disclosures.
+    let print_resp = api
+        .get(&format!(
+            "/api/conversations/{}/export?format=html&mode=print",
+            conv.id
+        ))
+        .await;
+    assert_eq!(print_resp.status(), StatusCode::OK);
+    let print_body = print_resp.text().await.unwrap();
+    assert!(print_body.starts_with("<!DOCTYPE html>\n<html lang=\"en\" data-print=\"true\">"));
+    assert!(print_body.contains("<details class=\"disclosure\" open>"));
+
+    // 5. Invalid format or mode parameters return 400 Bad Request.
+    for query in [
+        "format=json",
+        "format=pdf",
+        "format=txt",
+        "format=markdown&mode=print",
+        "format=html&mode=invalid",
+    ] {
+        assert_eq!(
+            api.get_status(&format!("/api/conversations/{}/export?{query}", conv.id))
+                .await,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for query `{query}`"
+        );
+    }
+
+    // 6. Missing and soft-deleted conversations return 404 Not Found.
+    assert_eq!(
+        api.get_status("/api/conversations/does-not-exist/export")
+            .await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.delete_status(&format!("/api/conversations/{}", conv.id))
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        api.get_status(&format!("/api/conversations/{}/export", conv.id))
+            .await,
+        StatusCode::NOT_FOUND
+    );
 }

@@ -227,3 +227,25 @@ test('parses mcp_call segments, hides partial tags, formats previews, and delive
   assert.deepEqual(tokens, ['Done.']);
   assert.deepEqual(toolStatuses, [{ server_name: 'Filesystem', tool_name: 'read_file' }]);
 });
+
+test('multi-segment reply parsing stays aligned with Rust ReplySegment edge cases', () => {
+  // Empty thinking hidden, unclosed thinking preserved, orphaned </think> split,
+  // and adjacent answer segments around malformed transport tags merged with blank line.
+  assert.deepEqual(parseReplySegments('<think>\n  \n</think>\nVisible answer').segments, [
+    { type: 'answer', text: 'Visible answer' }
+  ]);
+  assert.deepEqual(parseReplySegments('<think>Still reasoning</thi').segments, [
+    { type: 'thinking', text: 'Still reasoning', open: true }
+  ]);
+  assert.deepEqual(parseReplySegments('Plan first</think>\nFinal answer').segments, [
+    { type: 'thinking', text: 'Plan first', open: false },
+    { type: 'answer', text: 'Final answer' }
+  ]);
+  assert.deepEqual(
+    parseReplySegments('Intro\n<python_run>{bad json}</python_run>\n<mcp_call>{bad}</mcp_call>\nOutro').segments,
+    [{ type: 'answer', text: 'Intro\n\nOutro' }]
+  );
+  assert.deepEqual(parseReplySegments('Trailing<python_r').segments, [
+    { type: 'answer', text: 'Trailing' }
+  ]);
+});

@@ -250,6 +250,10 @@ impl ApiServer {
                     .delete(api::conversations::_id::delete::handle),
             )
             .route(
+                "/api/conversations/{id}/export",
+                get(api::conversations::_id::export::get::handle),
+            )
+            .route(
                 "/api/conversations/{id}/fork",
                 post(api::conversations::_id::fork::post::handle),
             )

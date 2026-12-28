@@ -2,31 +2,34 @@ use std::str::FromStr;
 
 use garde::Validate;
 use protocol::{
-    CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, CONVERSATION_SEARCH_DEFAULT_LIMIT,
-    CONVERSATION_SEARCH_MAX_LIMIT, CONVERSATION_SEARCH_MAX_QUERY_CHARS, ChatMessage, ChatRequest,
-    ContextUsage, Conversation, ConversationSearchHit, ConversationSearchMatchKind,
+    AttachmentKind, AttachmentSummary, CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN,
+    CONVERSATION_SEARCH_DEFAULT_LIMIT, CONVERSATION_SEARCH_MAX_LIMIT,
+    CONVERSATION_SEARCH_MAX_QUERY_CHARS, ChatMessage, ChatRequest, ContextUsage, Conversation,
+    ConversationExporter, ConversationSearchHit, ConversationSearchMatchKind,
     ConversationSearchResponse, ConversationSummary, CreateConversationRequest,
     CreateMcpServerRequest, CreatePromptPresetRequest, DEFAULT_CONTEXT_LENGTH,
     DEFAULT_CONVERSATION_TITLE, DEFAULT_ENABLE_THINKING, DEFAULT_ENABLE_WEB_SEARCH,
     DEFAULT_MAX_OUTPUT_TOKENS, DownloadHubVisionRequest, DownloadHubWeightRequest,
-    EditConversationMessageRequest, EngineStatus, ForkConversationRequest, GenerationParams,
-    HealthResponse, HostMemory, HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard,
-    HubWeightFilesResponse, HubWeightRepo, HubWeightSearchResponse, HubWeightSort,
-    HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX, IDLE_UNLOAD_MINUTES_MIN, InferenceEvent,
-    InferenceImage, InferenceMessage, KvCacheQuant, LinkLocalWeightRequest, LinkedLocalWeight,
-    MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN, MCP_CALL_CLOSE_TAG, MCP_CALL_OPEN_TAG,
-    MCP_DEFAULT_TIMEOUT_SECS, MCP_MAX_ARG_BYTES, MCP_MAX_ARGS, MCP_MAX_COMMAND_BYTES,
-    MCP_MAX_ENV_VALUE_BYTES, MCP_MAX_ENV_VARS, MCP_MAX_TIMEOUT_SECS, MCP_MIN_TIMEOUT_SECS,
-    MCP_SERVER_NAME_MAX_CHARS, McpCallRecord, McpCallStatus, McpEnvPatch, McpServerStatus,
-    McpServerView, McpToolInfo, MemoryFit, MemoryFitLevel, MemoryKind, OPENAI_MAX_STOP_SEQUENCES,
-    OpenAiAssistantMessage, OpenAiChatChoice, OpenAiChatChunkChoice, OpenAiChatCompletionChunk,
+    EditConversationMessageRequest, EngineStatus, ExportConversationQuery, ExportFormat,
+    ExportMode, ForkConversationRequest, GenerationParams, HealthResponse, HostMemory,
+    HubAuxiliaryFile, HubAuxiliaryRole, HubWeightCard, HubWeightFilesResponse, HubWeightRepo,
+    HubWeightSearchResponse, HubWeightSort, HubWeightVariant, IDLE_UNLOAD_MINUTES_MAX,
+    IDLE_UNLOAD_MINUTES_MIN, InferenceEvent, InferenceImage, InferenceMessage, KvCacheQuant,
+    LinkLocalWeightRequest, LinkedLocalWeight, MAX_OUTPUT_TOKENS_MAX, MAX_OUTPUT_TOKENS_MIN,
+    MCP_CALL_CLOSE_TAG, MCP_CALL_OPEN_TAG, MCP_DEFAULT_TIMEOUT_SECS, MCP_MAX_ARG_BYTES,
+    MCP_MAX_ARGS, MCP_MAX_COMMAND_BYTES, MCP_MAX_ENV_VALUE_BYTES, MCP_MAX_ENV_VARS,
+    MCP_MAX_TIMEOUT_SECS, MCP_MIN_TIMEOUT_SECS, MCP_SERVER_NAME_MAX_CHARS, McpCallRecord,
+    McpCallStatus, McpEnvPatch, McpServerStatus, McpServerView, McpToolInfo, MemoryFit,
+    MemoryFitLevel, MemoryKind, OPENAI_MAX_STOP_SEQUENCES, OpenAiAssistantMessage,
+    OpenAiChatChoice, OpenAiChatChunkChoice, OpenAiChatCompletionChunk,
     OpenAiChatCompletionRequest, OpenAiChatCompletionResponse, OpenAiChatDelta, OpenAiChatMessage,
     OpenAiChatRole, OpenAiContentPart, OpenAiErrorResponse, OpenAiFunctionCall,
     OpenAiFunctionCallDelta, OpenAiMessageContent, OpenAiModelListResponse, OpenAiModelObject,
     OpenAiStop, OpenAiStreamOptions, OpenAiTool, OpenAiToolCall, OpenAiToolCallDelta,
     OpenAiToolChoice, OpenAiToolFunction, OpenAiUsage, PROMPT_PRESET_NAME_MAX_CHARS,
-    PYTHON_TOOL_NAME, ParsedMessage, PromptPreset, RegenerateReplyRequest, ResearchPhase,
-    ResearchStatus, Role, SearchConversationsQuery, SearchTextSpan, SendConversationMessageRequest,
+    PYTHON_RUN_CLOSE_TAG, PYTHON_RUN_OPEN_TAG, PYTHON_TOOL_NAME, ParsedMessage, PromptPreset,
+    PythonRunRecord, RegenerateReplyRequest, ReplySegment, ResearchPhase, ResearchStatus, Role,
+    SandboxRunStatus, SearchConversationsQuery, SearchTextSpan, SendConversationMessageRequest,
     Settings, SettingsPatch, StoredMessage, StreamEvent, TEMPERATURE_MAX, TEMPERATURE_MIN,
     THINK_CLOSE_TAG, THINK_OPEN_TAG, TOOL_CALL_CLOSE_TAG, TOOL_CALL_OPEN_TAG, TOP_P_MAX, TOP_P_MIN,
     ToolActivityStatus, ToolCall, ToolDefinition, UpdateConversationRequest,
@@ -2379,4 +2382,533 @@ fn conversation_search_dtos_validate_and_round_trip_json() {
         serde_json::from_str::<ConversationSearchResponse>(&encoded).unwrap(),
         response
     );
+}
+
+#[test]
+fn export_format_mode_and_query_validation() {
+    assert_eq!(ExportFormat::default(), ExportFormat::Markdown);
+    assert_eq!(ExportFormat::Markdown.as_str(), "markdown");
+    assert_eq!(ExportFormat::Markdown.extension(), "md");
+    assert_eq!(
+        ExportFormat::Markdown.content_type(),
+        "text/markdown; charset=utf-8"
+    );
+    assert_eq!(ExportFormat::Html.as_str(), "html");
+    assert_eq!(ExportFormat::Html.extension(), "html");
+    assert_eq!(
+        ExportFormat::Html.content_type(),
+        "text/html; charset=utf-8"
+    );
+
+    assert_eq!(
+        ExportFormat::from_str("markdown").unwrap(),
+        ExportFormat::Markdown
+    );
+    assert_eq!(ExportFormat::from_str("HTML").unwrap(), ExportFormat::Html);
+    for invalid in ["", "json", "pdf", "txt", "plain"] {
+        assert!(
+            ExportFormat::from_str(invalid).is_err(),
+            "expected invalid format `{invalid}`"
+        );
+    }
+
+    assert_eq!(ExportMode::default(), ExportMode::Standard);
+    assert_eq!(
+        ExportMode::from_str("standard").unwrap(),
+        ExportMode::Standard
+    );
+    assert_eq!(ExportMode::from_str("PRINT").unwrap(), ExportMode::Print);
+    assert!(ExportMode::from_str("bogus").is_err());
+
+    assert!(ExportConversationQuery::default().validate().is_ok());
+    assert!(
+        ExportConversationQuery {
+            format: ExportFormat::Html,
+            mode: ExportMode::Print,
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        ExportConversationQuery {
+            format: ExportFormat::Markdown,
+            mode: ExportMode::Print,
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn reply_segment_parses_multistep_thinking_python_mcp_and_edge_cases() {
+    let py = PythonRunRecord {
+        code: "print(2 ** 16)".to_string(),
+        status: SandboxRunStatus::Completed,
+        stdout: "65536\n".to_string(),
+        stderr: String::new(),
+        result: None,
+        duration_ms: 2,
+        truncated: false,
+    };
+    let mcp = McpCallRecord {
+        server_name: "Filesystem".to_string(),
+        tool_name: "read_file".to_string(),
+        arguments_json: r#"{"path":"notes.md"}"#.to_string(),
+        status: McpCallStatus::Completed,
+        output: "Hello from file".to_string(),
+        duration_ms: 12,
+        truncated: false,
+    };
+
+    // Multi-step thinking, Python run, MCP call, and answer preserve chronological order.
+    let raw = format!(
+        "{THINK_OPEN_TAG}Compute power{THINK_CLOSE_TAG}\n{}\n{}\n{THINK_OPEN_TAG}Verify{THINK_CLOSE_TAG}\nResult is **65536**.",
+        py.to_tag(),
+        mcp.to_tag()
+    );
+    assert_eq!(
+        ReplySegment::parse_all(&raw),
+        vec![
+            ReplySegment::Thinking("Compute power".to_string()),
+            ReplySegment::PythonRun(py.clone()),
+            ReplySegment::McpCall(mcp.clone()),
+            ReplySegment::Thinking("Verify".to_string()),
+            ReplySegment::Answer("Result is **65536**.".to_string()),
+        ]
+    );
+
+    // Empty thinking blocks stay hidden.
+    assert_eq!(
+        ReplySegment::parse_all("<think>\n  \n</think>\nVisible answer"),
+        vec![ReplySegment::Answer("Visible answer".to_string())]
+    );
+
+    // Unclosed thinking exports its body while stripping partial closing tag fragments.
+    assert_eq!(
+        ReplySegment::parse_all("<think>Still reasoning</thi"),
+        vec![ReplySegment::Thinking("Still reasoning".to_string())]
+    );
+
+    // Orphaned leading </think> separates thought from visible answer.
+    assert_eq!(
+        ReplySegment::parse_all("Plan first</think>\nFinal answer"),
+        vec![
+            ReplySegment::Thinking("Plan first".to_string()),
+            ReplySegment::Answer("Final answer".to_string()),
+        ]
+    );
+
+    // Malformed and incomplete Python/MCP transport tags are dropped without leaking raw markup.
+    assert_eq!(
+        ReplySegment::parse_all(&format!(
+            "Intro\n{PYTHON_RUN_OPEN_TAG}{{bad json}}{PYTHON_RUN_CLOSE_TAG}\n{MCP_CALL_OPEN_TAG}{{bad}}{MCP_CALL_CLOSE_TAG}\nOutro"
+        )),
+        vec![ReplySegment::Answer("Intro\n\nOutro".to_string())]
+    );
+    assert_eq!(
+        ReplySegment::parse_all(&format!(
+            "Partial answer{PYTHON_RUN_OPEN_TAG}{{\"code\":\"1+1\""
+        )),
+        vec![ReplySegment::Answer("Partial answer".to_string())]
+    );
+    assert_eq!(
+        ReplySegment::parse_all("Trailing<python_r"),
+        vec![ReplySegment::Answer("Trailing".to_string())]
+    );
+}
+
+#[test]
+fn markdown_export_formats_turns_thinking_python_mcp_attachments_and_sources() {
+    let py_ok = PythonRunRecord {
+        code: "text = '''```fence```'''\nprint('line1')".to_string(),
+        status: SandboxRunStatus::Completed,
+        stdout: "line1\n".to_string(),
+        stderr: String::new(),
+        result: Some("42".to_string()),
+        duration_ms: 4,
+        truncated: false,
+    };
+    let py_dup_result = PythonRunRecord {
+        code: "print('same')".to_string(),
+        status: SandboxRunStatus::Completed,
+        stdout: "same\n".to_string(),
+        stderr: String::new(),
+        result: Some("same".to_string()),
+        duration_ms: 1,
+        truncated: false,
+    };
+    let py_failed = PythonRunRecord {
+        code: "1 / 0".to_string(),
+        status: SandboxRunStatus::Failed,
+        stdout: String::new(),
+        stderr: "ZeroDivisionError: division by zero".to_string(),
+        result: None,
+        duration_ms: 1,
+        truncated: false,
+    };
+    let py_timeout = PythonRunRecord {
+        code: "while True: pass".to_string(),
+        status: SandboxRunStatus::TimedOut,
+        stdout: String::new(),
+        stderr: String::new(),
+        result: None,
+        duration_ms: 5000,
+        truncated: false,
+    };
+    let py_limit = PythonRunRecord {
+        code: "print('x' * 99999)".to_string(),
+        status: SandboxRunStatus::LimitExceeded,
+        stdout: "xxxx".to_string(),
+        stderr: String::new(),
+        result: None,
+        duration_ms: 10,
+        truncated: true,
+    };
+    let mcp_call = McpCallRecord {
+        server_name: "Docs".to_string(),
+        tool_name: "lookup".to_string(),
+        arguments_json: r#"{"topic":"wal"}"#.to_string(),
+        status: McpCallStatus::Completed,
+        output: "WAL keeps readers unblocked.".to_string(),
+        duration_ms: 8,
+        truncated: false,
+    };
+
+    // 2024-02-29 14:35:00 UTC in milliseconds (leap day).
+    let leap_day_ms: i64 = 1_709_217_300_000;
+    let conv = Conversation {
+        id: "c-exp".to_string(),
+        title: "  SQLite\nWAL Guide  ".to_string(),
+        weight_id: Some("w1".to_string()),
+        prompt_preset_id: None,
+        system_prompt: None,
+        created_at: leap_day_ms,
+        updated_at: leap_day_ms,
+        messages: vec![
+            StoredMessage {
+                id: 1,
+                role: Role::User,
+                content: "Check this budget and explain WAL.".to_string(),
+                weights_name: None,
+                sources: Vec::new(),
+                attachments: vec![AttachmentSummary {
+                    id: "att-1".to_string(),
+                    filename: "budget.csv".to_string(),
+                    kind: AttachmentKind::Csv,
+                    media_type: "text/csv".to_string(),
+                    size_bytes: 2048,
+                    extracted_chars: 120,
+                    page_count: None,
+                    image_width: None,
+                    image_height: None,
+                    truncated: false,
+                    created_at: leap_day_ms,
+                }],
+                created_at: leap_day_ms,
+            },
+            StoredMessage {
+                id: 2,
+                role: Role::Assistant,
+                content: format!(
+                    "<think>Watch for </details> and </DETAILS> inside thoughts.</think>\n{}\n{}\n{}\n{}\n{}\n{}\nHere is the **answer**.",
+                    py_ok.to_tag(),
+                    py_dup_result.to_tag(),
+                    py_failed.to_tag(),
+                    py_timeout.to_tag(),
+                    py_limit.to_tag(),
+                    mcp_call.to_tag(),
+                ),
+                weights_name: Some("Qwen3.5 4B".to_string()),
+                sources: vec![
+                    WebSource {
+                        title: "Rust [Official]".to_string(),
+                        url: "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+                            .to_string(),
+                        snippet: None,
+                    },
+                    WebSource {
+                        title: "Unsafe".to_string(),
+                        url: "javascript:alert(1)".to_string(),
+                        snippet: None,
+                    },
+                ],
+                attachments: Vec::new(),
+                created_at: leap_day_ms,
+            },
+            StoredMessage {
+                id: 3,
+                role: Role::Assistant,
+                content: "Plain follow-up.".to_string(),
+                weights_name: Some("   ".to_string()),
+                sources: Vec::new(),
+                attachments: Vec::new(),
+                created_at: leap_day_ms,
+            },
+        ],
+    };
+
+    let exported =
+        ConversationExporter::export(&conv, ExportFormat::Markdown, ExportMode::Standard);
+    assert_eq!(exported.content_type, "text/markdown; charset=utf-8");
+    assert_eq!(exported.filename, "sqlite-wal-guide.md");
+    assert!(exported.body.ends_with('\n'));
+    assert!(
+        exported
+            .body
+            .starts_with("# SQLite WAL Guide\n\nUpdated: 2024-02-29 14:35 UTC\n")
+    );
+    assert!(
+        exported
+            .body
+            .contains("\n---\n\n## User\n\n**Attachments:** budget.csv")
+    );
+    assert!(exported.body.contains("## Assistant (Qwen3.5 4B)"));
+    assert!(
+        exported
+            .body
+            .contains("\n---\n\n## Assistant\n\nPlain follow-up.")
+    );
+    // Escaped closing details tags prevent premature closure.
+    assert!(exported.body.contains("&lt;/details>"));
+    assert!(exported.body.contains("&lt;/DETAILS>"));
+    // Dynamic 4-backtick fence wraps code containing triple backticks.
+    assert!(
+        exported
+            .body
+            .contains("````python\ntext = '''```fence```'''")
+    );
+    // Non-duplicate result is appended; duplicate stdout/result appears once.
+    assert!(exported.body.contains("line1\n42"));
+    assert!(!exported.body.contains("same\nsame"));
+    // Non-completed Python runs include status suffixes, separate Error block, and truncation note.
+    assert!(
+        exported
+            .body
+            .contains("<summary>Python run (failed)</summary>")
+    );
+    assert!(
+        exported
+            .body
+            .contains("**Error**\n\n```\nZeroDivisionError: division by zero\n```")
+    );
+    assert!(
+        exported
+            .body
+            .contains("<summary>Python run (timed out)</summary>")
+    );
+    assert!(exported.body.contains("_Execution timed out._"));
+    assert!(
+        exported
+            .body
+            .contains("<summary>Python run (limit exceeded)</summary>")
+    );
+    assert!(exported.body.contains("_Output truncated._"));
+    // MCP call formatted inside a details disclosure.
+    assert!(
+        exported
+            .body
+            .contains("<summary>MCP: Docs · lookup</summary>")
+    );
+    assert!(exported.body.contains("WAL keeps readers unblocked."));
+    // Sources escape brackets, encode parentheses, and drop non-http(s) URLs.
+    assert!(exported.body.contains(
+        "### Sources\n\n1. [Rust \\[Official\\]](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)"
+    ));
+    assert!(!exported.body.contains("javascript:alert(1)"));
+
+    // Empty conversation with blank title falls back to "New chat" and epoch UTC date.
+    let empty = Conversation {
+        id: "c-empty".to_string(),
+        title: "   ".to_string(),
+        weight_id: None,
+        prompt_preset_id: None,
+        system_prompt: None,
+        created_at: 0,
+        updated_at: 0,
+        messages: Vec::new(),
+    };
+    let empty_md =
+        ConversationExporter::export(&empty, ExportFormat::Markdown, ExportMode::Standard);
+    assert_eq!(
+        empty_md.body,
+        "# New chat\n\nUpdated: 1970-01-01 00:00 UTC\n"
+    );
+    assert_eq!(empty_md.filename, "conversation.md");
+}
+
+#[test]
+fn html_export_renders_standalone_document_escapes_xss_and_supports_print_mode() {
+    let py = PythonRunRecord {
+        code: "print('<script>alert(2)</script>')".to_string(),
+        status: SandboxRunStatus::Completed,
+        stdout: "<img src=x onerror=alert(3)>".to_string(),
+        stderr: String::new(),
+        result: None,
+        duration_ms: 2,
+        truncated: false,
+    };
+    let conv = Conversation {
+        id: "c-xss".to_string(),
+        title: "Security <script>alert(1)</script>".to_string(),
+        weight_id: None,
+        prompt_preset_id: None,
+        system_prompt: None,
+        created_at: 1_709_217_300_000,
+        updated_at: 1_709_217_300_000,
+        messages: vec![
+            StoredMessage {
+                id: 1,
+                role: Role::User,
+                content: "Check <img src=x onerror=alert(1)> \"quote\"".to_string(),
+                weights_name: None,
+                sources: Vec::new(),
+                attachments: Vec::new(),
+                created_at: 1_709_217_300_000,
+            },
+            StoredMessage {
+                id: 2,
+                role: Role::Assistant,
+                content: format!(
+                    "<think><b>bold</b></think>\n{}\n### Summary\n\nUse `code`, **bold**, *italic*, ~~old~~, [safe](https://example.com/a?x=1&y=2), and [bad](javascript:alert(9)).\n\n| Col | Val |\n| --- | --- |\n| A | 1 |\n\n> Quoted line\n\n- Item one\n- Item two\n\n```rust\nlet x = \"<tag>\";\n```",
+                    py.to_tag()
+                ),
+                weights_name: Some("Model <1>".to_string()),
+                sources: vec![
+                    WebSource {
+                        title: "Example <Doc>".to_string(),
+                        url: "https://example.com/doc".to_string(),
+                        snippet: None,
+                    },
+                    WebSource {
+                        title: "Bad Link".to_string(),
+                        url: "javascript:alert(4)".to_string(),
+                        snippet: None,
+                    },
+                ],
+                attachments: Vec::new(),
+                created_at: 1_709_217_300_000,
+            },
+        ],
+    };
+
+    let standard = ConversationExporter::export(&conv, ExportFormat::Html, ExportMode::Standard);
+    assert_eq!(standard.content_type, "text/html; charset=utf-8");
+    assert!(
+        standard
+            .body
+            .starts_with("<!DOCTYPE html>\n<html lang=\"en\">")
+    );
+    assert!(standard.body.contains("<meta charset=\"utf-8\">"));
+    assert!(standard.body.contains("prefers-color-scheme: dark"));
+    assert!(standard.body.contains("@media print"));
+    // Zero raw HTML/script/javascript href injection.
+    assert!(!standard.body.contains("<script>"));
+    assert!(!standard.body.contains("<img src=x"));
+    assert!(!standard.body.contains("href=\"javascript:"));
+    assert!(
+        standard
+            .body
+            .contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    );
+    assert!(standard.body.contains("&lt;img src=x onerror=alert(1)&gt;"));
+    // Rendered Markdown elements and safe links.
+    assert!(standard.body.contains("<strong>bold</strong>"));
+    assert!(standard.body.contains("<em>italic</em>"));
+    assert!(standard.body.contains("<del>old</del>"));
+    assert!(standard.body.contains("<code>code</code>"));
+    assert!(standard.body.contains("<table>"));
+    assert!(standard.body.contains("<blockquote>"));
+    assert!(standard.body.contains("<ul>"));
+    assert!(
+        standard
+            .body
+            .contains("href=\"https://example.com/a?x=1&amp;y=2\"")
+    );
+    assert!(standard.body.contains("href=\"https://example.com/doc\""));
+    assert!(standard.body.contains("source-url"));
+    // Standard HTML keeps disclosures collapsed by default.
+    assert!(standard.body.contains("<details class=\"disclosure\">"));
+    assert!(
+        !standard
+            .body
+            .contains("<details class=\"disclosure\" open>")
+    );
+
+    // Print mode sets data-print="true" and expands disclosures for print/PDF engines.
+    let print = ConversationExporter::export(&conv, ExportFormat::Html, ExportMode::Print);
+    assert!(
+        print
+            .body
+            .starts_with("<!DOCTYPE html>\n<html lang=\"en\" data-print=\"true\">")
+    );
+    assert!(print.body.contains("<details class=\"disclosure\" open>"));
+    assert!(!print.body.contains("<script>"));
+}
+
+#[test]
+fn export_filename_sanitizes_unicode_traversal_reserved_names_and_length() {
+    let make = |title: &str, format: ExportFormat| {
+        let conv = Conversation {
+            id: "c1".to_string(),
+            title: title.to_string(),
+            weight_id: None,
+            prompt_preset_id: None,
+            system_prompt: None,
+            created_at: 0,
+            updated_at: 0,
+            messages: Vec::new(),
+        };
+        ConversationExporter::export(&conv, format, ExportMode::Standard)
+    };
+
+    let ascii = make("SQLite WAL mode", ExportFormat::Markdown);
+    assert_eq!(ascii.filename, "sqlite-wal-mode.md");
+    assert_eq!(
+        ascii.content_disposition,
+        "attachment; filename=\"sqlite-wal-mode.md\"; filename*=UTF-8''sqlite-wal-mode.md"
+    );
+
+    let html = make("SQLite WAL mode", ExportFormat::Html);
+    assert_eq!(html.filename, "sqlite-wal-mode.html");
+    assert_eq!(
+        html.content_disposition,
+        "attachment; filename=\"sqlite-wal-mode.html\"; filename*=UTF-8''sqlite-wal-mode.html"
+    );
+
+    // Path traversal, leading dots, and header-injection control characters are stripped.
+    let traversal = make("../../.secret\r\nSet-Cookie: bad", ExportFormat::Markdown);
+    assert!(!traversal.filename.contains('/'));
+    assert!(!traversal.filename.contains('\\'));
+    assert!(!traversal.filename.starts_with('.'));
+    assert!(!traversal.content_disposition.contains('\r'));
+    assert!(!traversal.content_disposition.contains('\n'));
+    assert_eq!(traversal.filename, "secret-set-cookie-bad.md");
+
+    // Windows reserved device names fall back to "conversation".
+    for reserved in ["CON", "prn", "Aux", "nul", "COM1", "com9", "LPT1", "lpt9"] {
+        let out = make(reserved, ExportFormat::Markdown);
+        assert_eq!(out.filename, "conversation.md", "reserved `{reserved}`");
+    }
+
+    // Long titles cap the stem to at most 64 characters without a trailing dash.
+    let long = make(&"abcdefghij-".repeat(12), ExportFormat::Markdown);
+    let stem = long.filename.strip_suffix(".md").unwrap();
+    assert!(stem.len() <= 64);
+    assert!(!stem.ends_with('-'));
+
+    // Unicode titles provide an ASCII fallback in `filename` and RFC 5987 UTF-8 in `filename*`.
+    let jp = make("東京旅行ガイド", ExportFormat::Markdown);
+    assert!(
+        jp.content_disposition
+            .contains("filename=\"conversation.md\"")
+    );
+    assert!(
+        jp.content_disposition
+            .contains("filename*=UTF-8''%E6%9D%B1")
+    );
+    assert_eq!(jp.filename, "東京旅行ガイド.md");
+
+    // Punctuation-only titles fall back to "conversation".
+    let punct = make("   ...///...   ", ExportFormat::Html);
+    assert_eq!(punct.filename, "conversation.html");
 }

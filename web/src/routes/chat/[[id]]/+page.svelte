@@ -50,6 +50,7 @@
   import { act, catalog, pending as weightPending, unloadActive } from '$lib/weights/monitor';
   import { bytes } from '$lib/weights/format.js';
   import type { Variant } from '$lib/weights/types';
+  import ExportPreview from '$lib/chat/ExportPreview.svelte';
   import Reply from '$lib/chat/Reply.svelte';
 
   type Summary = { id: string; title: string; updated_at: number };
@@ -59,6 +60,7 @@
     id?: number;
     role: 'user' | 'assistant';
     content: string;
+    weights_name?: string | null;
     sources?: WebSource[];
     attachments?: AttachmentSummary[];
     hitOutputLimit?: boolean;
@@ -148,6 +150,9 @@
   let lightboxImage = $state<AttachmentSummary | null>(null);
   let lightboxCloseBtn = $state<HTMLButtonElement>();
   let lightboxReturnFocus: HTMLElement | null = null;
+  let exportOpen = $state(false);
+  let exportReturnFocus: HTMLElement | null = null;
+  let activeUpdatedAt = $state(0);
 
   let prompt = $state<HTMLTextAreaElement>();
   let customPromptInput = $state<HTMLTextAreaElement>();
@@ -173,6 +178,10 @@
 
   let canChangeConversation = $derived(phase === 'idle' || phase === 'streaming');
   let activeTitle = $derived(rows.find(row => row.id === id)?.title ?? 'New chat');
+  let canShowExport = $derived(Boolean(id) && messages.length > 0);
+  let exportDisabled = $derived(
+    phase === 'preparing' || phase === 'streaming' || phase === 'saving' || phase === 'loading'
+  );
   let normalizedFilter = $derived(normalizeSearchQuery(filter));
   let searching = $derived(normalizedFilter.length > 0);
   let searchHits = $derived.by(() => {
@@ -308,6 +317,8 @@
     const list = await json<Summary[]>('/api/conversations', { signal });
     if (!signal.aborted) {
       rows = list;
+      const current = list.find(row => row.id === id);
+      if (current) activeUpdatedAt = current.updated_at;
       if (list.length === 0 && filter) {
         filter = '';
         resetSearch();
@@ -487,6 +498,8 @@
     editPreviewId = null;
     lightboxImage = null;
     lightboxReturnFocus = null;
+    exportOpen = false;
+    exportReturnFocus = null;
     threadOpenPreviews = {};
     loadingPreviews = {};
     dragDepth = 0;
@@ -494,6 +507,7 @@
     promptMenuOpen = false;
     toolsMenuOpen = false;
     customPromptOpen = false;
+    exportOpen = false;
     editingIndex = null;
     editDraft = '';
   }
@@ -558,11 +572,13 @@
       id = key;
       if (detail) {
         messages = detail.messages;
+        activeUpdatedAt = detail.updated_at;
         promptPresetId = detail.prompt_preset_id ?? null;
         customSystemPrompt = detail.system_prompt ?? null;
         if (!requested) replaceState('/chat/' + encodeURIComponent(key), {});
         if (requested || settings.active_conversation_id !== key) await select(key, signal, 'navigate');
       } else {
+        activeUpdatedAt = 0;
         if (retryDestination === undefined || key !== retryDestination) {
           promptPresetId = null;
           customSystemPrompt = null;
@@ -737,6 +753,7 @@
     promptMenuOpen = false;
     toolsMenuOpen = false;
     customPromptOpen = false;
+    exportOpen = false;
     editingIndex = null;
     editDraft = '';
     try {
@@ -777,6 +794,25 @@
     const returnTo = lightboxReturnFocus;
     lightboxImage = null;
     lightboxReturnFocus = null;
+    if (returnTo && returnTo.isConnected) returnTo.focus();
+  }
+
+  /** Open the Option 1 rendered export dialog for the active saved conversation. */
+  function openExport(trigger?: HTMLElement | null) {
+    if (!canShowExport || exportDisabled) return;
+    exportReturnFocus = trigger ?? (document.activeElement as HTMLElement | null);
+    weightsMenuOpen = false;
+    promptMenuOpen = false;
+    toolsMenuOpen = false;
+    customPromptOpen = false;
+    exportOpen = true;
+  }
+
+  /** Close the export dialog and restore focus to its trigger control. */
+  function closeExport() {
+    const returnTo = exportReturnFocus;
+    exportOpen = false;
+    exportReturnFocus = null;
     if (returnTo && returnTo.isConnected) returnTo.focus();
   }
 
@@ -1001,6 +1037,7 @@
     error = '';
     promptMenuOpen = false;
     customPromptOpen = false;
+    exportOpen = false;
     editingIndex = null;
     editDraft = '';
     try {
@@ -1264,8 +1301,10 @@
       }
       for (let idx = start; idx < messages.length; idx++) {
         messages[idx].id = detail.messages[idx].id;
+        messages[idx].weights_name = detail.messages[idx].weights_name;
         messages[idx].attachments = detail.messages[idx].attachments;
       }
+      activeUpdatedAt = detail.updated_at;
     } catch {
       // Leave ids unset when syncing fails so later actions stay safely gated or fall back cleanly.
     }
@@ -1301,6 +1340,7 @@
     promptMenuOpen = false;
     toolsMenuOpen = false;
     customPromptOpen = false;
+    exportOpen = false;
     editingIndex = null;
     editDraft = '';
     try {
@@ -1404,6 +1444,7 @@
     promptMenuOpen = false;
     toolsMenuOpen = false;
     customPromptOpen = false;
+    exportOpen = false;
     editingIndex = null;
     editDraft = '';
     try {
@@ -1567,10 +1608,13 @@
     }
   }
 
-  /** Close open lightbox, popovers, or inline edit on Escape without blocking other keys. */
+  /** Close open export dialog, lightbox, popovers, or inline edit on Escape without blocking other keys. */
   function handleWindowKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
-    if (lightboxImage) {
+    if (exportOpen) {
+      event.preventDefault();
+      closeExport();
+    } else if (lightboxImage) {
       event.preventDefault();
       closeLightbox();
     } else if (toolsMenuOpen) {
@@ -1775,17 +1819,38 @@
   {/if}
 {/snippet}
 
+{#snippet exportIcon()}
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M8 2.5v7.5M5 5.5 8 2.5l3 3" />
+    <path d="M3 10.5v2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-2" />
+  </svg>
+{/snippet}
+
 {#snippet mobileAction()}
-  <button
-    class="mobile-new"
-    aria-label="New chat"
-    disabled={phase === 'saving' || phase === 'preparing' || phase === 'loading'}
-    onclick={() => change('new')}
-  >
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-      <line x1="8" y1="3" x2="8" y2="13" /><line x1="3" y1="8" x2="13" y2="8" />
-    </svg>
-  </button>
+  <div class="mobile-actions">
+    {#if canShowExport}
+      <button
+        type="button"
+        class="mobile-export"
+        aria-label="Export conversation"
+        title="Export"
+        disabled={exportDisabled}
+        onclick={e => openExport(e.currentTarget)}
+      >
+        {@render exportIcon()}
+      </button>
+    {/if}
+    <button
+      class="mobile-new"
+      aria-label="New chat"
+      disabled={phase === 'saving' || phase === 'preparing' || phase === 'loading'}
+      onclick={() => change('new')}
+    >
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <line x1="8" y1="3" x2="8" y2="13" /><line x1="3" y1="8" x2="13" y2="8" />
+      </svg>
+    </button>
+  </div>
 {/snippet}
 
 {#snippet rowActions(rowId: string, rowTitle: string)}
@@ -2353,6 +2418,19 @@
   {:else}
     <div class="thread" bind:this={thread} onscroll={handleThreadScroll}>
       <div class="column">
+        {#if canShowExport}
+          <div class="thread-tools">
+            <button
+              type="button"
+              class="export-trigger"
+              disabled={exportDisabled}
+              onclick={e => openExport(e.currentTarget)}
+            >
+              {@render exportIcon()}
+              Export
+            </button>
+          </div>
+        {/if}
         {#if phase === 'loading'}<div role="status">Loading...</div>{/if}
         {#if healthError}<div role="alert">{healthError}</div>{/if}
         {#if error}<div role="alert">{error}</div>{/if}
@@ -2546,6 +2624,15 @@
   {/if}
 </section>
 
+<ExportPreview
+  open={exportOpen}
+  conversationId={id}
+  title={activeTitle}
+  updatedAt={activeUpdatedAt || (rows.find(row => row.id === id)?.updated_at ?? 0)}
+  {messages}
+  onClose={closeExport}
+/>
+
 {#if lightboxImage}
   <div
     class="lightbox-backdrop"
@@ -2620,9 +2707,28 @@
     gap: 8px;
     flex: none;
   }
+  .mobile-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .mobile-export {
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: transparent;
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mobile-export:hover:enabled { background: var(--elevated); color: var(--text); }
+  .mobile-export:disabled { opacity: 0.45; cursor: default; }
   .mobile-new {
-    width: 32px;
-    height: 32px;
+    min-width: 36px;
+    min-height: 36px;
     padding: 0;
     border: 0;
     border-radius: var(--control-radius);
@@ -2873,6 +2979,36 @@
   .thread { flex: 1; min-height: 0; overflow: auto; padding: 28px 28px 20px; }
   .column { max-width: 740px; margin: 0 auto; width: 100%; }
   .thread .column { display: flex; align-items: flex-start; flex-direction: column; gap: 24px; }
+  .thread-tools {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    margin-top: -12px;
+    margin-bottom: -12px;
+  }
+  .export-trigger {
+    min-height: 36px;
+    padding: 0 11px;
+    border: 0;
+    border-radius: var(--control-radius);
+    background: transparent;
+    color: var(--muted);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .export-trigger:hover:enabled {
+    background: var(--elevated);
+    color: var(--text);
+  }
+  .export-trigger:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
   .open, .retry {
     display: inline-flex;
     align-items: center;
@@ -3713,6 +3849,7 @@
   }
 
   @media (width < 760px) {
+    .thread-tools { display: none; }
     .centered-stage { padding: 14px; }
     .thread { padding: 12px 14px 14px; }
     .thread .column { gap: 18px; }

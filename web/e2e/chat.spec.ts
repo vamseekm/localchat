@@ -1075,3 +1075,342 @@ test('Fork disables while streaming, retries idempotently after error, and fits 
     release.resolve();
   }
 });
+
+test('Export dialog renders Markdown, PDF, and HTML tabs with copy, download, print, guards, and narrow sheet', async ({ page }) => {
+  const pyRecord = {
+    code: 'print(21 * 2)',
+    status: 'completed',
+    stdout: '42\n',
+    stderr: '',
+    result: null,
+    duration_ms: 2,
+    truncated: false
+  };
+  const updatedAt = 1709217300000;
+  const fullChat = {
+    id: 'exp-1',
+    title: 'SQLite WAL Guide',
+    updated_at: updatedAt,
+    messages: [
+      { id: 1, role: 'user', content: 'Explain WAL mode and verify 21 * 2.' },
+      {
+        id: 2,
+        role: 'assistant',
+        weights_name: 'Qwen3.5 4B',
+        content: `<think>Double check WAL concurrency and multiply.</think>\n<python_run>${JSON.stringify(pyRecord)}</python_run>\nWAL allows **concurrent reads** and \`21 * 2 = 42\`.`,
+        sources: [{ title: 'SQLite WAL Docs', url: 'https://www.sqlite.org/wal.html' }]
+      }
+    ]
+  };
+  const emptyChat = {
+    id: 'exp-empty',
+    title: 'Empty chat',
+    updated_at: updatedAt - 1000,
+    messages: [] as unknown[]
+  };
+  const mdBody = [
+    '# SQLite WAL Guide',
+    '',
+    'Updated: 2024-02-29 14:35 UTC',
+    '',
+    '---',
+    '',
+    '## User',
+    '',
+    'Explain WAL mode and verify 21 * 2.',
+    '',
+    '---',
+    '',
+    '## Assistant (Qwen3.5 4B)',
+    '',
+    '<details>',
+    '<summary>Thinking</summary>',
+    '',
+    'Double check WAL concurrency and multiply.',
+    '',
+    '</details>',
+    '',
+    'WAL allows **concurrent reads** and `21 * 2 = 42`.',
+    '',
+    '### Sources',
+    '',
+    '1. [SQLite WAL Docs](https://www.sqlite.org/wal.html)',
+    ''
+  ].join('\n');
+  const htmlBody = '<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>SQLite WAL Guide</title></head><body><main><h1>SQLite WAL Guide</h1><details class="disclosure"><summary>Thinking</summary><p>Double check WAL concurrency and multiply.</p></details><p>WAL allows <strong>concurrent reads</strong>.</p></main></body></html>\n';
+  const printBody = '<!DOCTYPE html>\n<html lang="en" data-print="true"><head><meta charset="utf-8"><title>SQLite WAL Guide</title></head><body><main><h1>SQLite WAL Guide</h1><details class="disclosure" open><summary>Thinking</summary><p>Double check WAL concurrency and multiply.</p></details><p>WAL allows <strong>concurrent reads</strong>.</p></main></body></html>\n';
+
+  let failNextHtml = false;
+  const exportRequests: string[] = [];
+  const streamHeld = Promise.withResolvers<void>();
+  const streamRelease = Promise.withResolvers<void>();
+
+  await page.addInitScript(() => {
+    const writes: { kind: string; text?: string; html?: string }[] = [];
+    (window as unknown as { __clipWrites?: typeof writes; __printCalls?: { title: string; docTitle: string }[] }).__clipWrites = writes;
+    (window as unknown as { __printCalls?: { title: string; docTitle: string }[] }).__printCalls = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          writes.push({ kind: 'text', text });
+        },
+        write: async (items: ClipboardItem[]) => {
+          const item = items[0];
+          const htmlBlob = await item.getType('text/html');
+          const textBlob = await item.getType('text/plain');
+          writes.push({
+            kind: 'rich',
+            html: await htmlBlob.text(),
+            text: await textBlob.text()
+          });
+        }
+      }
+    });
+    const origCreateElement = document.createElement.bind(document);
+    document.createElement = ((tagName: string, options?: ElementCreationOptions) => {
+      const el = origCreateElement(tagName, options);
+      if (tagName.toLowerCase() === 'iframe') {
+        el.addEventListener('load', () => {
+          if (!el.hasAttribute('data-export-print-frame')) return;
+          const win = (el as HTMLIFrameElement).contentWindow;
+          if (!win) return;
+          win.print = () => {
+            const calls = (window as unknown as {
+              __printCalls?: { title: string; docTitle: string; sandbox: string | null }[];
+            }).__printCalls;
+            calls?.push({
+              title: document.title,
+              docTitle: win.document.title,
+              sandbox: el.getAttribute('sandbox')
+            });
+            win.dispatchEvent(new Event('afterprint'));
+          };
+        }, { once: true });
+      }
+      return el;
+    }) as typeof document.createElement;
+  });
+
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    if (path === '/api/settings') {
+      await route.fulfill({ json: { active_conversation_id: fullChat.id, enable_thinking: true } });
+    } else if (path === '/api/settings/selection-tickets') {
+      await route.fulfill({ json: 1 });
+    } else if (path === '/api/conversations') {
+      await route.fulfill({ json: [fullChat, emptyChat] });
+    } else if (path === `/api/conversations/${fullChat.id}`) {
+      await route.fulfill({ json: fullChat });
+    } else if (path === `/api/conversations/${emptyChat.id}`) {
+      await route.fulfill({ json: emptyChat });
+    } else if (path === `/api/conversations/${fullChat.id}/export`) {
+      const qs = url.searchParams.toString();
+      exportRequests.push(qs);
+      const format = url.searchParams.get('format') ?? 'markdown';
+      const mode = url.searchParams.get('mode') ?? 'standard';
+      if (format === 'html' && mode === 'standard' && failNextHtml) {
+        failNextHtml = false;
+        await route.fulfill({ status: 500, body: 'Temporary export failure' });
+        return;
+      }
+      if (format === 'html' && mode === 'print') {
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="sqlite-wal-guide.html"; filename*=UTF-8\'\'sqlite-wal-guide.html',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff'
+          },
+          body: printBody
+        });
+        return;
+      }
+      if (format === 'html') {
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="sqlite-wal-guide.html"; filename*=UTF-8\'\'sqlite-wal-guide.html',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff'
+          },
+          body: htmlBody
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="sqlite-wal-guide.md"; filename*=UTF-8\'\'sqlite-wal-guide.md',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff'
+        },
+        body: mdBody
+      });
+    } else if (path === `/api/conversations/${fullChat.id}/messages`) {
+      streamHeld.resolve();
+      await streamRelease.promise;
+      await route.abort('failed');
+    } else if (path === '/api/weights/status') {
+      await route.fulfill({ json: { status: 'ready', weights_name: 'Qwen3.5 4B' } });
+    } else {
+      await route.fulfill({ json: { weights: [] } });
+    }
+  });
+
+  try {
+    // 1. Desktop (1280x800): Export is hidden on empty chat and visible right-aligned on saved chat.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`/chat/${emptyChat.id}`);
+    await expect(page.getByRole('button', { name: 'Export', exact: true })).toHaveCount(0);
+
+    await page.goto(`/chat/${fullChat.id}`);
+    const exportBtn = page.getByRole('button', { name: 'Export', exact: true });
+    await expect(exportBtn).toBeVisible();
+    const exportBox = (await exportBtn.boundingBox())!;
+    expect(exportBox.height).toBeGreaterThanOrEqual(36);
+
+    // Export sits above the user bubble with zero overlap at 1280px and 760px.
+    const userBox = (await page.locator('.thread .user').first().boundingBox())!;
+    expect(exportBox.y + exportBox.height).toBeLessThanOrEqual(userBox.y + 1);
+
+    // 2. Open dialog: strictly Markdown, PDF, HTML tabs with >= 36px touch hit areas.
+    await exportBtn.click();
+    const dialog = page.getByRole('dialog', { name: 'Export conversation' });
+    await expect(dialog).toBeVisible();
+    const tabs = dialog.getByRole('tab');
+    await expect(tabs).toHaveText(['Markdown', 'PDF', 'HTML']);
+    for (let i = 0; i < 3; i++) {
+      expect((await tabs.nth(i).boundingBox())!.height).toBeGreaterThanOrEqual(36);
+    }
+    expect((await dialog.getByRole('button', { name: 'Close export preview' }).boundingBox())!.height).toBeGreaterThanOrEqual(36);
+
+    // Markdown tab renders formatted content (never raw `# ` or `<details>` markup).
+    const mdPreview = dialog.getByTestId('markdown-rendered-preview');
+    await expect(mdPreview).toBeVisible();
+    await expect(mdPreview.getByRole('heading', { name: 'SQLite WAL Guide' })).toBeVisible();
+    await expect(mdPreview).toContainText('Updated: 2024-02-29 14:35 UTC');
+    await expect(mdPreview).toContainText('Assistant (Qwen3.5 4B)');
+    await expect(mdPreview.locator('details summary')).toHaveText(['Thinking', 'Python run']);
+    await expect(mdPreview.locator('strong')).toHaveText('concurrent reads');
+    await expect(mdPreview.getByRole('link', { name: 'SQLite WAL Docs' })).toHaveAttribute('href', 'https://www.sqlite.org/wal.html');
+    const mdRenderedText = await mdPreview.textContent();
+    expect(mdRenderedText).not.toContain('# SQLite WAL Guide');
+    expect(mdRenderedText).not.toContain('<details>');
+    expect(mdRenderedText).not.toContain('<python_run>');
+
+    // Copy & Download on Markdown tab work with 1500ms feedback.
+    await expect(dialog.locator('.filename')).toHaveText('sqlite-wal-guide.md');
+    await dialog.getByRole('button', { name: 'Copy' }).click();
+    await expect(dialog.getByRole('button', { name: 'Copied' })).toBeVisible();
+    const mdDownloadPromise = page.waitForEvent('download');
+    await dialog.getByRole('button', { name: 'Download' }).click();
+    const mdDownload = await mdDownloadPromise;
+    expect(mdDownload.suggestedFilename()).toBe('sqlite-wal-guide.md');
+    await expect(dialog.getByRole('button', { name: 'Downloaded' })).toBeVisible();
+
+    // 3. PDF tab renders sandboxed white-paper iframe, shows <slug>.pdf + Save as PDF (no Copy),
+    // and prints via isolated hidden iframe with slug title and cleanup on afterprint.
+    await dialog.getByRole('tab', { name: 'PDF' }).click();
+    const pdfFrame = dialog.locator('iframe[title="PDF export preview"]');
+    await expect(pdfFrame).toBeVisible();
+    await expect(pdfFrame).toHaveAttribute('sandbox', '');
+    const pdfSrcdoc = await pdfFrame.getAttribute('srcdoc');
+    expect(pdfSrcdoc).toContain('data-print="true"');
+    expect(pdfSrcdoc).toContain('<details class="disclosure" open>');
+    await expect(dialog.locator('.filename')).toHaveText('sqlite-wal-guide.pdf');
+    await expect(dialog.getByRole('button', { name: 'Copy' })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Save as PDF' })).toBeVisible();
+
+    await dialog.getByRole('button', { name: 'Save as PDF' }).click();
+    await expect.poll(async () => {
+      return await page.evaluate(() => (window as unknown as { __printCalls: { title: string; docTitle: string }[] }).__printCalls.length);
+    }).toBe(1);
+    const printCall = await page.evaluate(() => (window as unknown as {
+      __printCalls: { title: string; docTitle: string; sandbox: string | null }[];
+    }).__printCalls[0]);
+    expect(printCall.title).toBe('sqlite-wal-guide');
+    expect(printCall.docTitle).toBe('sqlite-wal-guide');
+    expect(printCall.sandbox).toBe('allow-modals allow-same-origin');
+    // Hidden print iframe cleaned up and top-level document title restored after afterprint.
+    await expect(page.locator('iframe[data-export-print-frame]')).toHaveCount(0);
+    await expect(page).toHaveTitle('Chat - localchat');
+
+    // 4. HTML tab shows inline [role="alert"] error with Retry on failure, then renders sandboxed HTML.
+    failNextHtml = true;
+    await dialog.getByRole('tab', { name: 'HTML' }).click();
+    await expect(dialog.getByRole('alert')).toContainText('Temporary export failure');
+    await expect(dialog.getByRole('button', { name: 'Download' })).toBeDisabled();
+    await dialog.getByRole('button', { name: 'Retry' }).click();
+
+    const htmlFrame = dialog.locator('iframe[title="HTML export preview"]');
+    await expect(htmlFrame).toBeVisible();
+    await expect(htmlFrame).toHaveAttribute('sandbox', '');
+    expect(await htmlFrame.getAttribute('srcdoc')).toContain('<details class="disclosure">');
+    await expect(dialog.locator('.filename')).toHaveText('sqlite-wal-guide.html');
+
+    await dialog.getByRole('button', { name: 'Copy' }).click();
+    await expect(dialog.getByRole('button', { name: 'Copied' })).toBeVisible();
+    const htmlDownloadPromise = page.waitForEvent('download');
+    await dialog.getByRole('button', { name: 'Download' }).click();
+    const htmlDownload = await htmlDownloadPromise;
+    expect(htmlDownload.suggestedFilename()).toBe('sqlite-wal-guide.html');
+
+    // Escape closes dialog and restores focus to Export button.
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await expect(exportBtn).toBeFocused();
+
+    // Verify rich HTML clipboard write + plain Markdown write both ran.
+    const writes = await page.evaluate(() => (window as unknown as { __clipWrites: { kind: string; text?: string; html?: string }[] }).__clipWrites);
+    expect(writes[0].kind).toBe('text');
+    expect(writes[0].text).toContain('# SQLite WAL Guide');
+    expect(writes[1].kind).toBe('rich');
+    expect(writes[1].html).toContain('<!DOCTYPE html>');
+
+    // 5. Export button disables while streaming and re-enables after Stop.
+    await page.getByRole('textbox', { name: 'Message' }).fill('New streaming prompt');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await streamHeld.promise;
+    await expect(exportBtn).toBeDisabled();
+    await page.getByRole('button', { name: /Stop/ }).click();
+    await expect(exportBtn).toBeEnabled();
+
+    // 6. Narrow 390x844 layout: Export icon in 48px mobile bar opens full-height sheet without overflow.
+    await page.setViewportSize({ width: 760, height: 800 });
+    await expect(exportBtn).toBeVisible();
+    const export760 = (await exportBtn.boundingBox())!;
+    const user760 = (await page.locator('.thread .user').first().boundingBox())!;
+    expect(export760.y + export760.height).toBeLessThanOrEqual(user760.y + 1);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('header.mobile-bar')).toBeVisible();
+    await expect(exportBtn).toBeHidden();
+    const mobileBarHeight = await page.evaluate(() => document.querySelector('header.mobile-bar')!.getBoundingClientRect().height);
+    expect(mobileBarHeight).toBe(48);
+    const mobileExport = page.getByRole('button', { name: 'Export conversation' });
+    await expect(mobileExport).toBeVisible();
+    expect((await mobileExport.boundingBox())!.height).toBeGreaterThanOrEqual(36);
+
+    await mobileExport.click();
+    await expect(dialog).toBeVisible();
+    const sheetBox = (await dialog.boundingBox())!;
+    expect(sheetBox.width).toBe(390);
+    expect(sheetBox.height).toBe(844);
+    const overflowX = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    expect(overflowX).toBe(false);
+    await dialog.getByRole('button', { name: 'Close export preview' }).click();
+    await expect(dialog).toHaveCount(0);
+
+    expect(exportRequests).toContain('format=markdown');
+    expect(exportRequests).toContain('format=html&mode=print');
+    expect(exportRequests).toContain('format=html');
+  } finally {
+    streamRelease.resolve();
+  }
+});

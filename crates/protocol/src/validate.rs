@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use crate::{
     attachments::ATTACHMENT_MAX_FILES_PER_MESSAGE,
+    export::{ExportFormat, ExportMode},
     mcp::{
         MCP_MAX_ARG_BYTES, MCP_MAX_ARGS, MCP_MAX_COMMAND_BYTES, MCP_MAX_CWD_BYTES,
         MCP_MAX_ENV_VALUE_BYTES, MCP_MAX_ENV_VARS, MCP_MAX_TIMEOUT_SECS, MCP_MIN_TIMEOUT_SECS,
@@ -919,4 +920,21 @@ pub(crate) fn optional_search_limit(value: &Option<usize>, _context: &()) -> gar
         return Err(garde::Error::new("must be between 1 and 50"));
     }
     Ok(())
+}
+
+/// Validates that `mode=print` is requested only for [`ExportFormat::Html`] exports.
+///
+/// # Errors
+/// Returns a [`garde::Error`] when `mode` is [`ExportMode::Print`] while `format` is not HTML.
+pub(crate) fn export_mode_for_format(
+    format: ExportFormat,
+) -> impl FnOnce(&ExportMode, &()) -> garde::Result {
+    move |mode, _context| {
+        if *mode == ExportMode::Print && format != ExportFormat::Html {
+            return Err(garde::Error::new(
+                "print mode is only supported for html export",
+            ));
+        }
+        Ok(())
+    }
 }

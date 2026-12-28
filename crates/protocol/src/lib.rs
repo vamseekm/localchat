@@ -7,6 +7,7 @@
 
 mod attachments;
 mod chat;
+mod export;
 mod mcp;
 mod openai;
 mod research;
@@ -29,6 +30,10 @@ pub use attachments::{
 pub use chat::{
     ChatMessage, ChatRequest, ContextUsage, EngineStatus, HealthResponse, Role, StreamEvent,
     WeightHealthResponse,
+};
+pub use export::{
+    ConversationExporter, ExportConversationQuery, ExportFormat, ExportMode, ExportedConversation,
+    ReplySegment,
 };
 pub use mcp::{
     CreateMcpServerRequest, MCP_CALL_CLOSE_TAG, MCP_CALL_OPEN_TAG, MCP_DEFAULT_TIMEOUT_SECS,
